@@ -4751,7 +4751,7 @@ return function(ctx)
 end
     end)()
     factories.AssetLoader = (function()
--- Load the local images needed by the hub.
+-- Load optional local images without blocking hub startup.
 return function(io)
     local names={"bed","friend","pearl_bed","pearl_player","moderator","spectator","eleminated"}
     local folder="AbaddonHub/Assets"
@@ -4800,9 +4800,8 @@ return function(io)
             local ok,uri=pcall(prepare,not cache[name])
             if not ok and cache[name] and io.active() then ok,uri=pcall(prepare,true) end
             if not io.active() then return nil end
-            if not ok or not uri then return nil,file..": "..tostring(uri) end
-            assets[name]=uri
-            if progress then progress(index,name,uri) end
+            if ok and uri then assets[name]=uri end
+            if progress then progress(index,name,assets[name]) end
         end
         return assets
     end
@@ -5444,12 +5443,9 @@ do
             runtime.tasks[worker]=nil
         end
         if preloadProbe then preloadProbe:Destroy();preloadProbe=nil end
-        intro=intro or featureFactories.Startup(runtime,parent,TweenService,loader.names)
-        intro:Fail(failure or "Asset preparation timed out. Reinject to retry.")
-        warn("[AbaddonHub] "..(failure or "Asset preparation timed out"))
-        return
+        warn("[AbaddonHub] Continuing without optional images: "..(failure or "Asset preparation timed out"))
     end
-    runtime.assets=assets
+    runtime.assets=assets or {}
     if intro then intro:Finish() end
 end
 -- END ASSET STARTUP
