@@ -5962,6 +5962,45 @@ end
 -- === PING STATS ===
 -- === NOTIFICATION SYSTEM ===
 
+-- Native status icons stay visible until this exact ImageLabel has loaded.
+local function bindStaffIcon(label,kind)
+    local mod=kind=="moderator"
+    local out=kind=="eleminated"
+    if not mod and not out and kind~="spectator" then return end
+    local ink=Color3.fromRGB(23,22,39)
+    local tint=mod and Color3.fromRGB(255,202,83) or out and Color3.fromRGB(255,110,124) or Color3.fromRGB(103,233,255)
+    local icon=Instance.new("Frame",label)
+    icon.Name="StatusGlyph";icon.BackgroundTransparency=1;icon.Size=UDim2.new(1,0,1,0)
+    local function shape(x,y,w,h,color,rotation,radius)
+        local piece=Instance.new("Frame",icon)
+        piece.AnchorPoint=Vector2.new(0.5,0.5)
+        piece.Position=UDim2.new(x,0,y,0);piece.Size=UDim2.new(w,0,h,0)
+        piece.BackgroundColor3=color;piece.BorderSizePixel=0;piece.Rotation=rotation or 0
+        piece.ZIndex=label.ZIndex+1
+        Instance.new("UICorner",piece).CornerRadius=UDim.new(radius or 0.5,0)
+        return piece
+    end
+    shape(0.5,0.5,0.94,0.94,ink)
+    if mod then
+        shape(0.5,0.59,0.39,0.39,tint,45,0.15)
+        shape(0.5,0.42,0.56,0.39,tint,0,0.2)
+        shape(0.5,0.47,0.10,0.32,ink,40)
+        shape(0.38,0.53,0.10,0.18,ink,-43)
+    elseif out then
+        shape(0.5,0.5,0.14,0.68,tint,45)
+        shape(0.5,0.5,0.14,0.68,tint,-45)
+    else
+        shape(0.5,0.5,0.74,0.46,tint)
+        shape(0.5,0.5,0.34,0.34,ink)
+        shape(0.55,0.44,0.11,0.11,tint)
+    end
+    local function sync()
+        icon.Visible=label.Image=="" or not label.IsLoaded
+    end
+    if label.Image~="" then runtime:Connect(label:GetPropertyChangedSignal("IsLoaded"),sync,label) end
+    sync()
+end
+
 local function ensureNotifGui()
     if notifGui and notifGui.Parent then return end
     notifGui = Instance.new("ScreenGui", player.PlayerGui)
@@ -6017,21 +6056,23 @@ local function showNotification(title,lines,icon,duration)
     local width=math.min(notifCfg.w,math.max(200,viewport.X-32))
     local image=icon and runtime.assets and runtime.assets[icon]
     if type(image)~="string" or image=="" then image=nil end
+    local hasIcon=image~=nil or icon=="moderator" or icon=="spectator" or icon=="eleminated"
     local frame=Instance.new("TextButton",notifGui);frame.Name="Notification"
     frame.Text="";frame.AutoButtonColor=false;frame.BorderSizePixel=0;frame.ClipsDescendants=true
     frame.AnchorPoint=Vector2.new(1,1);frame.Position=UDim2.new(1,width+16,1,-24)
     Instance.new("UICorner",frame).CornerRadius=UDim.new(0,16)
     local badge=Instance.new("Frame",frame);badge.Name="NotificationBadge"
     badge.Size=UDim2.new(0,64,0,64);badge.Position=UDim2.new(0,16,0,16)
-    badge.BackgroundTransparency=0.82;badge.BorderSizePixel=0;badge.Visible=image~=nil
+    badge.BackgroundTransparency=0.82;badge.BorderSizePixel=0;badge.Visible=hasIcon
     Instance.new("UICorner",badge).CornerRadius=UDim.new(0,12)
-    if image then
+    if hasIcon then
         local label=Instance.new("ImageLabel",badge);label.Name="NotificationIcon"
         label.Size=UDim2.new(1,-12,1,-12);label.Position=UDim2.new(0,6,0,6)
-        label.BackgroundTransparency=1;label.ScaleType=Enum.ScaleType.Fit;label.Image=image
+        label.BackgroundTransparency=1;label.ScaleType=Enum.ScaleType.Fit;label.Image=image or ""
+        bindStaffIcon(label,icon)
     end
     local labels={}
-    local left=image and 96 or 18
+    local left=hasIcon and 96 or 18
     local contentWidth=math.max(50,width-left-18)
     local function text(name,value,y,bold)
         local label=Instance.new("TextLabel",frame);label.Name=name
@@ -7446,6 +7487,7 @@ local function updateStaffStatsList(leaving)
         icon.Size=UDim2.new(0,30,0,30);icon.AnchorPoint=Vector2.new(0,0.5);icon.Position=UDim2.new(0,8,0.5,0)
         icon.BackgroundTransparency=1;icon.ScaleType=Enum.ScaleType.Fit
         icon.Image=(runtime.assets and runtime.assets[entry.kind]) or ""
+        bindStaffIcon(icon,entry.kind)
         local name=Instance.new("TextLabel")
         name.Name="Nickname";name.Size=UDim2.new(1,-54,1,0);name.Position=UDim2.new(0,46,0,0)
         name.BackgroundTransparency=1;name.Text=entry.name;name.TextColor3=entry.color or Color3.new(1,1,1)
