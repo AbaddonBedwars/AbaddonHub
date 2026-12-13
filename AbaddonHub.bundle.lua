@@ -136,6 +136,8 @@ return function(ctx,contrast)
         end
     end
     function ui:Track(node,root)
+        -- Decorative leaves never back text. No property listeners are needed.
+        if node.Name=="PngSpan" or node.Name=="PngPixels" or node.Name=="HPTrim" or node.Name=="HealthScale" then return end
         if surface(node) and not self.surfaces[node] then
             local record={root=root,connections={}};self.surfaces[node]=record
             for _,property in ipairs({"BackgroundColor3","BackgroundTransparency"}) do
@@ -143,8 +145,10 @@ return function(ctx,contrast)
                     self:Invalidate(node);self:HealthChanged(node)
                 end))
             end
-            for _,property in ipairs({"Size","Visible"}) do
-                table.insert(record.connections,ctx.runtime:Connect(node:GetPropertyChangedSignal(property),function() self:HealthChanged(node) end))
+            if node.Name=="HPFill" or node.Name=="ShieldFill" then
+                for _,property in ipairs({"Size","Visible"}) do
+                    table.insert(record.connections,ctx.runtime:Connect(node:GetPropertyChangedSignal(property),function() self:HealthChanged(node) end))
+                end
             end
             table.insert(record.connections,ctx.runtime:Connect(node.AncestryChanged,function() self:Invalidate(node) end))
         end
@@ -319,13 +323,15 @@ local function styleTrack(bar,fill,overlay,vertical)
     local rim=Instance.new("UIStroke",bar)
     rim.Name="TrackRim";rim.Color=Color3.fromRGB(10,14,24)
     rim.Thickness=1;rim.Transparency=0.22
-    local scale=Instance.new("Frame",bar)
+    local scale=Instance.new("Frame")
     scale.Name="HealthScale";scale.BackgroundTransparency=1;scale.Size=UDim2.new(1,0,1,0);scale.ZIndex=3
     local function line(parent,name,size,position,color,alpha)
-        local f=Instance.new("Frame",parent);f.Name=name;f.BorderSizePixel=0
+        local f=Instance.new("Frame");f.Name="HPTrim";f.BorderSizePixel=0
         f.Size=size;f.Position=position;f.BackgroundColor3=color;f.BackgroundTransparency=alpha;f.ZIndex=3
+        f.Parent=parent
         return f
     end
+    scale.Parent=bar
     local count=vertical and 4 or 10
     for i=1,count-1 do
         local t=i/count
@@ -4932,25 +4938,61 @@ eleminated="iVBORw0KGgoAAAANSUhEUgAABOYAAATmCAYAAACF/K4qAABcZmNhQlgAAFxmanVtYgAA
     local runs={moderator="CAMBd3d3EQkDAbu7u3cKAwTd3d2ZDgMBu7u7Zg8DAXd3dxEIBAHd3d2qCQQG/////w8EAczMzIgHBQFmZmYiCAUH/////w8FAe7u7u4QBQF3d3ciBwYBZmZmMwgGCP////8QBgF3d3czEwYBqqqqMxQGAZmZmTMHBwF3ZmYzCAcI/////xAHAYh3dyISBwGZmZkzEwcC7u7u7hUHAZmZmUQHCAFmZmYzCAgI/////xAIAYiIiCIRCAGqqqozEggB7u7u3RMIAv////8VCAHMzMyqBwkBd3d3IggJAe7u7u4JCQb/////DwkB3d3u3RAJAZmZmUQRCQHu7u7dEgkC/////xQJAd3d3d0VCQHMzMzMFgkBu7u7ZgMKAbu7u0QECgHMzMxmBQoBiIiIRAYKAYh3dyIHCgGIiIgRCAoBu7u7VQkKAe7u7t0KCgT/////DgoB7u7u3Q8KAbu7u4gQCgHu7u7dEQoC/////xMKAd3d3d0UCgHMzMzMFQoC/////xcKAbu7u3cCCwF3d3cRAwsB7u7uzAQLAv////8GCwHu7u7uBwsBu7u7mQgLAd3d3YgJCwHMzMy7CgsDzMzMzA0LAczMzLsOCwHMzMyZDwsBzMzMqhALAv////8SCwHd3d3dEwsBzMzMzBQLBP////8YCwHMzMyIGQsBiIiIEQIMAXd3dyIDDAT/////BwwBu7u7zAgMB/////8PDAG7u7u7EAwB7u7u7hEMAd3d3d0SDAG7u7vMEwwG/////xkMAczMzHcaDAF3d3cRAg0Bu7u7VQMNBP////8HDQGqqqqqCA0I/////xANAbu7u4gRDQGIiIgiEg0B7u7u3RMNBv////8ZDQG7u7u7Gg0B7u7u3RsNAaqqqmYCDgHd3d2ZAw4E/////wcOAaqqqpkIDgj/////EA4BzMzMuxIOAZmZmWYTDgHMzMzdFA4D/////xcOAf/u//8YDgGqqqq7GQ4D/////xwOAYiIiDMCDwHd3d3MAw8D/////wYPAe7u7u4HDwG7u7uZCA8I/////xAPAd3d3cwRDwG7u7tmEg8B////7hMPAczMzN0UDwHd3d3dFQ8B/////xYPAf/u//8XDwGqqqq7GA8B7u7u7hkPAv////8bDwHd3d27HA8Bd3d3EQEQAXd3dxECEAHu7u7uAxAD/////wYQAd3d3cwHEAHd3d2qCBAH/////w8QAe7u7u4QEAG7u7uqERAB////7hIQAv////8UEAG7u7uZFRAB3d3dqhYQAaqqqrsXEAH////uGBAC/////xoQAd3d3bsbEAF3d3cRAREBqqqqRAIRBP////8GEQHMzMyZBxEB3d3dzAgRBv////8OEQH////uDxEBu7u7qhARA/////8TEQHu7u67FBEBiIiIERURAXd3dxEWEQHu7u7uFxEC/////xkRAd3d3bsaEQF3d3ciARIBqqqqIgISAd3d3bsDEgHu7u7dBBIC/////wYSAbu7u2YHEgHd3d2qCBIE3d3d3QwSAu7u7t0OEgG7u7uqDxIB////7hASAv////8SEgHd3d3MExIBd3d3IhYSAczMzIgXEgH/////GBIB3d3dzBkSAXd3dyIDEwF3d3cRBBMBd3d3IgUTAbu7u0QGEwGIiIgRBxMBzMzMqggTAd3d3cwJEwHdzMzMChMBzMzM3QsTAbu7u5kMEwHMzMyZDRMBmZmZiA4TAe7u7u4PEwL/////ERMB3d3dzBITAXd3dyIXEwG7u7tVGBMBZmZmIgYUAXeIiBEHFAHu7u7/CBQD/////wsUAd3d3cwMFAHu7u7dDRQBzMzMzA4UAd3d3cwPFAH/////EBQB3d3dzBEUAXd3dyIGFQF3d3ciBxUE/////wsVAczMzLsMFQHd3d3MDRUB/////w4VAczMzMwPFQGqqqq7EBUBu7u7uxEVAZmZmUQGFgGIiIhEBxYE/////wsWAszMzLsNFgT/////ERYBzMzMZgYXAczMzGYHFwT/////CxcB3d3dqgwXAczMzLsNFwT/////ERcBu7u7dwYYAbu7u3cHGAT/////CxgC3d3dqg0YBP////8RGAHMu7uIBhkB3d3diAcZBP////8LGQHd3d2ZDBkB3d3dqg0ZBP////8RGQHd3d2ZBhoBmZmZMwcaBN3d3ZkLGgGqqqozDBoBu6qqRA0aBN3d3ZkRGgG7u7tE",spectator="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",eleminated="DQAB7u7uRA4AAf///0QPAAHu7u4zCgEB7u7uVQsBAe7u7qoMAQH///+qDQEB/+7uVQ4BAd3d3SIRAQHMzMwRGQEB7u7uEQgCAe7u7kQJAgHu7u7MCgIB7u7uiAsCAd3d3REOAgH///9mDwIB7u7uzBACAf///8wRAgH///+7EgIB7u7u3RMCAe7u7ncYAgGqqqoRGQIB3d3dVQcDAe7u7ogIAwH////MCQMB7t3dMwwDAf///zMNAwHu7u67DgMB/+7/Zg8DAe7u7hETAwHu7u6IFAMB7u7uVRgDAe7u7pkZAwGqqqoRBQQB3d3dRAYEAv///6oLBAHd3d1EDAQB7u7uiA0EAd3M3REOBAH///8RDwQB7u7uZhAEAe7u7lUUBAHu7u5VFwQB////mRgEAe7u7lUFBQH///+qBgUB////3QoFAe7u7jMLBQHu7u5VDQUB7u7uMw4FAf///+4PBQL/////EQUB////3RIFAe7u7hEWBQHu7u6IFwUB////qgQGAe7u7ncFBgH/7v+qBgYB7u7uZgcGAf///5kJBgGqqqoRCgYB7u7uRA0GAf///6oOBgT/////EgYB////dxUGAf///2YWBgH////uFwYB3d3dERoGAe7u7iIbBgHd3d1VAwcB3d3dMwQHAe7u7t0FBwHu7u4RBwcB////mQgHAf///6oJBwHMzMwRCgcC7u7uZgwHAe7u7iINBwX/////EgcD7u7uVRUHAf////8WBwHu7u53GAcB3d3dERkHAe7u7pkaBwHu7u53AggBzMzMIgMIAe7u7qoECAH///9EBwgB7u7uVQgIAf////8JCAH////uCggB7u7uRAwIAe7u7jMNCAT/////EQgB////3RMIAe7u7pkUCAHd3d1mFQgB/+7umRYIAbu7uxEXCAH///93GAgB////7hkIAf///2YBCQHd3d0RAgkB7u7uZgMJAf///7sGCQHu7u4zCAkB7u7uIgkJAf///yILCQHu7u5VDAkB////RA0JAu7u7ncPCQH///+ZEAkB////zBEJAe7u7ncTCQHu7u4iFAkB7u7uZhYJAf///7sXCQH/////GAkB3d3dVQEKAe7u7ncCCgHu7u5mAwoB7u7uVQQKAe7u7hEFCgHu7u6IBgoC7u7udwgKAf/u/8wJCgHu7u53CgoB7u7uRAsKBP////8PCgH////uEAoB7u7uMxEKAf///1USCgH////MEwoC/////xUKAe7u7jMWCgHu7u4iFwoB////7hgKAe7u7mYBCwHu7u6qAgsB////dwMLAczMzBEGCwHu7u5EBwsH/////w4LAf///90PCwH/7v9EEAsB////iBELAf///+4SCwP/////FQsB////zBYLAe7u7jMXCwH////MGAsB7u7uERkLAe7u7lUaCwHu7u4iAQwB7u7umQIMAe7u7ncFDAHu7u4RBgwB////7gcMA/////8KDAHu7u7dCwwD/////w4MAf///8wPDAHu7u5mEAwG/////xYMAe7u7qoXDAH///8RGgwB////qhsMAe7u7lUBDQHu7u6qAg0B7u7uMwUNAf///7sGDQP/////CQ0B////qgoNAf///4gLDQP/////Dg0B////3Q8NAe7u7iIQDQH/////EQ0B7u7uqhINAf///+4TDQL/////FQ0B////3RYNAf/u7t0XDQH///8iGg0B3d3dERsNAf///90BDgHu7u5EAg4B7u7uVQQOAe7u7mYFDgH////uBg4B7u7uqgcOAf/u7pkIDgHu7u53CQ4B3d3dIgoOAf///7sLDgL/////DQ4B////zA4OAe7u7ncPDgH////uEA4B/////xEOAe7u7mYSDgHu7u53Ew4E/////xcOAf///6obDgHu7v//Ag8B3d3dRAQPAe7u7kQFDwHu7u67Bg8B/////wcPAf/u/8wIDwH////uCQ8B7u7uRAoPAe7u7qoLDwL/////DQ8B7u7u3Q4PAv////8QDwH////dEQ8B7u7uIhIPAczMzBETDwH////MFA8E/////xgPAd3d3TMaDwHd3d0iGw8B////7gMQAe7/7lUEEAHu7u67BRAD/////wgQAf///8wJEAHd3d0iChAB////RAsQAczMzDMMEAHu7u6ZDRAB/////w4QAf///+4PEAH///93ERAB7u7uRBIQAf///4gTEAHu7u5EFBAC/////xYQAf///+4XEAH///+IGBAB////ERkQAf///2YaEAHu7u6qGxAB7u7uuwIRAaqqqhEDEQHu7u5VBBEB7u7udwURAe7u7kQGEQHu7u67BxEB/////wgRAe7u7jMJEQH///+qChEC/////wwRAf///6oNEQH///9VDhEB7u7uRA8RAe7u7ncQEQHu7u67EREB7u7uVRQRAf///4gVEQH///9mFhEBu7u7ERgRAe7d3REZEQL////uGxEB7u7uVRwRAczMzEQdEQHMzMwRARIB7u7uRAISAe7u7pkDEgH///+qBBIB7u7uZgcSAd3d3SIIEgHMzMwRCRIB////7goSAf////8LEgHu7u53DBIB////zA0SAe7u7ogOEgP/////ERIB////qhISAf///xETEgH////MFBIB7u7uVRgSAf/u7pkZEgH/////GhIB7u7uVQATAczMzBEBEwGZmZkRBRMBzMzMVQcTAe7u7jMIEwHu7u67CRMB////7goTAf///4gLEwHu7u6IDBMB/////w0TAe7u7ogOEwP/////ERMB////7hITAf///7sTEwHu7u5mFBMB7u7uMxUTAe7u7iIWEwL///93GBMB/////xkTAf///2YEFAHu7u5EBRQB7u7udwgUAe7u7lUJFAHu7u53ChQB////3QsUAf////8MFAH////uDRQB7u7uVQ4UA/////8RFAH////uEhQB7u7uRBYUAe7u7ncXFAH/////GBQB////mQQVAe7u7ogFFQH///9EBxUB7u7uVQgVAe7u7qoJFQP/////DBUB7u7u3Q4VAf///+4PFQH/////EBUB7u7u3REVAe7u7ogSFQH////uExUBzLu7ERUVAf///2YWFQH////uFxUB7u7uZhgVAf///7sZFQHu7u5VBBYB7v/uiAUWAe7u7ogGFgH///8RBxYB3d3dMwgWAe7u7lUJFgP/////DBYB7u7uqg4WAe7u7lUPFgH///93EBYB7u7uqhEWAv////8TFgHu7u5mFBYB////mRUWAf///90WFgHu7u4zGRYB3d3dZhoWAd3d3UQEFwHd3d0RBRcB////3QYXAf///8wHFwLu7u5ECRcB////7goXAv////8MFwLu7u5mDhcB////Ig8XBf////8UFwH///+IFRcB7u7uiBYXAf//7hEaFwGZmYgRBRgB7u7udwYYAe7u7qoHGAHu7u6ZCBgB7u7udwkYAd3d3TMKGAG7u7sRCxgB////RAwYAe7u7iINGAHu7u53DxgB7u7uuxAYAv////8SGAH///+qExgB////mRQYAf///yIVGAH///8RFhgB3d3dZgQZAe7u7hEFGQH///+ZDBkB////Zg0ZAd3d3TMOGQH///9mDxkB////uxAZAe7u7qoRGQHu7u67EhkC/////xQZAe7u7lUEGgHd3d1mChoB7u7uMwsaAe7u7kQMGgHu7u6qDRoB7u7udw4aAe7u7jMQGgL////dEhoB7u7udxMaAe7u7hEEGwHd3d0RCxsB7u7uEQwbAe7u7kQQGwHd3d0iCxwB3d3dMw=="}
     local originals={}
     local loader={names=names,folder=folder}
+    local templates,content={},{}
+    local function sharedImage(runtime,name)
+        if content[name]~=nil then return content[name] end
+        content[name]=false
+        local image
+        local ok,value=pcall(function()
+            local pixels=buffer.create(30*30*4)
+            local bytes=decode(runs[name])
+            for i=1,#bytes,7 do
+                local x,y,width,r,g,b,a=bytes:byte(i,i+6)
+                local rgba=r+256*g+65536*b+16777216*a
+                for col=x,x+width-1 do buffer.writeu32(pixels,4*(y*30+col),rgba) end
+            end
+            local size=Vector2.new(30,30)
+            image=game:GetService("AssetService"):CreateEditableImage({Size=size})
+            image:WritePixelsBuffer(Vector2.new(0,0),size,pixels)
+            return Content.fromObject(image)
+        end)
+        if ok and value then
+            runtime.statusImages=runtime.statusImages or {}
+            runtime.statusImages[name]=image
+            content[name]=value
+        elseif image then pcall(function() image:Destroy() end) end
+        return content[name]
+    end
     -- Draw the original status artwork even if local file publication fails.
     function loader:BindStatus(runtime,label,name)
         if not runs[name] then return end
+        if label.Image=="" then
+            local shared=sharedImage(runtime,name)
+            if shared and pcall(function() label.ImageContent=shared end) then return end
+        end
         local layer
         local function sync()
             local needed=label.Image=="" or not label.IsLoaded
             if needed and not layer then
+                if templates[name] then
+                    layer=templates[name]:Clone()
+                    layer.Parent=label
+                    return
+                end
                 local bytes=decode(runs[name])
                 layer=Instance.new("Frame");layer.Name="PngPixels";layer.BackgroundTransparency=1
                 layer.Size=UDim2.new(1,0,1,0)
                 for i=1,#bytes,7 do
                     local x,y,width,r,g,b,a=bytes:byte(i,i+6)
-                    local span=Instance.new("Frame",layer)
+                    local span=Instance.new("Frame",layer);span.Name="PngSpan"
                     span.BorderSizePixel=0
                     span.Position=UDim2.new(x/30,0,y/30,0)
                     span.Size=UDim2.new(width/30,0,1/30,0)
                     span.BackgroundColor3=Color3.fromRGB(r,g,b)
                     span.BackgroundTransparency=1-a/255
                 end
+                templates[name]=runtime:Own(layer)
+                layer=layer:Clone()
                 layer.Parent=label
             end
             if layer then layer.Visible=needed end
@@ -5589,6 +5631,8 @@ local runtime = (function()
     function self:Dispose()
         if not self.active then return end
         self.active = false
+        for _,image in pairs(self.statusImages or {}) do self:Clean(function() image:Destroy() end) end
+        self.statusImages=nil
         for c in pairs(self.connections) do self:Clean(function() c:Disconnect() end) end
         table.clear(self.connections)
         for thread in pairs(self.tasks) do
@@ -6326,6 +6370,7 @@ local function addKit(tag, icon, custom)
         end
 
         local con = runtime:Connect(game.Workspace.DescendantAdded, function(v)
+             if v.Name~=tag or not v:IsA("Model") then return end
              runtime:Delay(0.5, function()
                  check(v)
              end)
@@ -6543,6 +6588,7 @@ local function enableStrategicEsp()
 
     local generation = strategicGeneration
     local con = runtime:Connect(game.Workspace.DescendantAdded, function(obj)
+        if not STRATEGIC_TARGETS[obj.Name] and obj.Name~="tesla_trap" then return end
         runtime:Delay(0.2, function()
             if not isStrategicEspEnabled or generation ~= strategicGeneration then return end
             processStrategicObject(obj)
@@ -7587,7 +7633,7 @@ local function updateStaffStatsList(leaving)
         local kind=editing and p.StaffKind or (runtime.staffDetector and runtime.staffDetector:Kind(p)) or "spectator"
         if p~=leaving and (staffSpectating(p) or kind=="moderator") then
             local color=staffPrevTeamColor[p.UserId]
-            table.insert(spectators,{name=p.DisplayName,color=color,kind=kind})
+            table.insert(spectators,{id=p.UserId,name=p.DisplayName,color=color,kind=kind})
             table.insert(signature,tostring(p.UserId)..":"..p.DisplayName..":"..tostring(color)..":"..kind)
         end
     end
@@ -7597,24 +7643,40 @@ local function updateStaffStatsList(leaving)
     if scroll:GetAttribute("RosterSignature") == key then return end
     scroll:SetAttribute("RosterSignature", key)
     local rowHeight, rowGap, visibleRows = 38, scroll.UIListLayout.Padding.Offset, 6
-    for _,c in pairs(scroll:GetChildren()) do if c:IsA("Frame") then c:Destroy() end end
-    for _,entry in ipairs(spectators) do
-        local row=Instance.new("Frame",scroll)
-        row.Size=UDim2.new(1,0,0,rowHeight);row.BackgroundColor3=Color3.fromRGB(40,40,40);row.BackgroundTransparency=0.5
-        Instance.new("UICorner",row).CornerRadius=UDim.new(0,12)
-        local icon=Instance.new("ImageLabel",row)
-        icon.Size=UDim2.new(0,30,0,30);icon.AnchorPoint=Vector2.new(0,0.5);icon.Position=UDim2.new(0,8,0.5,0)
-        icon.BackgroundTransparency=1;icon.ScaleType=Enum.ScaleType.Fit
-        icon.Image=(runtime.assets and runtime.assets[entry.kind]) or ""
-        if runtime.bindStatus then runtime.bindStatus(icon,entry.kind) end
-        local name=Instance.new("TextLabel")
-        name.Name="Nickname";name.Size=UDim2.new(1,-54,1,0);name.Position=UDim2.new(0,46,0,0)
-        name.BackgroundTransparency=1;name.Text=entry.name;name.TextColor3=entry.color or Color3.new(1,1,1)
-        name.TextXAlignment=Enum.TextXAlignment.Left;name.Font=Enum.Font.GothamBold;name.TextSize=14
-        name.TextTruncate=Enum.TextTruncate.AtEnd
-        if entry.color then name:SetAttribute("ExplicitTextColor",true) end
-        name.Parent=row
+    local existing={}
+    for _,child in ipairs(scroll:GetChildren()) do
+        if child:IsA("Frame") then existing[child.Name]=child end
     end
+    for index,entry in ipairs(spectators) do
+        local id="Staff_"..tostring(entry.id)
+        local current=existing[id]
+        existing[id]=nil
+        if current and current:GetAttribute("Status")==entry.kind and current:GetAttribute("TeamColor")==entry.color then
+            current.LayoutOrder=index
+            current.Nickname.Text=entry.name
+        else
+            if current then current:Destroy() end
+            local row=Instance.new("Frame")
+            row.Name=id;row.LayoutOrder=index
+            row:SetAttribute("Status",entry.kind);row:SetAttribute("TeamColor",entry.color)
+            row.Size=UDim2.new(1,0,0,rowHeight);row.BackgroundColor3=Color3.fromRGB(40,40,40);row.BackgroundTransparency=0.5
+            Instance.new("UICorner",row).CornerRadius=UDim.new(0,12)
+            local icon=Instance.new("ImageLabel",row)
+            icon.Size=UDim2.new(0,30,0,30);icon.AnchorPoint=Vector2.new(0,0.5);icon.Position=UDim2.new(0,8,0.5,0)
+            icon.BackgroundTransparency=1;icon.ScaleType=Enum.ScaleType.Fit
+            icon.Image=(runtime.assets and runtime.assets[entry.kind]) or ""
+            if runtime.bindStatus then runtime.bindStatus(icon,entry.kind) end
+            local name=Instance.new("TextLabel")
+            name.Name="Nickname";name.Size=UDim2.new(1,-54,1,0);name.Position=UDim2.new(0,46,0,0)
+            name.BackgroundTransparency=1;name.Text=entry.name;name.TextColor3=entry.color or Color3.new(1,1,1)
+            name.TextXAlignment=Enum.TextXAlignment.Left;name.Font=Enum.Font.GothamBold;name.TextSize=14
+            name.TextTruncate=Enum.TextTruncate.AtEnd
+            if entry.color then name:SetAttribute("ExplicitTextColor",true) end
+            name.Parent=row
+            row.Parent=scroll
+        end
+    end
+    for _,old in pairs(existing) do old:Destroy() end
     local step=rowHeight+rowGap
     local height=math.max(0,#spectators*step-rowGap)
     staffStatsGui.Size=UDim2.new(0,250,0,#spectators>0 and 40+math.min(height,visibleRows*step-rowGap) or 35)
