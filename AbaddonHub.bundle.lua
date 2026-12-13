@@ -308,6 +308,39 @@ function display.Badge(label,color)
         padding.PaddingLeft=UDim.new(0,6);padding.PaddingRight=UDim.new(0,6)
     end
 end
+-- Keep the scale fixed as HP changes. Build the trim only once per bar.
+local function styleTrack(bar,fill,overlay,vertical)
+    local radius=UDim.new(0,vertical and 2 or 4)
+    for _,surface in ipairs({bar,fill,overlay}) do
+        surface.BorderSizePixel=0
+        local corner=surface:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",surface)
+        corner.CornerRadius=radius
+    end
+    local rim=Instance.new("UIStroke",bar)
+    rim.Name="TrackRim";rim.Color=Color3.fromRGB(10,14,24)
+    rim.Thickness=1;rim.Transparency=0.22
+    local scale=Instance.new("Frame",bar)
+    scale.Name="HealthScale";scale.BackgroundTransparency=1;scale.Size=UDim2.new(1,0,1,0);scale.ZIndex=3
+    local function line(parent,name,size,position,color,alpha)
+        local f=Instance.new("Frame",parent);f.Name=name;f.BorderSizePixel=0
+        f.Size=size;f.Position=position;f.BackgroundColor3=color;f.BackgroundTransparency=alpha;f.ZIndex=3
+        return f
+    end
+    local count=vertical and 4 or 10
+    for i=1,count-1 do
+        local t=i/count
+        local width=(not vertical and t==0.5) and 2 or 1
+        local tick=line(scale,"Tick",vertical and UDim2.new(1,0,0,1) or UDim2.new(0,width,1,0),
+            vertical and UDim2.new(0,0,t,0) or UDim2.new(t,0,0,0),Color3.fromRGB(12,16,26),t==0.5 and 0.2 or 0.5)
+        tick.AnchorPoint=vertical and Vector2.new(0,0.5) or Vector2.new(0.5,0)
+    end
+    if not vertical then
+        line(scale,"Highlight",UDim2.new(1,-8,0,2),UDim2.new(0,4,0,1),Color3.new(1,1,1),0.69)
+        line(scale,"Shade",UDim2.new(1,-8,0,2),UDim2.new(0,4,1,-3),Color3.new(0,0,0),0.78)
+    end
+    line(overlay,"ShieldEdge",vertical and UDim2.new(1,0,0,1) or UDim2.new(0,2,1,0),
+        vertical and UDim2.new(0,0,1,-1) or UDim2.new(),Color3.fromRGB(30,89,149),0.1)
+end
 function display.Bar(bar,character,humanoid,color,vertical,ratio)
     local health,maximum,shield=display.Read(character,humanoid)
     local fill=bar:FindFirstChild("HPFill")
@@ -324,7 +357,8 @@ function display.Bar(bar,character,humanoid,color,vertical,ratio)
         overlay.BorderSizePixel=0;overlay.BackgroundTransparency=0;overlay.ZIndex=2
         Instance.new("UICorner",overlay).CornerRadius=UDim.new(1,0)
     end
-    overlay.BackgroundColor3=(color.R+color.G+color.B)>2.8 and Color3.new(0,0,0) or Color3.new(1,1,1)
+    if fill and not bar:FindFirstChild("HealthScale") then styleTrack(bar,fill,overlay,vertical) end
+    overlay.BackgroundColor3=(color.G>0.74 and color.B>0.74) and Color3.fromRGB(45,101,197) or Color3.fromRGB(152,225,255)
     overlay.AnchorPoint=vertical and Vector2.new(0,0) or Vector2.new(1,0)
     overlay.Position=vertical and UDim2.new(0,0,0,0) or UDim2.new(1,0,0,0)
     local shieldRatio=math.clamp(shield/maximum,0,1)
@@ -4758,7 +4792,7 @@ return function(ctx)
     function feature:Start()
         if self.window then return end
         self.scope=host:Scope()
-        self.window=host:Window(self.scope,"TeamHp_HUD","Team HP",210,82,UDim2.new(0.85,-105,0.45,0))
+        self.window=host:Window(self.scope,"TeamHp_HUD","Team HP",252,84,UDim2.new(0.85,-126,0.45,0))
         local list=Instance.new("ScrollingFrame",self.window)
         list.Name="TeamMembers";list.Position=UDim2.new(0,6,0,28);list.Size=UDim2.new(1,-12,1,-32)
         list.BackgroundTransparency=1;list.BorderSizePixel=0;list.ScrollBarThickness=0
@@ -4781,7 +4815,7 @@ return function(ctx)
         local members={}
         if not ownTeam then return members end
         for _,player in ipairs(ctx.Players:GetPlayers()) do
-            if ctx.bridge:SameTeam(player,ctx.player) then table.insert(members,player) end
+            if player.UserId~=ctx.player.UserId and ctx.bridge:SameTeam(player,ctx.player) then table.insert(members,player) end
         end
         local friends=ctx.friends
         table.sort(members,function(a,b)
@@ -4800,16 +4834,20 @@ return function(ctx)
         if existing then return existing end
         local frame=Instance.new("Frame",self.list)
         frame.LayoutOrder=index;frame.Size=UDim2.new(1,0,0,54);frame.BackgroundTransparency=1
-        local name=host:Text(frame,"PlayerName","",UDim2.new(1,-8,0,20),UDim2.new(0,4,0,0),13)
+        local kit=host:Slot(frame,44)
+        kit.Frame.Name="Kit";kit.Frame.Position=UDim2.new(0,2,0,3)
+        kit.Icon.ScaleType=Enum.ScaleType.Fit;kit.Text.TextSize=10
+        local name=host:Text(frame,"PlayerName","",UDim2.new(1,-130,0,22),UDim2.new(0,54,0,2),13)
         name.TextXAlignment=Enum.TextXAlignment.Left;name.TextTruncate=Enum.TextTruncate.AtEnd
-        local friend=host:Icon(frame,"FriendIcon","friend",UDim2.new(0,14,0,14),UDim2.new(0,4,0,3))
-        local hp=host:Text(frame,"HPText","",UDim2.new(1,-8,0,14),UDim2.new(0,4,0,19),11)
+        local friend=host:Icon(frame,"FriendIcon","friend",UDim2.new(0,14,0,14),UDim2.new(0,54,0,6))
+        local hp=host:Text(frame,"HPText","",UDim2.new(0,72,0,22),UDim2.new(1,-76,0,2),13)
+        hp.TextXAlignment=Enum.TextXAlignment.Right
         local bar=Instance.new("Frame",frame)
-        bar.Size=UDim2.new(1,-8,0,14);bar.Position=UDim2.new(0,4,0,34);bar.BorderSizePixel=0
+        bar.Size=UDim2.new(1,-58,0,13);bar.Position=UDim2.new(0,54,0,29);bar.BorderSizePixel=0
         Instance.new("UICorner",bar).CornerRadius=UDim.new(1,0)
         local fill=Instance.new("Frame",bar);fill.Name="HPFill";fill.BorderSizePixel=0
         Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
-        local row={frame=frame,name=name,friend=friend,hp=hp,bar=bar}
+        local row={frame=frame,kit=kit,name=name,friend=friend,hp=hp,bar=bar}
         self.rows[index]=row
         return row
     end
@@ -4824,11 +4862,29 @@ return function(ctx)
             local character=player.Character
             local humanoid=character and character:FindFirstChildOfClass("Humanoid")
             if not humanoid or humanoid.Health<=0 then character=nil;humanoid=nil end
+            local kit,image
+            if ctx.runtime.widgetEditing then
+                kit=({"builder","archer","barbarian"})[index]
+            else
+                kit=player:GetAttribute("PlayingAsKits")
+                if not kit or kit=="" then
+                    local meta=ctx.bridge:Metadata(player,false)
+                    kit,image=meta.kit,meta.kitImage
+                end
+            end
+            kit=type(kit)=="string" and kit:match("^%s*([^,]+)") or nil
+            if kit=="none" or not kit then kit=nil;image="" end
+            if kit and (type(image)~="string" or image=="") then
+                image=host.features.DraftKitDisplay:KitImage(kit)
+            end
+            host:Item(row.kit,{itemType=kit or "none",label=kit or "No kit",image=image},false)
+            row.kit.Frame.BackgroundColor3=style.background;row.kit.Frame.BackgroundTransparency=0.2
+            row.kit.Text.TextColor3=text
             row.name.Text=player.DisplayName;row.name.TextColor3=text
             local friend=ctx.runtime.widgetEditing and index==1 or ctx.friends and ctx.friends:Contains(player.UserId)
             row.friend.Visible=friend==true and row.friend.Image~=""
-            row.name.Position=UDim2.new(0,row.friend.Visible and 22 or 4,0,0)
-            row.name.Size=UDim2.new(1,row.friend.Visible and -26 or -8,0,20)
+            row.name.Position=UDim2.new(0,row.friend.Visible and 72 or 54,0,2)
+            row.name.Size=UDim2.new(1,row.friend.Visible and -150 or -132,0,22)
             row.hp.Text=host.health.Compact(character,humanoid);row.hp.TextColor3=text
             row.bar.BackgroundColor3=host:Contrast(style.accent)
             host.health.Bar(row.bar,character,humanoid,style.accent,false)
@@ -4836,7 +4892,7 @@ return function(ctx)
         for index=#self.rows,#members+1,-1 do self.rows[index].frame:Destroy();self.rows[index]=nil end
         local camera=ctx.camera();local viewport=camera and camera.ViewportSize
         local maximum=viewport and math.clamp(math.floor((viewport.Y-70)/54),1,8) or 8
-        self.window.Size=UDim2.new(0,210,0,32+math.min(#members,maximum)*54)
+        self.window.Size=UDim2.new(0,252,0,32+math.min(#members,maximum)*54)
         self.window.Visible=#members>0
     end
 
