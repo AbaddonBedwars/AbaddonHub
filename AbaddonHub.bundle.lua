@@ -433,7 +433,7 @@ return function(ctx, factories)
             if not self.active then return end
             self.active=false
             for c in pairs(self.connections) do
-                ctx.runtime:Clean(function() if c.Disconnect then c:Disconnect() else c:Destroy() end end)
+                ctx.runtime:Clean(function() if c.Disconnect then c:Disconnect();ctx.runtime.connections[c]=nil else c:Destroy() end end)
             end
             table.clear(self.connections)
             for object in pairs(self.objects) do ctx.runtime:Clean(function() object:Destroy() end) end
@@ -713,18 +713,36 @@ return function(ctx, factories)
     for _,name in ipairs({"BedAlarm","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP"}) do
         host:Register(name,factories[name](ctx))
     end
+    -- Distribute periodic visual work instead of refreshing every widget on the same frame.
+    local visual={TeamHP=true,StorageESP=true,BedPlates=true,ItemESP=true,CropESP=true,BeehiveESP=true,DraftKitDisplay=true}
+    local phase=0
+    for name,feature in pairs(host.features) do
+        if visual[name] then
+            phase=(phase+0.618034)%1
+            feature.elapsed=phase*(feature.interval or 0.2)
+        end
+    end
     ctx.runtime:Connect(ctx.RunService.Heartbeat,function(dt)
         host.uiElapsed=(host.uiElapsed or 0)+dt
-        if host.uiElapsed>=0.1 then host.uiElapsed=host.uiElapsed%0.1;host.ui:Refresh(true) end
+        if host.uiElapsed>=0.1 then
+            local start=os.clock()
+            host.uiElapsed=host.uiElapsed%0.1;host.ui:Refresh(true)
+            ctx.runtime:Measure("Contrast",start)
+        end
         local watching=false
         for name,feature in pairs(host.features) do
+            if not feature.Update then continue end
+            local interval=feature.interval or 0.2
+            if ctx.runtime.lowFPS and visual[name] then interval=interval*1.35 end
             feature.elapsed=(feature.elapsed or 0)+dt
-            if feature.elapsed>=(feature.interval or 0.2) then
-                feature.elapsed=0
+            if feature.elapsed>=interval then
+                feature.elapsed=visual[name] and feature.elapsed%interval or 0
                 if not feature.updating and (feature.alwaysTick or (feature.enabledKey and feature.settings[feature.enabledKey])) then
                     if feature.enabledKey or ctx.alarm.state().enabled then watching=true end
                     feature.updating=true
-                    local ok,err=xpcall(function() feature:Update(dt) end,debug.traceback)
+                    local start=os.clock()
+                    local ok,err=xpcall(feature.Update,debug.traceback,feature,dt)
+                    ctx.runtime:Measure(name,start)
                     feature.updating=false
                     if not ok then
                         if not feature.failed then warn("[AbaddonHub "..name.."] "..tostring(err));ctx.notify(name,"Update failed; see Output") end
@@ -754,7 +772,12 @@ return function(ctx, factories)
         local elapsed=0
         ctx.runtime:Connect(ctx.RunService.Heartbeat,function(dt)
             elapsed=elapsed+dt
-            if elapsed>=0.2 then elapsed=0;host.workspace:Update() end
+            if elapsed>=0.2 then
+                elapsed=elapsed%0.2
+                local start=os.clock()
+                host.workspace:Update()
+                ctx.runtime:Measure("Workspace",start)
+            end
         end)
     end
     host:RefreshTheme()
@@ -1752,6 +1775,8 @@ return function(ctx)
     feature.options={{"inventoryEspEnabled","Enabled"},{"inventoryArmor","Chestplate and hand"}}
     local bridge=ctx.bridge
     function feature:Clear()
+        if self.cleared then return end
+        self.cleared=true;self.lastSnapshot=nil
         for _,slot in ipairs(self.slots) do ctx.host:Item(slot,nil,true);slot.Frame.Visible=false end
         for _,slot in ipairs(self.armorSlots) do ctx.host:Item(slot,nil,false);slot.Frame.Visible=false end
         self.headshot.Image="";self.name.Text=""
@@ -1761,7 +1786,7 @@ return function(ctx)
     end
     function feature:Start()
         if self.scope then return end
-        self.scope=ctx.host:Scope();bridge:Discover()
+        self.cleared=false;self.scope=ctx.host:Scope();bridge:Discover()
         self.window=ctx.host:Window(self.scope,"InventoryESP_Window","Inventory ESP",180,0,UDim2.new(0.75,0,0.58,0))
         self.headshot=Instance.new("ImageLabel",self.window);self.headshot.Size=UDim2.new(0,28,0,28)
         self.headshot.Position=UDim2.new(0,10,0,32);self.headshot.BackgroundTransparency=1;self.headshot.Image=""
@@ -1795,6 +1820,11 @@ return function(ctx)
         if editing then inventory,available=ctx.runtime.widgetSamples.inventory,true
         else inventory,available=bridge:Inventory(player) end
         if not available or not inventory then self:Clear();return end
+        -- Only reuse an actual bridge snapshot, never an arbitrary mutable adapter table.
+        local snapshot=not editing and bridge.inventoryCache and bridge.inventoryCache[player]
+        if snapshot and snapshot.data==inventory and self.lastSnapshot==snapshot
+            and self.lastArmor==self.settings.inventoryArmor and self.name.Text==player.DisplayName then return end
+        self.cleared=false
         local items=bridge:InventoryItems(inventory)
         local statusHeight=inventory.equipmentOnly and 36 or 0
         self.status.Text=statusHeight>0 and "Full inventory unavailable" or ""
@@ -1835,11 +1865,12 @@ return function(ctx)
         self.armor.Position=UDim2.new(0,10,0,armorY);self.armor.Visible=#equipment>0
         local height=#equipment>0 and armorY+28+8 or 68+statusHeight+gridHeight+8
         ctx.host:HUD(self.window,true,width,height)
+        self.lastSnapshot=snapshot;self.lastArmor=self.settings.inventoryArmor
     end
     function feature:Changed() if self.scope then self:Update() end end
     function feature:Stop()
         if self.scope then self.scope:Close();self.scope=nil end
-        self.slots={};self.armorSlots={};self.target=nil;self.window=nil
+        self.slots={};self.armorSlots={};self.target=nil;self.window=nil;self.lastSnapshot=nil
     end
     return feature
 end
@@ -1860,19 +1891,27 @@ return function(ctx)
         local settings=feature and feature.settings
         local function enabled(key) return not settings or settings[scanner and key or key:gsub("^scanner","espInfo")] end
         local function filter(cached)
+            local mode=scanner and "scanner" or "esp"
+            local mask=0
+            for index,key in ipairs(cached.categories) do
+                if enabled(key) then mask=bit32.bor(mask,bit32.lshift(1,index-1)) end
+            end
+            local previous=cached[mode]
+            if previous and previous.mask==mask then return previous.items end
             local filtered,kit={}
             for index,item in ipairs(cached.items) do
                 local key=cached.categories[index]
-                if enabled(key) then
+                if bit32.btest(mask,bit32.lshift(1,index-1)) then
                     if scanner and key=="scannerKit" then kit=item else table.insert(filtered,item) end
                 end
             end
             if kit then table.insert(filtered,kit) end
+            cached[mode]={items=filtered,mask=mask}
             return filtered
         end
         local cached=self.cache[player]
         local wantRank=enabled("scannerRank")
-        if cached and cached.expires>os.clock() and (not wantRank or cached.rankRequested) then return filter(cached) end
+        if cached and cached.character==player.Character and cached.expires>os.clock() and (not wantRank or cached.rankRequested) then return filter(cached) end
         bridge:Discover()
         local inventory=bridge:Inventory(player)
         local items,categories={},{}
@@ -1885,7 +1924,7 @@ return function(ctx)
                 add({itemType=key,label=present(meta[key]) and tostring(meta[key]) or key,image=meta[key.."Image"],amount=1},"scanner"..key:sub(1,1):upper()..key:sub(2))
             end
         end
-        cached={items=items,categories=categories,rankRequested=wantRank,expires=os.clock()+0.2}
+        cached={character=player.Character,items=items,categories=categories,rankRequested=wantRank,expires=os.clock()+0.2}
         self.cache[player]=cached
         return filter(cached)
     end
@@ -1905,8 +1944,13 @@ return function(ctx)
         for index,item in ipairs(items) do
             local slot=record.slots[index]
             if not slot then slot=ctx.host:Slot(record.strip,pixels);slot.Frame.LayoutOrder=index;record.slots[index]=slot end
-            slot.Frame.Size=UDim2.new(0,pixels,0,pixels)
-            ctx.host:Item(slot,item,false);slot.Frame.Visible=true
+            if slot.pixels~=pixels then
+                slot.Frame.Size=UDim2.new(0,pixels,0,pixels);slot.pixels=pixels
+            end
+            if slot.kind~=item.itemType or slot.image~=item.image or slot.label~=item.label or not slot.rendered then
+                ctx.host:Item(slot,item,false);slot.Frame.Visible=true
+                slot.kind,slot.image,slot.label,slot.rendered=item.itemType,item.image,item.label,true
+            end
         end
         record.strip.Visible=#items>0
         record.strip.Size=UDim2.new(1,0,0,#items>0 and pixels or 0)
@@ -2008,14 +2052,20 @@ return function(ctx)
         end
         local settings=ctx.host.features.ESPInfo and ctx.host.features.ESPInfo.settings
         local nameHeight=(not settings or settings.espInfoName) and 19 or 0
+        local items=self:Items(player)
+        if record.items==items and record.nameHeight==nameHeight and record.color==color
+            and record.width==baseWidth and record.height==baseHeight and record.name.Text==player.DisplayName
+            and bb.Size==record.size then return end
+        record.items,record.nameHeight,record.color=items,nameHeight,color
+        record.width,record.height=baseWidth,baseHeight
         record.name.Visible=nameHeight>0
         record.name.Text=player.DisplayName;record.name.TextColor3=color
-        local items=self:Items(player)
         local height=self:Strip(record,items,25)
         record.strip.Position=UDim2.new(0,0,0,nameHeight)
         record.visual.Position=UDim2.new(0.5,0,0,nameHeight+height)
         local width=math.max(baseWidth,120,#items*28-3)
         bb.Size=UDim2.new(0,width,0,baseHeight+nameHeight+height)
+        record.size=bb.Size
     end
     function info:Dispose()
         for _,record in pairs(self.records) do
@@ -3238,9 +3288,12 @@ return function(ctx)
                 end
                 local across=lobby and 8 or 4
                 local x=(index-1)%across
-                row.button.Parent=panel.frame
-                row.button.Size=UDim2.new(1/across,-10,0,190)
-                row.button.Position=UDim2.new(x/across,8-x*6/across,0,62+200*math.floor((index-1)/across))
+                if row.button.Parent~=panel.frame then row.button.Parent=panel.frame end
+                if row.index~=index or row.across~=across then
+                    row.index,row.across=index,across
+                    row.button.Size=UDim2.new(1/across,-10,0,190)
+                    row.button.Position=UDim2.new(x/across,8-x*6/across,0,62+200*math.floor((index-1)/across))
+                end
                 row.name.Text=player.DisplayName
                 row.friend.Visible=row.friend.Image~="" and ctx.friends~=nil and ctx.friends:Contains(player.UserId)
                 local kit=player:GetAttribute("PlayingAsKits")
@@ -3253,8 +3306,11 @@ return function(ctx)
                 local label=kit and kit:gsub("_"," ") or "No kit"
                 local image=history:KitImage(kit)
                 if image=="" and kit and meta and type(meta.kitImage)=="string" then image=meta.kitImage end
-                host:Item(row.kit,{itemType=kit or "none",label=label,image=image,amount=1},false)
-                row.caption.Text=image~="" and label or ""
+                if row.image~=image or row.kitLabel~=label then
+                    row.image,row.kitLabel=image,label
+                    host:Item(row.kit,{itemType=kit or "none",label=label,image=image,amount=1},false)
+                    row.caption.Text=image~="" and label or ""
+                end
             end
         end
         for i=total+1,#self.panels do self.panels[i].frame.Visible=false;self.panels[i].outline.Enabled=false end
@@ -4811,6 +4867,9 @@ return function(ctx)
 
     function feature:Stop()
         if ctx.runtime.widgetEditing and ctx.runtime.active then return end
+        for _,row in ipairs(self.rows) do
+            if row.healthScope then row.healthScope:Close() end
+        end
         if self.scope then self.scope:Close();self.scope=nil end
         self.window=nil;self.list=nil;table.clear(self.rows)
     end
@@ -4858,6 +4917,35 @@ return function(ctx)
         return row
     end
 
+    function feature:Health(row,player,character,humanoid,style)
+        if not humanoid or humanoid.Health<=0 then character=nil;humanoid=nil end
+        local hp,maxHP,shield=host.health.Read(character,humanoid)
+        if row.hpValue==hp and row.maximum==maxHP and row.shield==shield and row.accent==style.accent then return end
+        row.hpValue,row.maximum,row.shield,row.accent=hp,maxHP,shield,style.accent
+        row.hp.Text=host.health.Compact(character,humanoid)
+        row.bar.BackgroundColor3=host:Contrast(style.accent)
+        host.health.Bar(row.bar,character,humanoid,style.accent,false)
+    end
+
+    function feature:WatchHealth(row,player,character,humanoid)
+        if row.owner==player and row.character==character and row.humanoid==humanoid then return end
+        if row.healthScope then row.healthScope:Close();row.healthScope=nil end
+        row.owner,row.character,row.humanoid=player,character,humanoid
+        row.hpValue=nil
+        if ctx.runtime.widgetEditing or not character or not humanoid then return end
+        local scope=host:Scope();row.healthScope=scope
+        local function refresh()
+            if not ctx.runtime.widgetEditing and player.Character==character then
+                self:Health(row,player,character,humanoid,ctx.style())
+            end
+        end
+        for _,key in ipairs({"Health","MaxHealth","TotalShield"}) do
+            scope:Connect(character:GetAttributeChangedSignal(key),refresh)
+        end
+        for _,key in ipairs({"Health","MaxHealth"}) do
+            scope:Connect(humanoid:GetPropertyChangedSignal(key),refresh)
+        end
+    end
     function feature:Update()
         if not self.settings.teamHpEnabled and not ctx.runtime.widgetEditing then self:Stop();return end
         if not self.window then self:Start();return end
@@ -4867,7 +4955,7 @@ return function(ctx)
             local row=self:Row(index)
             local character=player.Character
             local humanoid=character and character:FindFirstChildOfClass("Humanoid")
-            if not humanoid or humanoid.Health<=0 then character=nil;humanoid=nil end
+            self:WatchHealth(row,player,character,humanoid)
             local kit,image
             if ctx.runtime.widgetEditing then
                 kit=({"builder","archer","barbarian"})[index]
@@ -4883,7 +4971,10 @@ return function(ctx)
             if kit and (type(image)~="string" or image=="") then
                 image=host.features.DraftKitDisplay:KitImage(kit)
             end
-            host:Item(row.kit,{itemType=kit or "none",label=kit or "No kit",image=image},false)
+            if row.kitName~=kit or row.image~=image then
+                row.kitName,row.image=kit,image
+                host:Item(row.kit,{itemType=kit or "none",label=kit or "No kit",image=image},false)
+            end
             row.kit.Frame.BackgroundColor3=style.background;row.kit.Frame.BackgroundTransparency=0.2
             row.kit.Text.TextColor3=text
             row.name.Text=player.DisplayName;row.name.TextColor3=text
@@ -4891,11 +4982,14 @@ return function(ctx)
             row.friend.Visible=friend==true and row.friend.Image~=""
             row.name.Position=UDim2.new(0,row.friend.Visible and 72 or 54,0,2)
             row.name.Size=UDim2.new(1,row.friend.Visible and -150 or -132,0,22)
-            row.hp.Text=host.health.Compact(character,humanoid);row.hp.TextColor3=text
-            row.bar.BackgroundColor3=host:Contrast(style.accent)
-            host.health.Bar(row.bar,character,humanoid,style.accent,false)
+            row.hp.TextColor3=text
+            self:Health(row,player,character,humanoid,style)
         end
-        for index=#self.rows,#members+1,-1 do self.rows[index].frame:Destroy();self.rows[index]=nil end
+        for index=#self.rows,#members+1,-1 do
+            local row=self.rows[index]
+            if row.healthScope then row.healthScope:Close() end
+            row.frame:Destroy();self.rows[index]=nil
+        end
         local camera=ctx.camera();local viewport=camera and camera.ViewportSize
         local maximum=viewport and math.clamp(math.floor((viewport.Y-70)/54),1,8) or 8
         self.window.Size=UDim2.new(0,252,0,32+math.min(#members,maximum)*54)
@@ -5568,10 +5662,73 @@ local runtime = (function()
     if env._abaddonRuntime then env._abaddonRuntime:Dispose() end
     local self = {active = true, connections = {}, tasks = {}, owned = {}, serial = 0}
 
+    local metrics={}
+    local frames,elapsed,worst,slow=0,0,0,0
+    local smooth=1/60
+    function self:Frame(dt)
+        frames=frames+1;elapsed=elapsed+dt;worst=math.max(worst,dt)
+        if self.monitorLabel and elapsed>=2 then
+            if self.monitorLabel.Parent then self.monitorLabel.Text=self:Performance(true)
+            else self.monitorLabel=nil end
+        end
+        if dt>=0.05 then slow=slow+1 end
+        smooth=smooth+(math.min(dt,0.1)-smooth)*0.05
+        if smooth>1/40 then self.lowFPS=true elseif smooth<1/50 then self.lowFPS=false end
+    end
+    function self:Measure(key,start)
+        local ms=(os.clock()-start)*1000
+        local entry=metrics[key]
+        if not entry then entry={n=0,sum=0,peak=0};metrics[key]=entry end
+        entry.n=entry.n+1;entry.sum=entry.sum+ms;entry.peak=math.max(entry.peak,ms)
+    end
+    function self:Performance(reset)
+        local lines={string.format("Abaddon | %.1f FPS | worst %.1f ms | frames >=50 ms: %d | %.1f s",
+            frames/math.max(elapsed,0.001),worst*1000,slow,elapsed)}
+        local keys={}
+        for key in pairs(metrics) do table.insert(keys,key) end
+        table.sort(keys,function(a,b) return metrics[a].peak>metrics[b].peak end)
+        for _,key in ipairs(keys) do
+            local m=metrics[key]
+            table.insert(lines,string.format("%s | avg %.3f ms | max %.3f ms | %d calls",key,m.sum/m.n,m.peak,m.n))
+        end
+        local function count(t)
+            local n=0
+            for _ in pairs(t) do n=n+1 end
+            return n
+        end
+        table.insert(lines,string.format("Runtime | owned %d | connections %d | tasks %d",count(self.owned),count(self.connections),count(self.tasks)))
+        if reset then table.clear(metrics);frames,elapsed,worst,slow=0,0,0,0 end
+        return table.concat(lines,"\n")
+    end
+    function self:Monitor(show)
+        if not show then
+            if self.monitorGui then self.monitorGui:Destroy() end
+            self.monitorGui=nil;self.monitorLabel=nil
+            return
+        end
+        if not self.active or (self.monitorGui and self.monitorGui.Parent) then return end
+        local parent=game.Players.LocalPlayer:FindFirstChild("PlayerGui")
+        if not parent then return end
+        local screen=self:Own(Instance.new("ScreenGui",parent))
+        screen.Name="Abaddon_Performance";screen.ResetOnSpawn=false;screen.DisplayOrder=999998
+        local text=Instance.new("TextLabel",screen)
+        text.Name="Timings";text.Font=Enum.Font.Code;text.TextSize=13
+        text.BackgroundColor3=Color3.fromRGB(14,18,27);text.BackgroundTransparency=0.12
+        text.TextColor3=Color3.fromRGB(220,245,243);text.TextXAlignment=Enum.TextXAlignment.Left
+        text.Position=UDim2.new(0,10,0,10);text.Size=UDim2.new();text.AutomaticSize=Enum.AutomaticSize.XY
+        text.BorderSizePixel=0
+        local pad=Instance.new("UIPadding",text)
+        pad.PaddingLeft=UDim.new(0,10);pad.PaddingRight=pad.PaddingLeft
+        pad.PaddingTop=UDim.new(0,8);pad.PaddingBottom=pad.PaddingTop
+        Instance.new("UICorner",text).CornerRadius=UDim.new(0,8)
+        self:Performance(true)
+        text.Text="Abaddon | sampling 2 s"
+        self.monitorGui=screen;self.monitorLabel=text
+    end
     function self:Connect(signal, callback, owner)
         if not self.active then return nil end
         self.serial = self.serial + 1
-        if self.serial % 64 == 0 then
+        if self.serial % 256 == 0 then
             for c in pairs(self.connections) do
                 if not c.Connected then self.connections[c] = nil end
             end
@@ -5617,6 +5774,28 @@ local runtime = (function()
         local ok, err = pcall(callback)
         if not ok then warn('[AbaddonHub cleanup] ' .. tostring(err)) end
     end
+    -- One delayed worker per burst, with a bounded render budget per frame.
+    function self:QueueMarkers(callback)
+        local q=self.markerQueue
+        local job={run=callback,ready=os.clock()+0.5}
+        if q then table.insert(q,job);return end
+        q={job};self.markerQueue=q
+        self:Delay(0.5,function()
+            local i=1
+            while self.active and self.markerQueue==q and i<=#q do
+                local start=os.clock()
+                local limit=i+(self.lowFPS and 3 or 7)
+                repeat
+                    if q[i].ready>start then break end
+                    local fn=q[i].run;q[i].run=nil;i=i+1
+                    self:Clean(fn)
+                until i>#q or i>limit or os.clock()-start>=0.001
+                self:Measure("StrategicESP",start)
+                if i<=#q then task.wait(math.max(0,q[i].ready-os.clock())) end
+            end
+            if self.markerQueue==q then self.markerQueue=nil end
+        end)
+    end
     function self:Own(instance)
         self.owned[instance] = true
         local connection
@@ -5631,6 +5810,8 @@ local runtime = (function()
     function self:Dispose()
         if not self.active then return end
         self.active = false
+        self.markerQueue=nil
+        self:Monitor(false)
         for _,image in pairs(self.statusImages or {}) do self:Clean(function() image:Destroy() end) end
         self.statusImages=nil
         for c in pairs(self.connections) do self:Clean(function() c:Disconnect() end) end
@@ -6533,7 +6714,7 @@ end
 local function processTeslaObject(obj)
     if not isStrategicEspEnabled or obj.Name ~= "tesla_trap" or strategicBlockEnabled.tesla_trap == false then return end
     local generation = strategicGeneration
-    runtime:Delay(0.5, function()
+    runtime:QueueMarkers(function()
         if not isStrategicEspEnabled or generation ~= strategicGeneration then return end
         if not obj.Parent or strategicBlockEnabled.tesla_trap == false then return end
         local part = getStrategicAdornPart(obj)
@@ -6564,7 +6745,7 @@ local function processStrategicObject(obj)
     end
 
     local generation = strategicGeneration
-    runtime:Delay(0.5, function()
+    runtime:QueueMarkers(function()
         if not isStrategicEspEnabled or generation ~= strategicGeneration then return end
         if not obj or not obj.Parent then return end
         if strategicBlockEnabled[obj.Name] == false then return end
@@ -6601,6 +6782,7 @@ local function enableStrategicEsp()
 end
 
 local function disableStrategicEsp()
+    runtime.markerQueue=nil
     strategicGeneration = strategicGeneration + 1
     for c in pairs(strategicEspConnections) do
         c:Disconnect()
@@ -7118,6 +7300,13 @@ local playerEspNeedsCleanup = true
 runtime.playerEspHighlights={}
 runtime.highlights=featureFactories.HighlightManager({runtime=runtime,Players=game.Players})
 function runtime:ClearPlayerOutlines(target)
+    if target then
+        if self.playerEspHighlights[target] then
+            self.playerEspHighlights[target]=nil
+            self.highlights:Release(target,"esp")
+        end
+        return
+    end
     for player,highlight in pairs(self.playerEspHighlights) do
         if not target or player==target then
             self.playerEspHighlights[player]=nil
@@ -7154,8 +7343,7 @@ local function updatePlayerEsp()
                         or targetPlayer.TeamColor and targetPlayer.TeamColor.Color or Color3.new(1,1,1)
 
                     local pName   = targetPlayer.Name
-                    local baseHealth,maxHealth,shield=featureFactories.HealthDisplay.Read(char,hum)
-                    local ratio=shield>0 and 1 or math.clamp(baseHealth/maxHealth,0,1)
+
 
                     -- =================================================
                     -- 3-D adornments: Box (BoxHandleAdornment), Outline
@@ -7235,7 +7423,7 @@ local function updatePlayerEsp()
                         Instance.new("UICorner",hpBg).CornerRadius=UDim.new(0,2)
                         local hpFill=Instance.new("Frame",hpBg);hpFill.Name="HPFill"
                         hpFill.AnchorPoint=Vector2.new(0,1);hpFill.Position=UDim2.new(0,0,1,0)
-                        hpFill.Size=UDim2.new(1,0,ratio,0);hpFill.BorderSizePixel=0
+                        hpFill.Size=UDim2.new(1,0,0,0);hpFill.BorderSizePixel=0
                         hpFill.BackgroundColor3=teamColor
                         Instance.new("UICorner",hpFill).CornerRadius=UDim.new(0,2)
 
@@ -7293,8 +7481,7 @@ local function updatePlayerEsp()
                             local bg = hpSec:FindFirstChild("BarBG")
                             if bg then
                                 bg.BackgroundColor3=featureFactories.ColorContrast(teamColor);bg.BackgroundTransparency=0
-                                local f = bg:FindFirstChild("HPFill")
-                                if f then f.Size=UDim2.new(1,0,ratio,0);f.BackgroundColor3=teamColor end
+                                -- HealthDisplay updates both layers below.
                             end
                         end
 
@@ -7860,15 +8047,21 @@ runtime.ensureTargetInfoUI=function()
 end
 
 local scannerDt = 1 / 60
-runtime.updateTargetHUD=function()
+runtime.updateTargetHUD=function(tick)
     if runtime.widgetEditing then return end
     if targetInfoGui then
+        local nodes=runtime.scannerNodes
+        if not nodes or nodes.frame~=targetInfoGui then
+            nodes={frame=targetInfoGui,name=targetInfoGui:FindFirstChild("NameLabel"),
+                fill=targetInfoGui:FindFirstChild("HPFill",true),text=targetInfoGui:FindFirstChild("HPText",true)}
+            runtime.scannerNodes=nodes
+        end
         if isTargetScannerEnabled and currentTarget and isTargetInfoEnabled and currentTarget.Parent
             and currentTarget.Parent:FindFirstChild("Humanoid") and currentTarget.Parent.Humanoid.Health>0 then
             local hum = currentTarget.Parent and currentTarget.Parent:FindFirstChild("Humanoid")
             if hum then
                 local targetPlayer=Players:GetPlayerFromCharacter(currentTarget.Parent)
-                targetInfoGui:FindFirstChild("NameLabel").Text = targetPlayer and targetPlayer.DisplayName or currentTarget.Parent.Name
+                nodes.name.Text = targetPlayer and targetPlayer.DisplayName or currentTarget.Parent.Name
 
                 -- Плавний HP повзунок
                 local baseHealth,maxHealth,shield=featureFactories.HealthDisplay.Read(currentTarget.Parent,hum)
@@ -7883,12 +8076,12 @@ runtime.updateTargetHUD=function()
                     scannerDisplayHp = realRatio
                 end
 
-                local fillFrame = targetInfoGui:FindFirstChild("HPFill", true)
+                local fillFrame = nodes.fill
                 if fillFrame then
                     featureFactories.HealthDisplay.Bar(fillFrame.Parent,currentTarget.Parent,hum,currentThemeColor,false,scannerDisplayHp)
                 end
 
-                local hpText = targetInfoGui:FindFirstChild("HPText", true)
+                local hpText = nodes.text
                 if hpText then
                     hpText.Text = math.floor(baseHealth)..(shield>0 and " + "..math.ceil(shield) or "")
                 end
@@ -7900,12 +8093,16 @@ runtime.updateTargetHUD=function()
                 scannerLastHp = hum.Health
             end
         else
-            targetInfoGui:FindFirstChild("NameLabel").Text = ""
+            nodes.name.Text = ""
         end
         if runtime.featureHost then
             local host=runtime.featureHost
             local target=host.ctx.scannerTarget()
-            host.info:Scanner(target,targetInfoGui)
+            local now=os.clock()
+            if not tick or host.scannerPlayer~=target or not nodes.nextLayout or (target and now>=nodes.nextLayout) then
+                host.info:Scanner(target,targetInfoGui)
+                nodes.nextLayout=now+(runtime.lowFPS and 0.2 or 0.1)
+            end
             if host.scannerPlayer~=target then
                 host.scannerPlayer=target
                 local inventory=host.features.InventoryESP
@@ -7917,7 +8114,7 @@ runtime.updateTargetHUD=function()
     end
 end
 
-local function updateScanner()
+local function updateScanner(skipSearch)
     if not isTargetScannerEnabled then
         currentTarget = nil
         runtime.scannerLastSeen=nil;runtime.scannerShield=nil
@@ -7946,7 +8143,8 @@ local function updateScanner()
     -- Пошук цілі в конусі камери (до 30 студів)
     local myChar = player.Character
     local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    if myRoot then
+    if myRoot and not skipSearch then
+        local myTeam=player:GetAttribute("Team")
         local camLook = camera.CFrame.LookVector
         local camPos  = camera.CFrame.Position
         local SCAN_RANGE = 30
@@ -7958,7 +8156,6 @@ local function updateScanner()
             if p ~= player and p.Character then
                 local root = p.Character:FindFirstChild("HumanoidRootPart")
                 local hum  = p.Character:FindFirstChild("Humanoid")
-                local myTeam=player:GetAttribute("Team")
                 local isTeammate = (player.Team and p.Team and player.Team == p.Team)
                     or (myTeam~=nil and p:GetAttribute("Team")==myTeam)
                 if root and hum and hum.Health > 0 and not isTeammate then
@@ -7991,7 +8188,7 @@ local function updateScanner()
             scannerLastHp=nil;scannerDisplayHp=nil;scannerIsSpinning=false;scannerRotation=0
             destroyLockVisuals()
         end
-    else
+    elseif not myRoot then
         runtime.scannerLastSeen=nil;runtime.scannerShield=nil
         currentTarget=nil
         scannerLastHp=nil;scannerDisplayHp=nil;scannerIsSpinning=false;scannerRotation=0
@@ -8029,7 +8226,7 @@ local function updateScanner()
             end
         end
     end
-    runtime.updateTargetHUD()
+    runtime.updateTargetHUD(true)
 end
 
 -- === MENU: SPECTATE PLAYERS ===
@@ -10932,15 +11129,29 @@ fisherConnection = runtime:Connect(RS.RenderStepped, autoFishLoop)
 -- Main loop
 local espElapsed = 0.05
 mainLoopConnection = runtime:Connect(RS.RenderStepped, function(dt)
+    runtime:Frame(dt)
     scannerDt = dt
-    pcall(updateScanner)
-    pcall(updateTargetEsp)
+    if isTargetScannerEnabled or runtime.scannerWasEnabled~=false then
+        local start=os.clock()
+        local interval=runtime.lowFPS and 1/24 or 1/40
+        local elapsed=(runtime.scanElapsed or interval)+dt
+        local skip=elapsed<interval and runtime.scannerWasEnabled==true
+        runtime.scanElapsed=skip and elapsed or elapsed%interval
+        local ok=pcall(updateScanner,skip)
+        if ok then runtime.scannerWasEnabled=isTargetScannerEnabled end
+        runtime:Measure("Scanner",start)
+    end
+    if isTargetEspEnabled and runtime.lastTargetColor~=currentThemeColor then
+        if pcall(updateTargetEsp) then runtime.lastTargetColor=currentThemeColor end
+    elseif not isTargetEspEnabled then runtime.lastTargetColor=nil end
     
     -- Native adornments follow their Adornee automatically; refresh data at 20 Hz.
     espElapsed=espElapsed+dt
     if espElapsed>=0.05 then
         espElapsed=espElapsed%0.05
+        local start=os.clock()
         local success, err = pcall(updatePlayerEsp)
+        runtime:Measure("PlayerESP",start)
         if not success then warn("ESP Error:", err) end
     end
     
