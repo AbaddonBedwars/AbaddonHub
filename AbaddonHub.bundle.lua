@@ -4835,7 +4835,7 @@ end
     factories.AssetLoader = (function()
 -- Load optional local images without blocking hub startup.
 return function(io)
-    local names={"bed","friend","pearl_bed","pearl_player","moderator","spectator","eleminated"}
+    local names={"moderator","spectator","eleminated","bed","friend","pearl_bed","pearl_player"}
     local folder="AbaddonHub/Assets"
     local origin="https://raw.githubusercontent.com/dmitrik1488/AbaddonHubV2.3/main/"
     local loader={names=names,folder=folder}
@@ -4858,32 +4858,68 @@ return function(io)
     function loader:Load(cache,progress)
         local assets={}
         local madeFolder=false
-        for index,name in ipairs(names) do
+        local ready=0
+        for _,name in ipairs(names) do
             local file=name..".png";local path=folder.."/"..file
             if not io.active() then return nil end
-            local function prepare(download)
-                if download then
+            local stage="cache"
+            local function publish(filePath)
+                local last="Local image registration is unavailable"
+                for index=1,2 do
+                    local register=io.register
+                    if index==2 then register=io.alternate end
+                    if type(register)=="function" and (index==1 or register~=io.register) then
+                        stage="register"
+                        local ok,uri=pcall(register,filePath)
+                        if not io.active() then return nil end
+                        if ok and type(uri)=="string" and uri~="" then
+                            stage="preload"
+                            local checked,loaded=pcall(io.preload,uri)
+                            if checked and loaded then return uri end
+                            last=checked and "Roblox could not load the image" or tostring(loaded)
+                        else
+                            last=ok and "Empty image URI" or tostring(uri)
+                        end
+                    end
+                end
+                return nil,last
+            end
+            local function prepare()
+                local data=cache[name] and io.readfile(path)
+                if not png(data) then
+                    stage="folder"
                     if not madeFolder then
                         if not io.isfolder("AbaddonHub") then io.makefolder("AbaddonHub") end
                         if not io.isfolder(folder) then io.makefolder(folder) end
                         madeFolder=true
                     end
-                    local data=io.download(origin..file)
+                    stage="download"
+                    data=io.download(origin..file)
                     if not io.active() then return nil end
                     if not png(data) then error("Invalid PNG from GitHub",0) end
+                    stage="write"
                     io.writefile(path,data)
                     if io.readfile(path)~=data then error("Asset write could not be verified",0) end
                 end
-                local uri=io.register(path)
-                if type(uri)~="string" or uri=="" or not io.preload(uri) then error("Roblox could not load the image",0) end
-                return uri
+                local uri,reason=publish(path)
+                if uri or not io.active() then return uri end
+                if type(io.register)~="function" and type(io.alternate)~="function" then error(reason,0) end
+                -- Some local asset providers only accept a basename, or collide on generic filenames.
+                -- Reuse a byte-identical copy without overwriting any pre-existing different file.
+                stage="flat cache"
+                local flat="AbaddonHub_"..name.."_"..tostring(#data)..".png"
+                if not io.isfile(flat) then io.writefile(flat,data) end
+                if io.readfile(flat)~=data then error("Local copy mismatch: "..tostring(reason),0) end
+                local retry,err=publish(flat)
+                if not retry then error(tostring(reason).." / "..tostring(err),0) end
+                return retry
             end
-            if progress then progress(index-1,name) end
-            local ok,uri=pcall(prepare,not cache[name])
-            if not ok and cache[name] and io.active() then ok,uri=pcall(prepare,true) end
+            if progress then progress(ready,name) end
+            local ok,uri=pcall(prepare)
             if not io.active() then return nil end
-            if ok and uri then assets[name]=uri end
-            if progress then progress(index,name,assets[name]) end
+            if ok and uri then assets[name]=uri;ready=ready+1
+            elseif io.report then io.report(name,stage,uri) end
+            if progress then progress(ready,name,assets[name],not ok) end
         end
         return assets
     end
@@ -4957,11 +4993,11 @@ return function(runtime,parent,tweens,names)
     play(panel,0.35,{Position=UDim2.new(0.5,0,0.5,0),GroupTransparency=0})
     play(sealScale,0.5,{Scale=1})
     local intro={}
-    function intro:Progress(ready,name,uri)
+    function intro:Progress(ready,name,uri,failed)
         count.Text=string.format("%02d / %02d",ready,#names)
         fill.Size=UDim2.new(ready/#names,0,1,0)
         if uri then play(orbit,0.25,{Rotation=-35+ready*18}) end
-        status.Text=ready==#names and "Assets ready" or (uri and "Verified "..name..".png" or "Loading "..name..".png")
+        status.Text=failed and ("Unavailable: "..name..".png") or ready==#names and "Assets ready" or (uri and "Verified "..name..".png" or "Loading "..name..".png")
         if uri then images[name].Image=uri;play(images[name],0.18,{ImageTransparency=0}) end
     end
     function intro:Fail(reason)
@@ -5479,20 +5515,20 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 do
     local parent=Players.LocalPlayer:WaitForChild("PlayerGui")
     local provider=game:GetService("ContentProvider")
-    local register=getcustomasset or getsynasset
+    local partial={}
     local finished,expired=false,false
     local preloadProbe
     local loader=featureFactories.AssetLoader({
         isfile=isfile,readfile=readfile,writefile=writefile,isfolder=isfolder,makefolder=makefolder,
         active=function() return runtime.active and not expired end,
         download=function(url) return game:HttpGet(url) end,
-        register=function(path)
-            if type(register)~="function" then error("Local image registration is unavailable",0) end
-            return register(path)
+        register=getcustomasset,alternate=getsynasset,
+        report=function(name,stage,reason)
+            warn("[AbaddonHub] "..name..".png ("..stage.."): "..tostring(reason))
         end,
         preload=function(uri)
             local image=runtime:Own(Instance.new("ImageLabel"));preloadProbe=image
-            image.Image=uri
+            image.Visible=false;image.Image=uri;image.Parent=parent
             local success=false
             pcall(function()
                 provider:PreloadAsync({image},function(_,status) success=status==Enum.AssetFetchStatus.Success end)
@@ -5510,6 +5546,8 @@ do
     local assets,failure
     local worker=runtime:Spawn(function()
         local ok,value,message=pcall(loader.Load,loader,cache,function(...)
+            local _,name,uri=...
+            if uri then partial[name]=uri end
             if intro then intro:Progress(...) end
         end)
         if ok then assets,failure=value,message else failure=tostring(value) end
@@ -5525,9 +5563,9 @@ do
             runtime.tasks[worker]=nil
         end
         if preloadProbe then preloadProbe:Destroy();preloadProbe=nil end
-        warn("[AbaddonHub] Continuing without optional images: "..(failure or "Asset preparation timed out"))
+        warn("[AbaddonHub] Keeping loaded images: "..(failure or "Asset preparation timed out"))
     end
-    runtime.assets=assets or {}
+    runtime.assets=assets or partial
     if intro then intro:Finish() end
 end
 -- END ASSET STARTUP
@@ -5962,45 +6000,6 @@ end
 -- === PING STATS ===
 -- === NOTIFICATION SYSTEM ===
 
--- Native status icons stay visible until this exact ImageLabel has loaded.
-local function bindStaffIcon(label,kind)
-    local mod=kind=="moderator"
-    local out=kind=="eleminated"
-    if not mod and not out and kind~="spectator" then return end
-    local ink=Color3.fromRGB(23,22,39)
-    local tint=mod and Color3.fromRGB(255,202,83) or out and Color3.fromRGB(255,110,124) or Color3.fromRGB(103,233,255)
-    local icon=Instance.new("Frame",label)
-    icon.Name="StatusGlyph";icon.BackgroundTransparency=1;icon.Size=UDim2.new(1,0,1,0)
-    local function shape(x,y,w,h,color,rotation,radius)
-        local piece=Instance.new("Frame",icon)
-        piece.AnchorPoint=Vector2.new(0.5,0.5)
-        piece.Position=UDim2.new(x,0,y,0);piece.Size=UDim2.new(w,0,h,0)
-        piece.BackgroundColor3=color;piece.BorderSizePixel=0;piece.Rotation=rotation or 0
-        piece.ZIndex=label.ZIndex+1
-        Instance.new("UICorner",piece).CornerRadius=UDim.new(radius or 0.5,0)
-        return piece
-    end
-    shape(0.5,0.5,0.94,0.94,ink)
-    if mod then
-        shape(0.5,0.59,0.39,0.39,tint,45,0.15)
-        shape(0.5,0.42,0.56,0.39,tint,0,0.2)
-        shape(0.5,0.47,0.10,0.32,ink,40)
-        shape(0.38,0.53,0.10,0.18,ink,-43)
-    elseif out then
-        shape(0.5,0.5,0.14,0.68,tint,45)
-        shape(0.5,0.5,0.14,0.68,tint,-45)
-    else
-        shape(0.5,0.5,0.74,0.46,tint)
-        shape(0.5,0.5,0.34,0.34,ink)
-        shape(0.55,0.44,0.11,0.11,tint)
-    end
-    local function sync()
-        icon.Visible=label.Image=="" or not label.IsLoaded
-    end
-    if label.Image~="" then runtime:Connect(label:GetPropertyChangedSignal("IsLoaded"),sync,label) end
-    sync()
-end
-
 local function ensureNotifGui()
     if notifGui and notifGui.Parent then return end
     notifGui = Instance.new("ScreenGui", player.PlayerGui)
@@ -6056,23 +6055,21 @@ local function showNotification(title,lines,icon,duration)
     local width=math.min(notifCfg.w,math.max(200,viewport.X-32))
     local image=icon and runtime.assets and runtime.assets[icon]
     if type(image)~="string" or image=="" then image=nil end
-    local hasIcon=image~=nil or icon=="moderator" or icon=="spectator" or icon=="eleminated"
     local frame=Instance.new("TextButton",notifGui);frame.Name="Notification"
     frame.Text="";frame.AutoButtonColor=false;frame.BorderSizePixel=0;frame.ClipsDescendants=true
     frame.AnchorPoint=Vector2.new(1,1);frame.Position=UDim2.new(1,width+16,1,-24)
     Instance.new("UICorner",frame).CornerRadius=UDim.new(0,16)
     local badge=Instance.new("Frame",frame);badge.Name="NotificationBadge"
     badge.Size=UDim2.new(0,64,0,64);badge.Position=UDim2.new(0,16,0,16)
-    badge.BackgroundTransparency=0.82;badge.BorderSizePixel=0;badge.Visible=hasIcon
+    badge.BackgroundTransparency=0.82;badge.BorderSizePixel=0;badge.Visible=image~=nil
     Instance.new("UICorner",badge).CornerRadius=UDim.new(0,12)
-    if hasIcon then
+    if image then
         local label=Instance.new("ImageLabel",badge);label.Name="NotificationIcon"
         label.Size=UDim2.new(1,-12,1,-12);label.Position=UDim2.new(0,6,0,6)
-        label.BackgroundTransparency=1;label.ScaleType=Enum.ScaleType.Fit;label.Image=image or ""
-        bindStaffIcon(label,icon)
+        label.BackgroundTransparency=1;label.ScaleType=Enum.ScaleType.Fit;label.Image=image
     end
     local labels={}
-    local left=hasIcon and 96 or 18
+    local left=image and 96 or 18
     local contentWidth=math.max(50,width-left-18)
     local function text(name,value,y,bold)
         local label=Instance.new("TextLabel",frame);label.Name=name
@@ -7487,7 +7484,6 @@ local function updateStaffStatsList(leaving)
         icon.Size=UDim2.new(0,30,0,30);icon.AnchorPoint=Vector2.new(0,0.5);icon.Position=UDim2.new(0,8,0.5,0)
         icon.BackgroundTransparency=1;icon.ScaleType=Enum.ScaleType.Fit
         icon.Image=(runtime.assets and runtime.assets[entry.kind]) or ""
-        bindStaffIcon(icon,entry.kind)
         local name=Instance.new("TextLabel")
         name.Name="Nickname";name.Size=UDim2.new(1,-54,1,0);name.Position=UDim2.new(0,46,0,0)
         name.BackgroundTransparency=1;name.Text=entry.name;name.TextColor3=entry.color or Color3.new(1,1,1)
