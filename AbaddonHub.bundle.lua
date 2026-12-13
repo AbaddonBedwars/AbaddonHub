@@ -6218,27 +6218,90 @@ local function applyStrategicTransparency(adornment, value)
     local target = adornment.Adornee
     local key = adornment:GetAttribute("StrategicKey")
         or (adornment.Name == "ESP_TeslaBox" and "tesla_trap") or (target and target.Name)
-    adornment.Transparency = strategicBlockEnabled[key] == false and 1 or value
+    local visible = strategicBlockEnabled[key] ~= false
+    adornment.Transparency = visible and value or 1
+    for _,piece in ipairs(adornment:GetChildren()) do
+        if piece:IsA("BoxHandleAdornment") then
+            piece.Color3 = adornment.Color3
+            piece.Transparency = adornment.Transparency
+        elseif piece:IsA("BillboardGui") then
+            piece.Enabled = visible
+            local diamond = piece.Diamond
+            diamond.BackgroundColor3 = adornment.Color3
+            diamond.BackgroundTransparency = value * 0.65
+            diamond.Code.TextTransparency = value * 0.55
+            diamond.Code.TextColor3 = runtime:Contrast(adornment.Color3)
+            diamond.Rim.Transparency = value
+        end
+    end
 end
 
 local function createStrategicAdornment(targetPart, color, customSize, customCFrame, blockName)
     if not isStrategicEspEnabled or not runtime.active or not targetPart then return end
     if activeStrategicAdornments[targetPart] then return end
-
-    local adornment = Instance.new("BoxHandleAdornment")
-    adornment.Name = "ESP_Box"
-    adornment:SetAttribute("StrategicKey", blockName or targetPart.Name)
-    adornment.Adornee = targetPart
-    adornment.Size = customSize or Vector3.new(3, 3, 3)
-    adornment.CFrame = customCFrame or CFrame.new(0, 0, 0)
-    adornment.Color3 = color
-    adornment.Transparency = strategicBoxTransparency
-    adornment.AlwaysOnTop = true
-    adornment.ZIndex = 10
+    local key = blockName or targetPart.Name
+    local size = customSize or Vector3.new(3,3,3)
+    local x,y,z = size.X/2, -size.Y/2, size.Z/2
+    local arm = math.min(0.76, x*0.55, z*0.55)
+    local thickness = math.min(0.105, arm/3)
+    local rise = math.min(0.64, size.Y*0.45)
+    -- One corner post owns the whole marker so existing teardown stays atomic.
+    local adornment
+    local function bar(cx,cy,cz,w,h,d)
+        local part = Instance.new("BoxHandleAdornment")
+        part.Name = "Corner"
+        part.Adornee = targetPart
+        part.Size = Vector3.new(w,h,d)
+        local offset = CFrame.new(cx,cy,cz)
+        part.CFrame = customCFrame and customCFrame * offset or offset
+        part.Color3 = color
+        part.AlwaysOnTop = true
+        part.ZIndex = 10
+        if adornment then part.Parent = adornment else adornment = part end
+    end
+    for sx=-1,1,2 do
+        for sz=-1,1,2 do
+            bar(sx*x,y+rise/2,sz*z,thickness,rise,thickness)
+            bar(sx*(x-arm/2),y,sz*z,arm,thickness,thickness)
+            bar(sx*x,y,sz*(z-arm/2),thickness,thickness,arm)
+        end
+    end
+    adornment.Name = key=="tesla_trap" and "ESP_TeslaBox" or "ESP_Box"
+    adornment:SetAttribute("StrategicKey",key)
+    local codes = {pumpkin="PK",melon="ML",carrot="CR",chicken_egg_block="EG",
+        soulvine_flower="SV",crystalheart_flower="CH",tearbloom_flower="TB",
+        beehive="BH",pinata="PN",satellite_dish="SD",tesla_trap="TS"}
+    local tag = Instance.new("BillboardGui",adornment)
+    tag.Name = "Beacon"
+    tag.Adornee = targetPart
+    tag.AlwaysOnTop = true
+    tag.LightInfluence = 0
+    tag.StudsOffsetWorldSpace = Vector3.new(0,size.Y/2+0.72,0)
+    tag.Size = UDim2.new(0.38,24,0.38,24)
+    tag.MaxDistance = 160
+    local diamond = Instance.new("Frame",tag)
+    diamond.Name = "Diamond"
+    diamond.AnchorPoint = Vector2.new(0.5,0.5)
+    diamond.Position = UDim2.new(0.5,0,0.5,0)
+    diamond.Size = UDim2.new(0.68,0,0.68,0)
+    diamond.Rotation = 45
+    diamond.BorderSizePixel = 0
+    Instance.new("UICorner",diamond).CornerRadius = UDim.new(0.22,0)
+    local rim = Instance.new("UIStroke",diamond)
+    rim.Name = "Rim";rim.Color = Color3.fromRGB(15,19,28);rim.Thickness = 1.6
+    local code = Instance.new("TextLabel",diamond)
+    code.Name = "Code";code.Text = codes[key] or "?"
+    code:SetAttribute("ExplicitTextColor",true)
+    code.BackgroundTransparency = 1;code.Rotation = -45
+    code.Size = UDim2.new(1,0,1,0);code.Font = Enum.Font.GothamBold
+    code.TextScaled = true
+    local limit = Instance.new("UITextSizeConstraint",code)
+    limit.MinTextSize = 9;limit.MaxTextSize = 16
+    applyStrategicTransparency(adornment,strategicBoxTransparency)
     adornment.Parent = strategicEspFolder
     activeStrategicAdornments[targetPart] = adornment
 
-    -- Надійна автоочистка: AncestryChanged + Heartbeat polling
+    -- Remove the complete marker when its part leaves the world.
     local cleaned = false
     local pollConn
     local function cleanup()
@@ -6261,64 +6324,17 @@ local function createStrategicAdornment(targetPart, color, customSize, customCFr
     strategicEspConnections[pollConn] = true
 end
 
--- Tesla ESP: 1 куб на модель tesla_trap, без дублювання, з надійною автоочисткою
+-- Tesla uses the same marker, fitted to its own part.
 local function processTeslaObject(obj)
-    if not isStrategicEspEnabled or strategicBlockEnabled["tesla_trap"] == false then return end
-    if obj.Name ~= "tesla_trap" then return end
-    -- Не дублюємо
-    if activeStrategicAdornments[obj] then return end
-
+    if not isStrategicEspEnabled or obj.Name ~= "tesla_trap" or strategicBlockEnabled.tesla_trap == false then return end
     local generation = strategicGeneration
     runtime:Delay(0.5, function()
         if not isStrategicEspEnabled or generation ~= strategicGeneration then return end
-        -- Перевіряємо чи ще існує після затримки
-        if not obj or not obj.Parent then return end
-        if strategicBlockEnabled["tesla_trap"] == false then return end
-        -- Перевіряємо ще раз на дублювання (могло з'явитись за час затримки)
-        if activeStrategicAdornments[obj] then return end
-
-        -- Знаходимо BasePart для адорнування
-        local targetPart = nil
-        if obj:IsA("BasePart") then
-            targetPart = obj
-        elseif obj:IsA("Model") then
-            targetPart = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
+        if not obj.Parent or strategicBlockEnabled.tesla_trap == false then return end
+        local part = getStrategicAdornPart(obj)
+        if part then
+            createStrategicAdornment(part,TESLA_COLOR,part.Size+Vector3.new(0.3,0.3,0.3),nil,"tesla_trap")
         end
-        if not targetPart then return end
-
-        local box = Instance.new("BoxHandleAdornment")
-        box.Name = "ESP_TeslaBox"
-        box:SetAttribute("StrategicKey", "tesla_trap")
-        box.Adornee = targetPart
-        box.Size = targetPart.Size + Vector3.new(0.3, 0.3, 0.3)
-        box.CFrame = CFrame.new(0, 0, 0)
-        box.Color3 = TESLA_COLOR
-        box.Transparency = strategicBoxTransparency
-        box.AlwaysOnTop = true
-        box.ZIndex = 10
-        box.Parent = strategicEspFolder
-        activeStrategicAdornments[obj] = box
-
-        -- Надійна автоочистка: AncestryChanged + Heartbeat polling
-        local cleaned = false
-        local function cleanup()
-            if cleaned then return end
-            cleaned = true
-            if activeStrategicAdornments[obj] then
-                pcall(function() activeStrategicAdornments[obj]:Destroy() end)
-                activeStrategicAdornments[obj] = nil
-            end
-        end
-
-        local connection
-        connection = runtime:Connect(obj.AncestryChanged, function()
-            if not obj:IsDescendantOf(workspace) then
-                cleanup()
-                strategicEspConnections[connection] = nil
-                connection:Disconnect()
-            end
-        end)
-        strategicEspConnections[connection] = true
     end)
 end
 
@@ -9647,7 +9663,7 @@ local function createVisualWindow()
                 -- tesla: оновлюємо існуючі кубики або скануємо нові
                 for obj, adorn in pairs(activeStrategicAdornments) do
                     if adorn and adorn.Parent and adorn.Name == "ESP_TeslaBox" then
-                        adorn.Transparency = enabled and strategicBoxTransparency or 1
+                        applyStrategicTransparency(adorn, strategicBoxTransparency)
                     end
                 end
                 if enabled then
@@ -9660,7 +9676,7 @@ local function createVisualWindow()
             else
                 for obj, adorn in pairs(activeStrategicAdornments) do
                     if adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment") and (adorn:GetAttribute("StrategicKey") or obj.Name) == name then
-                        adorn.Transparency = enabled and strategicBoxTransparency or 1
+                        applyStrategicTransparency(adorn, strategicBoxTransparency)
                     end
                 end
                 if enabled then
@@ -9719,7 +9735,7 @@ local function createVisualWindow()
         trLbl.Size = UDim2.new(1,0,0,14); trLbl.BackgroundTransparency = 1
         trLbl.TextColor3 = Color3.new(1,1,1); trLbl.Font = Enum.Font.GothamBold; trLbl.TextSize = 10
         trLbl.TextXAlignment = Enum.TextXAlignment.Left
-        trLbl.Text = "Box Transparency: "..math.floor(strategicBoxTransparency*100).."%"
+        trLbl.Text = "Marker Transparency: "..math.floor(strategicBoxTransparency*100).."%"
         local trBg = Instance.new("TextButton", trFr)
         trBg.Size = UDim2.new(1,0,0,10); trBg.Position = UDim2.new(0,0,0,18)
         trBg.BackgroundColor3 = Color3.fromRGB(40,40,40); trBg.BackgroundTransparency = 0.5
@@ -9733,7 +9749,7 @@ local function createVisualWindow()
         sliderSyncFns["strategicBoxTransparency"] = function(v)
             strategicBoxTransparency = v
             trFill.Size = UDim2.new(v/0.9,0,1,0)
-            trLbl.Text = "Box Transparency: "..math.floor(v*100).."%"
+            trLbl.Text = "Marker Transparency: "..math.floor(v*100).."%"
             for _, adorn in pairs(activeStrategicAdornments) do
                 if adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment") then
                     applyStrategicTransparency(adorn, v)
@@ -9749,7 +9765,7 @@ local function createVisualWindow()
                 local v = math.clamp(math.floor(rx*90+0.5)/100, 0, 0.9)
                 strategicBoxTransparency = v
                 trFill.Size = UDim2.new(v/0.9,0,1,0)
-                trLbl.Text = "Box Transparency: "..math.floor(v*100).."%"
+                trLbl.Text = "Marker Transparency: "..math.floor(v*100).."%"
                 for _, adorn in pairs(activeStrategicAdornments) do
                     if adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment") then
                     applyStrategicTransparency(adorn, v)
