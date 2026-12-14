@@ -3017,6 +3017,10 @@ return function(ctx)
     local stats={rows={},slots={},historySlots={},metadataSlots={},open=false}
     local host,bridge=ctx.host,ctx.bridge
     local history=host.features.DraftKitDisplay
+    local function mix(a,b,t)
+        return Color3.new(a.R+(b.R-a.R)*t,a.G+(b.G-a.G)*t,a.B+(b.B-a.B)*t)
+    end
+    local neutral=Color3.fromRGB(128,133,148)
     local function humanoid(player) return player and player.Character and player.Character:FindFirstChildOfClass("Humanoid") end
     local function left(label) label.TextXAlignment=Enum.TextXAlignment.Left;return label end
     local function byName(a,b)
@@ -3134,19 +3138,20 @@ return function(ctx)
             self:Update()
         end)
         self.detectorButton.Name="detectEnabled"
-        self.expanded=true
+        self.expanded=false
         self.expandDetector=self:Button(panel,"",UDim2.new(0,32,0,32),UDim2.new(1,-42,0,10),function()
             self.expanded=not self.expanded
             self.options.Visible=self.expanded
+            self:RefreshDetector()
             host.controls:Disclosure(self.expandDetector,self.expanded)
         end)
-        host.controls:Disclosure(self.expandDetector,true)
+        host.controls:Disclosure(self.expandDetector,false)
         panel=Instance.new("Frame",panel);panel.Name="DetectorOptions";panel.BackgroundTransparency=1
-        panel.Size=UDim2.new(1,0,1,-46);panel.Position=UDim2.new(0,0,0,46);self.options=panel
+        panel.Size=UDim2.new(1,0,1,-46);panel.Position=UDim2.new(0,0,0,46);self.options=panel;panel.Visible=false
         self.status=text("Status",0,22,14)
         self.sources=text("Sources",22,29,11)
-        local function choice(key,caption,y)
-            local b=self:Button(panel,caption,UDim2.new(1,-20,0,28),UDim2.new(0,10,0,y),function()
+        local function choice(key,caption,col,y)
+            local b=self:Button(panel,caption,UDim2.new(0.5,-13,0,28),UDim2.new(col*0.5,col==0 and 10 or 3,0,y),function()
                 host:Set(detector,key,not detector.settings[key])
                 self:Update()
             end)
@@ -3157,10 +3162,13 @@ return function(ctx)
             host:Set(detector,"detectLevel",detector.settings.detectLevel%3+1)
             self:Update()
         end)
-        for index,key in ipairs(detector.checks) do choice("detect"..key,"Detect "..key,94+(index-1)*31) end
-        self.count=text("Flags",344,24,13)
+        for index,key in ipairs(detector.checks) do
+            choice("detect"..key,key,(index-1)%2,94+math.floor((index-1)/2)*34)
+        end
+        panel=self.tools
+        self.count=text("Flags",56,24,13)
         local list=Instance.new("ScrollingFrame",panel)
-        list.Name="AlertHistory";list.BackgroundTransparency=1;list.BorderSizePixel=0
+        self.alertHistory=list;list.Name="AlertHistory";list.BackgroundTransparency=1;list.BorderSizePixel=0
         list.Size=UDim2.new(1,-24,0,110);list.Position=UDim2.new(0,12,0,370)
         list.AutomaticCanvasSize=Enum.AutomaticSize.Y;list.CanvasSize=UDim2.new();list.ScrollBarThickness=3
         self.log=left(host:Text(list,"Recent","",UDim2.new(1,-6,0,0),nil,12))
@@ -3170,11 +3178,27 @@ return function(ctx)
         local d=self.detector
         self.toggleTools.Text=self.toolsOpen and "Close Player Tools" or "Player Tools"
         if not self.toolsOpen then return end
+        local visible=self.expanded or d.settings.detectEnabled or d.total>0
+        if self.lastExpanded~=self.expanded or self.lastVisible~=visible then
+            self.lastExpanded,self.lastVisible=self.expanded,visible
+            self.count.Visible=visible;self.alertHistory.Visible=visible
+            local y=self.expanded and 282 or 56
+            self.tools.Size=UDim2.new(0,264,0,self.expanded and 536 or visible and 286 or 52)
+            self.count.Position=UDim2.new(0,12,0,y)
+            self.alertHistory.Position=UDim2.new(0,12,0,y+32)
+            self.alertHistory.Size=UDim2.new(1,-24,1,-y-44)
+        end
+        if not visible then return end
+        if self.lastTotal~=d.total or self.lastAlert~=d.recent[1] then
+            self.lastTotal,self.lastAlert=d.total,d.recent[1]
+            self.count.Text="RECENT ALERTS    /    "..d.total
+            self.log.Text=d.total==0 and "No alerts" or table.concat(d.recent,"\n")
+        end
+        if not self.expanded then return end
         self.status.Text=d:Status()
         self.level.Text="Strictness  ·  "..d.presets[d.settings.detectLevel]
         self.sources.Text=d.scope and ("Combat  "..(d.damage and "ready" or "unavailable").."   /   Break  "..(d.breaks and "ready" or "unavailable")) or "Flags are estimates. Click a card to review."
-        self.count.Text="Alerts  ·  "..d.total
-        self.log.Text=d.total==0 and "No alerts" or table.concat(d.recent,"\n")
+
     end
     function stats:Start(parent)
         self.scope=host:Scope()
@@ -3186,6 +3210,8 @@ return function(ctx)
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10);self.frame=frame
         self.title=host:Text(frame,"WinTitle","Player Stats",UDim2.new(1,-28,0,36),UDim2.new(0,14,0,6),20)
         left(self.title);self.title.Size=UDim2.new(0,132,0,36)
+        self.summary=host:Text(frame,"RosterSummary","",UDim2.new(0,260,0,32),UDim2.new(1,-284,0,9),13)
+        self.summary.TextXAlignment=Enum.TextXAlignment.Right
         self:BuildPlayerTools()
         self.panels={}
         local roster=Instance.new("ScrollingFrame",frame);roster.Name="Players";roster.Size=UDim2.new(1,-24,1,-64)
@@ -3198,19 +3224,19 @@ return function(ctx)
             self.selected=nil;self:Update()
         end)
         self.close.TextSize=22
-        left(host:Text(drawer,"ProfileTitle","Player details",UDim2.new(1,-66,0,32),UDim2.new(0,14,0,8),16))
+        self.profileTitle=left(host:Text(drawer,"ProfileTitle","PLAYER PROFILE",UDim2.new(1,-66,0,32),UDim2.new(0,14,0,8),13))
         local detail=Instance.new("ScrollingFrame",drawer);detail.Name="Details";detail.Position=UDim2.new(0,14,0,52)
         detail.Size=UDim2.new(1,-28,1,-64);detail.BackgroundTransparency=1;detail.BorderSizePixel=0;detail.ScrollBarThickness=3
         detail.AutomaticCanvasSize=Enum.AutomaticSize.Y;detail.CanvasSize=UDim2.new();self.detail=detail
         local detailLayout=Instance.new("UIListLayout",detail);detailLayout.Padding=UDim.new(0,8);detailLayout.SortOrder=Enum.SortOrder.LayoutOrder
-        self.name=self:Label(detail,"Identity","Select a player",24,16);self.name.LayoutOrder=1;self.name.TextWrapped=true;self.name.AutomaticSize=Enum.AutomaticSize.Y
+        self.name=self:Label(detail,"Identity","Select a player",26,19);self.name.LayoutOrder=1;self.name.TextWrapped=true;self.name.AutomaticSize=Enum.AutomaticSize.Y
         self.health=self:Label(detail,"Health","",24);self.health.LayoutOrder=2
         self.bar=Instance.new("Frame",detail);self.bar.Name="HealthBar";self.bar.Size=UDim2.new(1,-4,0,16);self.bar.BorderSizePixel=0;self.bar.LayoutOrder=3
         Instance.new("UICorner",self.bar).CornerRadius=UDim.new(1,0)
         local fill=Instance.new("Frame",self.bar);fill.Name="HPFill";fill.Size=UDim2.new(1,0,1,0);fill.BorderSizePixel=0
         Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
         self.facts=self:Label(detail,"Facts","",38,12);self.facts.AutomaticSize=Enum.AutomaticSize.Y;self.facts.TextWrapped=true;self.facts.TextYAlignment=Enum.TextYAlignment.Top;self.facts.LayoutOrder=4
-        self.spectateButton=self:Button(detail,"Spectate",UDim2.new(0,150,0,30),nil,function() self:ToggleSpectate() end);self.spectateButton.LayoutOrder=5
+        self.spectateButton=self:Button(detail,"Spectate",UDim2.new(1,-4,0,34),nil,function() self:ToggleSpectate() end);self.spectateButton.LayoutOrder=5
         self.metadata=Instance.new("Frame",detail);self.metadata.BackgroundTransparency=1;self.metadata.LayoutOrder=6
         local ml=Instance.new("UIListLayout",self.metadata);ml.FillDirection=Enum.FillDirection.Horizontal;ml.Padding=UDim.new(0,5)
         self.inventoryTitle=self:Label(detail,"InventoryTitle","Inventory",24);self.inventoryTitle.LayoutOrder=7
@@ -3290,18 +3316,24 @@ return function(ctx)
         Instance.new("UICorner",badge).CornerRadius=UDim.new(0,12)
         local title=left(host:Text(frame,"TeamName","",UDim2.new(1,-132,0,44),UDim2.new(0,66,0,8),19))
         title.TextTruncate=Enum.TextTruncate.AtEnd
-        local count=host:Text(frame,"Count","",UDim2.new(0,60,0,44),UDim2.new(1,-66,0,8),15)
+        local count=host:Text(frame,"Count","",UDim2.new(0,58,0,26),UDim2.new(1,-72,0,17),13)
+        count.BackgroundTransparency=0;count.BorderSizePixel=0
+        Instance.new("UICorner",count).CornerRadius=UDim.new(1,0)
+        local tag=host:Text(frame,"LocalTeam","YOUR TEAM",UDim2.new(0,74,0,26),UDim2.new(1,-152,0,17),11)
+        tag.Visible=false
         local inset=Instance.new("Frame",frame);inset.Name="OwnTeam"
         inset.BackgroundTransparency=1;inset.Position=UDim2.new(0,2,0,2);inset.Size=UDim2.new(1,-4,1,-4)
         Instance.new("UICorner",inset).CornerRadius=UDim.new(0,12)
         local outline=Instance.new("UIStroke",inset);outline.Thickness=3;outline.Enabled=false
-        local panel={frame=frame,badge=badge,title=title,count=count,outline=outline}
+        self.paintDirty=true
+        local panel={frame=frame,tag=tag,badge=badge,title=title,count=count,outline=outline}
         self.panels[index]=panel
         return panel
     end
     function stats:UpdateRoster(revision)
         local groups,lookup,seen={},{},{}
-        for _,player in ipairs(ctx.Players:GetPlayers()) do
+        local roster=ctx.Players:GetPlayers()
+        for _,player in ipairs(roster) do
             local id=bridge:Team(player)
             local key=id or ""
             local group=lookup[key]
@@ -3329,6 +3361,8 @@ return function(ctx)
             return a.id<b.id
         end)
         local lobby=#groups==1 and not groups[1].id
+        self.summary.Text=lobby and (#roster.." PLAYERS") or (#groups.." GROUPS    /    "..#roster.." PLAYERS")
+        self.summary.Visible=self.selected==nil
         local columns=lobby and 1 or 2
         local total=lobby and 1 or math.max(4,#groups)
         local top,height=0,0
@@ -3344,19 +3378,27 @@ return function(ctx)
                 height=62+200*math.max(1,math.ceil(n/(lobby and 8 or 4)))
             end
             panel.frame.Visible=true
-            panel.frame.Position=UDim2.new(col/columns,col*4,0,top)
-            panel.frame.Size=UDim2.new(1/columns,columns==1 and -4 or -8,0,height)
+            if panel.top~=top or panel.height~=height or panel.columns~=columns then
+                panel.top,panel.height,panel.columns=top,height,columns
+                panel.frame.Position=UDim2.new(col/columns,col*4,0,top)
+                panel.frame.Size=UDim2.new(1/columns,columns==1 and -4 or -8,0,height)
+            end
             panel.title.Text=group and group.name or "Waiting for team"
             panel.count.Text=tostring(#players)..(group and group.id and #players<=4 and " / 4" or "")
             panel.badge.Text=group and (group.id and (tonumber(group.id) and group.id or tostring(i)) or "?") or "–"
-            panel.badge.BackgroundColor3=group and group.color or Color3.fromRGB(128,133,148)
+            local tint=group and group.color or neutral
+            if panel.tint~=tint then
+                panel.tint=tint;panel.badge.BackgroundColor3=tint;self.paintDirty=true
+            end
             panel.outline.Enabled=mine~=nil and group==mine
+            panel.tag.Visible=panel.outline.Enabled
+            panel.title.Size=UDim2.new(1,panel.tag.Visible and -220 or -146,0,44)
             if panel.outline.Enabled then panel.outline.Color=group.color or ctx.style().accent end
             if col==columns-1 or i==total then top+=height+12 end
             for index,player in ipairs(players) do
                 local row=self.rows[player]
                 if not row then
-                    row={scope=host:Scope()};self.rows[player]=row
+                    row={scope=host:Scope()};self.rows[player]=row;self.paintDirty=true
                     row.button=self:Button(panel.frame,"",UDim2.new(),nil,function()
                         if self.selected~=player then self.detail.CanvasPosition=Vector2.new(0,0) end
                         self.selected=player;self:Update()
@@ -3375,7 +3417,7 @@ return function(ctx)
                 end
                 local across=lobby and 8 or 4
                 local x=(index-1)%across
-                if row.button.Parent~=panel.frame then row.button.Parent=panel.frame end
+                if row.panel~=panel then row.panel=panel;row.button.Parent=panel.frame;self.paintDirty=true end
                 if row.index~=index or row.across~=across then
                     row.index,row.across=index,across
                     row.button.Size=UDim2.new(1/across,-10,0,190)
@@ -3402,7 +3444,9 @@ return function(ctx)
             end
         end
         for i=total+1,#self.panels do self.panels[i].frame.Visible=false;self.panels[i].outline.Enabled=false end
-        self.roster.CanvasSize=UDim2.new(0,0,0,top-12)
+        if self.canvasHeight~=top then
+            self.canvasHeight=top;self.roster.CanvasSize=UDim2.new(0,0,0,top-12)
+        end
         for player,row in pairs(self.rows) do if not seen[player] then row.scope:Close();self.rows[player]=nil end end
         if not seen[self.selected] then self.selected=nil end
         self:Drawer(self.selected~=nil)
@@ -3435,7 +3479,7 @@ return function(ctx)
         for i,item in ipairs(items) do
             local slot=slots[i]
             if not slot then
-                slot=host:Slot(parent,46);slots[i]=slot;slot.Frame.Size=UDim2.new(0,46,0,58)
+                self.paintDirty=true;slot=host:Slot(parent,46);slots[i]=slot;slot.Frame.Size=UDim2.new(0,46,0,58)
                 slot.Icon.Size=UDim2.new(0,42,0,42);slot.Amount.Position=UDim2.new(0,0,0,44)
                 slot.Amount.Size=UDim2.new(1,0,0,12);slot.Amount.TextXAlignment=Enum.TextXAlignment.Center
                 slot.Amount.TextYAlignment=Enum.TextYAlignment.Center;slot.Amount.TextScaled=false;slot.Amount.TextSize=10
@@ -3464,7 +3508,9 @@ return function(ctx)
         if self.revision~=revision or not self.open then return end
         local player=self.selected
         if not player then
-            self:Theme()
+            self:RefreshPaint()
+            if not self.profileFilled then return end
+            self.profileFilled=false
             self.name.Text="";self.health.Text="";self.facts.Text=""
             self.bar.Visible=false
             self:Slots(self.inventory,self.slots,{},true);self:Slots(self.history,self.historySlots,{},false)
@@ -3472,6 +3518,7 @@ return function(ctx)
             self.inventoryTitle.Text="Inventory";self.historyStatus.Text="";self.inventoryDiagnostics.Visible=false
             return
         end
+        self.profileFilled=true
         self.bar.Visible=true
         local char=player.Character;local hum=humanoid(player)
         local health,maximum,shield=host.health.Read(char,hum)
@@ -3508,36 +3555,52 @@ return function(ctx)
         for _,item in ipairs(cache and cache.kits or {}) do table.insert(kits,{itemType=item.kit,label=item.kit,image=history:KitImage(item.kit),order=item.order,amount=1}) end
         self:Slots(self.history,self.historySlots,kits,false)
         self.historyStatus.Text=history.pending[player.UserId] and "Loading history..." or (not cache or not cache.kits) and "History unavailable" or #kits==0 and "No kit history" or ""
-        self:Theme()
+        self:RefreshPaint()
+    end
+    function stats:RefreshPaint()
+        if self.paintDirty or self.paintedPlayer~=self.selected or self.paintedEnabled~=self.detector.settings.detectEnabled then
+            self:Theme()
+        end
     end
     function stats:Theme()
         if not self.frame then return end
         local style=ctx.style();self.frame.BackgroundColor3=style.background;self.frame.BackgroundTransparency=style.transparency
-        self.tools.BackgroundColor3=style.background
+        local ink=host:Contrast(style.background)
+        local surface=mix(style.background,ink,0.07)
+        self.title.TextColor3=ink;self.summary.TextColor3=ink;self.summary.TextTransparency=0.22
+        self.tools.BackgroundColor3=surface
+        self.profileTitle.TextColor3=host:Contrast(surface)
+        self.profileTitle.TextTransparency=0.24
         local active=self.detector.settings.detectEnabled
-        self.detectorButton.BackgroundColor3=active and style.accent or Color3.fromRGB(40,40,40)
-        self.detectorButton.BackgroundTransparency=active and 0.3 or 0.6
+        self.paintDirty=false;self.paintedPlayer=self.selected;self.paintedEnabled=active
+        self.detectorButton.BackgroundColor3=active and style.accent or style.background
+        self.detectorButton.BackgroundTransparency=0.04
         self.detectorButton.TextColor3=host:Contrast(self.detectorButton.BackgroundColor3)
         for _,button in ipairs({self.toggleTools,self.level}) do
             button.BackgroundColor3=style.accent;button.TextColor3=host:Contrast(style.accent)
         end
-        self.drawer.BackgroundColor3=style.background;self.drawer.BackgroundTransparency=0.08
+        self.drawer.BackgroundColor3=surface;self.drawer.BackgroundTransparency=0.02
         self.close.BackgroundColor3=style.accent;self.close.TextColor3=host:Contrast(style.accent)
         for _,panel in ipairs(self.panels) do
-            panel.frame.BackgroundColor3=style.background;panel.frame.BackgroundTransparency=0.18
+            local tint=panel.tint or neutral
+            panel.frame.BackgroundColor3=mix(style.background,tint,0.14);panel.frame.BackgroundTransparency=0.04
+            panel.card=mix(style.background,ink,0.045)
+            panel.portrait=mix(panel.card,tint,0.16)
+            panel.count.BackgroundColor3=panel.card
             panel.badge.TextColor3=host:Contrast(panel.badge.BackgroundColor3)
-            panel.title.TextColor3=host:Contrast(style.background);panel.count.TextColor3=panel.title.TextColor3
+            panel.title.TextColor3=host:Contrast(panel.frame.BackgroundColor3)
+            panel.count.TextColor3=host:Contrast(panel.card);panel.tag.TextColor3=panel.title.TextColor3
         end
         self.bar.BackgroundColor3=host:Contrast(style.accent)
         for _,button in ipairs({self.stopHudButton,self.spectateButton,self.inventoryDiagnostics}) do button.BackgroundColor3=style.accent;button.BackgroundTransparency=0.25;button.TextColor3=host:Contrast(style.accent) end
         self.spectateHUD.BackgroundColor3=style.background;self.spectateHUD.BackgroundTransparency=style.transparency
         self.spectateName.TextColor3=host:Contrast(style.background)
         for player,row in pairs(self.rows) do
-            row.button.BackgroundColor3=self.selected==player and style.accent or style.background;row.button.BackgroundTransparency=0.25
+            row.button.BackgroundColor3=self.selected==player and style.accent or row.panel.card;row.button.BackgroundTransparency=0
             row.name.TextColor3=host:Contrast(row.button.BackgroundColor3)
             row.caption.TextColor3=row.name.TextColor3;row.caption.TextTransparency=0.2
-            row.kit.Frame.BackgroundColor3=style.background;row.kit.Frame.BackgroundTransparency=0.15
-            row.kit.Text.TextColor3=host:Contrast(style.background)
+            row.kit.Frame.BackgroundColor3=row.panel.portrait;row.kit.Frame.BackgroundTransparency=0
+            row.kit.Text.TextColor3=host:Contrast(row.panel.portrait)
         end
         for _,slots in ipairs({self.slots,self.historySlots,self.metadataSlots}) do
             for _,slot in ipairs(slots) do slot.Frame.BackgroundColor3=style.background;slot.Text.TextColor3=host:Contrast(style.background);slot.Amount.TextColor3=slot.Text.TextColor3 end
