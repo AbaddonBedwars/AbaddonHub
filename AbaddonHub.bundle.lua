@@ -37,6 +37,18 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
+    fisher={type="boolean",default=false},
+    fishGame={type="boolean",default=true},
+    fishCast={type="boolean",default=false},
+    fishGui={type="boolean",default=false},
+    fishLoot={type="boolean",default=false},
+    fishBlacklist={type="string",default="iron"},
+    fishReactionMin={type="number",min=0,max=1,step=0.01,default=0.06},
+    fishReactionMax={type="number",min=0,max=1,step=0.01,default=0.19},
+    fishClicksMin={type="number",min=3,max=20,step=1,default=8},
+    fishClicksMax={type="number",min=3,max=20,step=1,default=13},
+    fishDelayMin={type="number",min=0,max=5,step=0.1,default=0.3},
+    fishDelayMax={type="number",min=0,max=5,step=0.1,default=1.2},
     disableAnimations={type="boolean",default=false},
     detectEnabled={type="boolean",default=false},
     detectLevel={type="number",min=1,max=3,step=1,default=2},
@@ -540,13 +552,29 @@ return function(ctx, factories)
         for index, option in ipairs(options) do
             local key,label=option[1],option[2]
             local rule=factories.Schema[key]
-            local height=rule.type=="number" and 36 or 28
+            local height=rule.type=="number" and 36 or rule.type=="string" and 48 or 28
             local row=Instance.new("Frame",parent);row.Size=UDim2.new(1,0,0,height)
             row.LayoutOrder=index
             table.insert(rows,{row=row,height=height,key=key})
             row.BackgroundTransparency=1
             if baseY then row.Position=UDim2.new(0,0,0,offset) end
-            if rule.type=="boolean" then
+            if rule.type=="string" then
+                local title=self:Text(row,"SettingLabel",label,UDim2.new(1,0,0,17),nil,11)
+                title.TextXAlignment=Enum.TextXAlignment.Left
+                local box=Instance.new("TextBox",row);box.Name=key;box.ClearTextOnFocus=false
+                box.Size=UDim2.new(1,0,0,28);box.Position=UDim2.new(0,0,0,19);box.BorderSizePixel=0
+                box.Font=Enum.Font.Gotham;box.TextSize=12;box.PlaceholderText="iron, wool ..."
+                Instance.new("UICorner",box).CornerRadius=UDim.new(0,7)
+                local function refresh()
+                    if ctx.UIS.GetFocusedTextBox==nil or ctx.UIS:GetFocusedTextBox()~=box then box.Text=feature.settings[key] end
+                    box.BackgroundColor3=ctx.style().background;box.TextColor3=self:Contrast(box.BackgroundColor3)
+                end
+                table.insert(self.refreshers,refresh)
+                ctx.runtime:Connect(box.FocusLost,function()
+                    local value=box.Text:lower():gsub("[^%w_,%s%-]",""):sub(1,128)
+                    box.Text=value;self:Set(feature,key,value)
+                end)
+            elseif rule.type=="boolean" then
                 local button=Instance.new("TextButton",row);button.Size=UDim2.new(1,0,1,0)
                 button.Font=Enum.Font.Gotham;button.TextSize=12;button.AutoButtonColor=false;button.BorderSizePixel=0
                 Instance.new("UICorner",button).CornerRadius=UDim.new(0,12)
@@ -632,9 +660,10 @@ return function(ctx, factories)
         local options={}
         for _,option in ipairs(feature.options) do if option[1]~=feature.enabledKey then table.insert(options,option) end end
         local parent=feature.category=="Autokit" and ctx.runtime.autokitList or ctx.visualList
-        local section=Instance.new("Frame",parent);section.Name=name.."Section"
+        local existing=name=="AutoFish" and ctx.runtime.fisherPanel
+        local section=existing and existing.section or Instance.new("Frame",parent);section.Name=name.."Section"
         section.Size=UDim2.new(1,0,0,32);section.BackgroundTransparency=1;section.ClipsDescendants=true
-        local button=(name=="TargetScanner" and ctx.runtime.targetScannerButton) or Instance.new("TextButton",section)
+        local button=existing and existing.button or (name=="TargetScanner" and ctx.runtime.targetScannerButton) or Instance.new("TextButton",section)
         button.Parent=section;button.Size=UDim2.new(1,#options>0 and -36 or 0,0,32);button.Position=UDim2.new(0,0,0,0)
         button.Font=Enum.Font.Gotham;button.TextSize=14;button.Text=feature.title or (name=="TargetScanner" and "Target Scanner" or name);button.AutoButtonColor=false;button.BorderSizePixel=0
         if not button:FindFirstChildOfClass("UICorner") then Instance.new("UICorner",button).CornerRadius=UDim.new(0,12) end
@@ -741,7 +770,7 @@ return function(ctx, factories)
     host.features.CheatDetector=factories.CheatDetector(ctx)
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP"}) do
+    for _,name in ipairs({"BedAlarm","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish"}) do
         host:Register(name,factories[name](ctx))
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
@@ -6346,6 +6375,184 @@ return function(ctx)
     return drop
 end
     end)()
+    factories.AutoFish = (function()
+-- Event-driven fishing UI. No callbacks are replaced and no result is submitted here.
+return function(ctx)
+    local bridge=ctx.bridge
+    local f={category="Autokit",title="AutoFish",enabledKey="fisher",interval=0.025}
+    f.options={{"fisher","Enabled"},{"fishGame","Auto minigame"},{"fishGui","Pause in menus"},
+        {"fishReactionMin","Release min (s)"},{"fishReactionMax","Release max (s)"},
+        {"fishClicksMin","Min clicks / s"},{"fishClicksMax","Max clicks / s"},
+        {"fishCast","Auto cast"},{"fishDelayMin","Cast delay min (s)"},{"fishDelayMax","Cast delay max (s)"},
+        {"fishLoot","Show loot drops"},{"fishBlacklist","Skip loot (comma-separated)"}}
+    local function range(a,b) return a+math.random()*(b-a) end
+    local function visible(node,root)
+        while node and node~=root do
+            if node:IsA("GuiObject") and node.Visible==false then return false end
+            if node:IsA("ScreenGui") and node.Enabled==false then return false end
+            node=node.Parent
+        end
+        return node==root
+    end
+    function f:Input(held)
+        if self.held==held then return end
+        local ok=pcall(ctx.fishInput,held)
+        if ok then self.held=held
+        elseif not self.warned then
+            self.warned=true;ctx.notify("AutoFish","Mouse input unavailable")
+        end
+    end
+    function f:Reset()
+        self:Input(false)
+        self.castAt=nil;self.releaseAt=nil;self.nextTap=0
+    end
+    function f:Changed()
+        self:Reset()
+        self.skip={}
+        for item in self.settings.fishBlacklist:lower():gmatch("[%w_%-]+") do self.skip[item]=true end
+    end
+    function f:Loot(event)
+        local drops=type(event)=="table" and type(event.dropData)=="table" and event.dropData.drops
+        if type(drops)~="table" then return end
+        local all,items=true,{}
+        for _,drop in pairs(drops) do
+            if type(drop)~="table" or type(drop.itemType)~="string" then all=false
+            else
+                local key=drop.itemType
+                if not self.skip[key:lower()] then all=false end
+                table.insert(items,tostring(tonumber(drop.amount) or 1).." × "..key:gsub("_"," "))
+            end
+        end
+        if #items==0 then return end
+        if self.settings.fishLoot then ctx.notify("AutoFish",table.concat(items,", ")) end
+        if all and not self:Blocked() then
+            local char=ctx.player.Character
+            local hum=char and char:FindFirstChildOfClass("Humanoid")
+            if hum and hum.Health>0 then self:Reset();hum.Jump=true end
+        end
+    end
+    function f:BindLoot()
+        local scope=self.scope
+        local signal=bridge:Field("FishFound")
+        local remotes=bridge:Field("Remotes")
+        local client=bridge:Field("ClientScript") or bridge:Field("Client") or type(remotes)=="table" and remotes.Client
+        if not signal and client then
+            local ok,event=pcall(function() return client:Get("FishFound") end)
+            if ok then signal=event end
+        end
+        if not signal and ctx.runtime.FindRemote then signal=ctx.runtime:FindRemote("FishFound") end
+        if self.scope==scope and scope.active then self.bound=bridge:ConnectEvent(scope,signal,function(event) self:Loot(event) end) end
+    end
+    function f:Blocked()
+        if ctx.UIS.GetFocusedTextBox and ctx.UIS:GetFocusedTextBox() then return true end
+        if not self.settings.fishGui then return false end
+        if ctx.menuOpen and ctx.menuOpen() then return true end
+        local app,layers=bridge:Controller("AppController"),bridge:Field("Layers")
+        if app and layers and app.isLayerOpen then
+            local ok,open=pcall(app.isLayerOpen,app,layers.MAIN)
+            return ok and open
+        end
+        return false
+    end
+    function f:Start()
+        if self.scope then return end
+        if ctx.runtime.syncFisher then ctx.runtime.syncFisher(true) end
+        self.scope=ctx.host:Scope()
+        self.held=false;self.warned=false;self.nextLoot=0;self.nextProbe=0
+        self.games={};self.bobbers={}
+        self:Changed()
+        local function track(obj)
+            if obj.Name=="Minigame" then self.games[obj]=true
+            elseif obj.Parent and obj.Parent.Name=="Minigame" then self.games[obj.Parent]=true end
+        end
+        self.gui=ctx.player:FindFirstChild("PlayerGui") or ctx.gui.Parent
+        self.scope:Connect(self.gui.DescendantAdded,track)
+        self.scope:Connect(self.gui.DescendantRemoving,function(obj)
+            self.games[obj]=nil
+            if obj==self.game or obj==self.marker or obj==self.zone then
+                self:Reset();self.game=nil;self.marker=nil;self.zone=nil
+            end
+        end)
+        for _,obj in ipairs(self.gui:GetDescendants()) do track(obj) end
+        local function bobber(obj)
+            if obj.Name=="fisherman_bobber" then self.bobbers[obj]=true end
+        end
+        self.scope:Connect(ctx.workspace.ChildAdded,bobber)
+        self.scope:Connect(ctx.workspace.ChildRemoved,function(obj) self.bobbers[obj]=nil end)
+        for _,obj in ipairs(ctx.workspace:GetChildren()) do bobber(obj) end
+        self.scope:Connect(ctx.player.CharacterAdded,function() self:Reset() end)
+        bridge:Discover()
+    end
+    function f:Stop()
+        if self.scope then self:Reset();self.scope:Close();self.scope=nil end
+        self.gui=nil;self.games=nil;self.bobbers=nil;self.game=nil;self.marker=nil;self.zone=nil;self.bound=nil
+        if ctx.runtime.syncFisher then ctx.runtime.syncFisher(false) end
+    end
+    function f:Cast(now,char)
+        local s=self.settings
+        local ref=char:FindFirstChild("HandInvItem")
+        local tool=ref and ref:IsA("ObjectValue") and ref.Value or char:FindFirstChildOfClass("Tool")
+        local name=tool and tool.Name
+        if not name then
+            local state=bridge:ToolState()
+            name=state and state.hand and state.hand.itemType
+        end
+        if type(name)~="string" or not (name=="fishing_rod" or name:match("^fishing_rod_[123]$")) then self:Reset();return end
+        for obj in pairs(self.bobbers) do
+            if obj:GetAttribute("ProjectileShooter")==ctx.player.UserId then self:Reset();return end
+        end
+        self.castAt=self.castAt or now+range(s.fishDelayMin,s.fishDelayMax)
+        if now>=self.castAt then
+            self:Input(true);self.releaseAt=now+0.18
+            self.castAt=now+2.5+range(s.fishDelayMin,s.fishDelayMax)
+        end
+    end
+    function f:Update()
+        if not self.scope then return end
+        local s=self.settings
+        local now=os.clock()
+        if self.releaseAt and now>=self.releaseAt then self:Input(false);self.releaseAt=nil end
+        if not self.bound and now>=self.nextLoot and (s.fishLoot or next(self.skip)) then
+            self.nextLoot=now+5;self:BindLoot()
+            return
+        end
+        if not self.game and not self.held and now<self.nextProbe then return end
+        self.nextProbe=now+0.1
+        local char=ctx.player.Character
+        local hum=char and char:FindFirstChildOfClass("Humanoid")
+        if not hum or hum.Health<=0 or self:Blocked() then self:Reset();return end
+        local active
+        for node in pairs(self.games) do
+            if visible(node,self.gui) then
+                local marker,zone=node:FindFirstChild("Marker"),node:FindFirstChild("FishZone")
+                if marker and zone and marker.AbsoluteSize.X>0 and zone.AbsoluteSize.X>0
+                    and visible(marker,node) and visible(zone,node) then
+                    active=node;self.marker=marker;self.zone=zone;break
+                end
+            end
+        end
+        if self.game~=active then self:Reset();self.game=active end
+        if not active then
+            if s.fishCast then self:Cast(now,char) else self:Reset() end
+            return
+        end
+        if not s.fishGame or now<self.nextTap then return end
+        local marker,zone=self.marker,self.zone
+        local width=marker.AbsoluteSize.X
+        local delta=zone.AbsolutePosition.X+zone.AbsoluteSize.X/2-marker.AbsolutePosition.X-width/2
+        if delta>width*0.2 then
+            self.releaseAt=nil;self:Input(true)
+        elseif delta< -width*0.2 then
+            self:Input(false);self.releaseAt=nil
+            self.nextTap=now+range(s.fishReactionMin,s.fishReactionMax)
+        else
+            local period=1/range(s.fishClicksMin,s.fishClicksMax)
+            self:Input(true);self.releaseAt=now+period*0.5;self.nextTap=now+period
+        end
+    end
+    return f
+end
+    end)()
     return factories
 end)()
 -- END GENERATED FEATURES
@@ -6642,7 +6849,6 @@ local savedLayoutPositions  = {}  -- name  -> {xS,xO,yS,yO} (persisted to config
 -- === ЗМІННІ ПІДКЛЮЧЕНЬ ===
 local mainLoopConnection = nil
 local staffStatsConnection = nil
-local fisherConnection = nil 
 
 -- === ЗМІННІ МОДУЛІВ ===
 local isStaffStatsEnabled = false
@@ -6762,8 +6968,6 @@ local autokitWin = nil
 
 -- Fisher Autokit
 local isFisherEnabled = false
-local isClickingFish = false
-local TARGET_FISH_IMAGE = "rbxassetid://7976208326"
 
 -- HitChams
 local isHitChamsEnabled  = false
@@ -7501,78 +7705,6 @@ local function disableOreEsp()
 end
 
 -- === AUTOKIT LOGIC ===
-
--- === FISHER LOGIC LOOP ===
-local function setMouseState(state)
-    if isClickingFish == state then return end
-    isClickingFish = state
-    
-    if state then
-        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
-    else
-        VirtualInputManager:SendMouseButtonEvent(0, 0, 0, false, game, 1)
-    end
-end
-
-local fishCandidates = {}
-local function trackFishCandidate(obj)
-    if obj:IsA("ImageLabel") then fishCandidates[obj] = true end
-end
-do
-    local pg = player:WaitForChild("PlayerGui")
-    for _, obj in ipairs(pg:GetDescendants()) do trackFishCandidate(obj) end
-    runtime:Connect(pg.DescendantAdded, trackFishCandidate)
-    runtime:Connect(pg.DescendantRemoving, function(obj) fishCandidates[obj] = nil end)
-end
-
-local function autoFishLoop()
-    if not isFisherEnabled then 
-        if isClickingFish then setMouseState(false) end
-        return 
-    end
-
-    local playerGui = player:FindFirstChild("PlayerGui")
-    if not playerGui then return end
-
-    local foundGame = false
-
-    for obj in pairs(fishCandidates) do
-        if obj.Parent and obj:IsDescendantOf(playerGui) and obj.Image == TARGET_FISH_IMAGE then
-            local fishZone = obj.Parent
-            if fishZone and fishZone:IsA("Frame") then
-                local container = fishZone.Parent
-                if container then
-                    local marker = nil
-                    for _, child in ipairs(container:GetChildren()) do
-                        if child:IsA("Frame") and child.ZIndex == 3 then
-                            marker = child
-                            break
-                        end
-                    end
-
-                    if marker then
-                        foundGame = true
-                        local markerPos = marker.AbsolutePosition.X
-                        local zonePos = fishZone.AbsolutePosition.X
-                        local zoneSize = fishZone.AbsoluteSize.X
-                        local zoneCenter = zonePos + (zoneSize / 2)
-                        local markerCenter = markerPos + (marker.AbsoluteSize.X / 2)
-
-                        if markerCenter < zoneCenter then
-                            setMouseState(true)
-                        else
-                            setMouseState(false)
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    if not foundGame and isClickingFish then
-        setMouseState(false)
-    end
-end
 
 local vector = {
     create = function(x, y, z)
@@ -8958,12 +9090,11 @@ local function createAutokitWindow()
         end
         updMain()
         
-        runtime:Connect(main.MouseButton1Click, function() 
-            isFisherEnabled = not isFisherEnabled
-            activeButtonStates[main] = isFisherEnabled
-            if not isFisherEnabled and isClickingFish then setMouseState(false) end
-            updMain()
-        end)
+        runtime.fisherPanel={section=c,button=main}
+        runtime.syncFisher=function(enabled)
+            isFisherEnabled=enabled
+            buttonSyncFns.fisher(enabled)
+        end
     end
     
     createSectionFisher()
@@ -11157,7 +11288,7 @@ local function validateState(input)
             elseif rule.type=="number" then ranges[key]={rule.min,rule.max} end
         end
     end
-    local strings = {theme=true, targetEspName=true, friendNick1=true, friendNick2=true, friendNick3=true}
+    local strings = {fishBlacklist=true,theme=true, targetEspName=true, friendNick1=true, friendNick2=true, friendNick3=true}
     local binds = {espBind=true, friendBind=true, primeBind=true}
     local sounds = {hitSoundId=true, bedAlarmSoundId=true}
     local blocks = {pumpkin=true, melon=true, carrot=true, chicken_egg_block=true, soulvine_flower=true,
@@ -11612,7 +11743,7 @@ pcall(function()
                 isTargetInfoEnabled    = d.targetScanner
             end
 
-            -- Fisher (permanent loop, just set flag)
+            -- Keep the legacy button state in sync with the feature host.
             if d.fisher ~= nil then
                 isFisherEnabled = d.fisher
             end
@@ -11675,7 +11806,6 @@ runtime.cleanup = function()
     isBedAlarmEnabled = false
     isServerHitboxEnabled = false
     isHitSoundEnabled = false
-    runtime:Clean(function() setMouseState(false) end)
     runtime:Clean(stopAlarm)
     runtime:Clean(staffUntrackAll)
     runtime:Clean(disableStrategicEsp)
@@ -11829,7 +11959,6 @@ _mainInputConn = runtime:Connect(UIS.InputBegan, function(input, gpe)
 end)
 
 -- === CONNECT ALL LOOPS ===
-fisherConnection = runtime:Connect(RS.RenderStepped, autoFishLoop)
 
 
 
@@ -11920,6 +12049,7 @@ do
         visualList=visualWin:FindFirstChild("List"),makeDraggable=makeDraggable,applyLayoutPos=applyLayoutPos,
         camera=function() return workspace.CurrentCamera end,
         menuOpen=function() return isMenuOpen end,
+        fishInput=function(held) VirtualInputManager:SendMouseButtonEvent(0,0,0,held,game,1) end,
         closeMenu=function()
             if not isMenuOpen then return end
             isMenuOpen=false
@@ -12336,59 +12466,55 @@ local function showConfirm(title, msg, onYes)
     local bg = Instance.new("Frame", sg)
     bg.Size = UDim2.new(1,0,1,0)
     bg.BackgroundColor3 = Color3.fromRGB(0,0,0)
-    bg.BackgroundTransparency = 0.55
+    bg.BackgroundTransparency = 0.38
     bg.BorderSizePixel = 0
     bg.Active = true
 
-    local tc = themeColor()
-
-    local dlg = Instance.new("Frame", sg)
-    dlg.Size = UDim2.new(0, 310, 0, 140)
-    dlg.AnchorPoint = Vector2.new(0.5, 0.5)
-    dlg.Position = UDim2.new(0.5, 0, -0.5, 0) -- start above screen
-    dlg.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
-    dlg.BackgroundTransparency = 0.1
-    dlg.BorderSizePixel = 0
-    Instance.new("UICorner", dlg).CornerRadius = UDim.new(0, 12)
-    local stroke = Instance.new("UIStroke", dlg)
-    stroke.Color = tc; stroke.Thickness = 1.5; stroke.Transparency = 0.3
-
-    -- Slide in from top
-    local TS2 = game:GetService("TweenService")
-    TS2:Create(dlg, TweenInfo.new(instant and 0 or 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
-        Position = UDim2.new(0.5, 0, 0.5, 0)
-    }):Play()
-
-    local titleLbl = Instance.new("TextLabel", dlg)
-    titleLbl.Size = UDim2.new(1,-20,0,28)
-    titleLbl.Position = UDim2.new(0,10,0,10)
-    titleLbl.BackgroundTransparency = 1
-    titleLbl.Text = title
-    titleLbl.Font = Enum.Font.GothamBlack
-    titleLbl.TextSize = 15
-    titleLbl.TextColor3 = tc
-    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-
-    local bodyLbl = Instance.new("TextLabel", dlg)
-    bodyLbl.Size = UDim2.new(1,-20,0,44)
-    bodyLbl.Position = UDim2.new(0,10,0,40)
-    bodyLbl.BackgroundTransparency = 1
-    bodyLbl.Text = msg
-    bodyLbl.Font = Enum.Font.Gotham
-    bodyLbl.TextSize = 12
-    bodyLbl.TextColor3 = Color3.fromRGB(210,210,210)
-    bodyLbl.TextWrapped = true
-    bodyLbl.TextXAlignment = Enum.TextXAlignment.Left
+    local style=uiStyle()
+    local ink=foreground(style.background)
+    local action=({["Update Config"]="Update",["Replace Config"]="Replace",["Delete Config"]="Delete"})[title] or "Confirm"
+    local tint=action=="Delete" and Color3.fromRGB(243,82,100) or style.accent
+    local dlg=Instance.new("Frame",sg)
+    dlg.Name="Confirmation";dlg.Size=UDim2.new(0,408,0,204)
+    dlg.AnchorPoint=Vector2.new(0.5,0.5)
+    dlg.Position=UDim2.new(0.5,0,0.5,instant and 0 or 12)
+    dlg.BackgroundColor3=style.background;dlg.BackgroundTransparency=0;dlg.BorderSizePixel=0
+    Instance.new("UICorner",dlg).CornerRadius=UDim.new(0,16)
+    local stroke=Instance.new("UIStroke",dlg)
+    stroke.Color=ink;stroke.Transparency=0.8;stroke.Thickness=1
+    local scale=Instance.new("UIScale",dlg)
+    local function resize()
+        local size=bg.AbsoluteSize
+        if size and size.X>0 and size.Y>0 then scale.Scale=math.clamp(math.min((size.X-28)/408,(size.Y-28)/204),0.1,1) end
+    end
+    resize()
+    manager:Connect(bg:GetPropertyChangedSignal("AbsoluteSize"),resize)
+    local TS2=game:GetService("TweenService")
+    if not instant then
+        TS2:Create(dlg,TweenInfo.new(0.16,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),{Position=UDim2.new(0.5,0,0.5,0)}):Play()
+    end
+    local mark=Instance.new("Frame",dlg)
+    mark.Position=UDim2.new(0,22,0,24);mark.Size=UDim2.new(0,4,0,22)
+    mark.BorderSizePixel=0;mark.BackgroundColor3=tint
+    Instance.new("UICorner",mark).CornerRadius=UDim.new(1,0)
+    local function label(name,text,x,y,height,size,bold)
+        local l=Instance.new("TextLabel",dlg);l.Name=name;l.Text=text;l.TextSize=size
+        l.Font=bold and Enum.Font.GothamBold or Enum.Font.Gotham
+        l.TextColor3=ink;l.TextTransparency=bold and 0 or 0.12;l.BackgroundTransparency=1
+        l.TextXAlignment=Enum.TextXAlignment.Left;l.TextYAlignment=Enum.TextYAlignment.Top;l.TextWrapped=true
+        l.Position=UDim2.new(0,x,0,y);l.Size=UDim2.new(1,-x-22,0,height)
+    end
+    label("Title",title,38,23,30,20,true)
+    label("Message",msg,22,64,70,15,false)
 
     local settled = false
     local function dismiss(confirmed)
         if settled or not manager:IsCurrent() then return end
         settled = true
-        -- Slide out upward
-        TS2:Create(dlg, TweenInfo.new(instant and 0 or 0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
-            Position = UDim2.new(0.5, 0, -0.5, 0)
-        }):Play()
-        manager:Delay(instant and 0 or 0.32, function()
+        if not instant then
+            TS2:Create(dlg,TweenInfo.new(0.12,Enum.EasingStyle.Quad,Enum.EasingDirection.In),{Position=UDim2.new(0.5,0,0.5,10)}):Play()
+        end
+        manager:Delay(instant and 0 or 0.12,function()
             sg:Destroy()
             manager.dialog = nil
             manager.confirming = false
@@ -12401,13 +12527,13 @@ local function showConfirm(title, msg, onYes)
 
     local function makeBtn(text, xPos, bgCol, txtCol, isConfirm)
         local b = Instance.new("TextButton", dlg)
-        b.Size = UDim2.new(0.44, 0, 0, 30)
-        b.Position = UDim2.new(xPos, 0, 1, -40)
-        b.BackgroundColor3 = bgCol
-        b.BackgroundTransparency = 0.2
+        b.Name=isConfirm and "Confirm" or "Cancel"
+        b.Size=UDim2.new(0.5,-27,0,42)
+        b.Position=UDim2.new(xPos,isConfirm and 5 or 22,1,-64)
+        b.BackgroundColor3=bgCol;b.BackgroundTransparency=0
         b.BorderSizePixel = 0
         b.Font = Enum.Font.GothamBold
-        b.TextSize = 13
+        b.TextSize = 15
         b.Text = text
         b.TextColor3 = txtCol
         b.AutoButtonColor = false
@@ -12415,8 +12541,9 @@ local function showConfirm(title, msg, onYes)
         manager:Connect(b.MouseButton1Click, function() dismiss(isConfirm) end)
     end
 
-    makeBtn("Cancel",  0.04, Color3.fromRGB(55,55,55), Color3.new(1,1,1), false)
-    makeBtn("Confirm", 0.52, tc,                        Color3.new(0,0,0), true)
+    local secondary=surface(ink,style.background,0.91)
+    makeBtn("Cancel",0,secondary,foreground(secondary),false)
+    makeBtn(action,0.5,tint,foreground(tint),true)
     return true
 end
 local function confirm(title, message, callback)
