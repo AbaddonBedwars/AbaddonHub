@@ -37,6 +37,7 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
+    disableAnimations={type="boolean",default=false},
     detectEnabled={type="boolean",default=false},
     detectLevel={type="number",min=1,max=3,step=1,default=2},
     detectSpeed={type="boolean",default=true},
@@ -398,8 +399,24 @@ return function(ctx, factories)
     host.factories=factories
     host.health=factories.HealthDisplay
     function host:Contrast(color) return factories.ColorContrast(color) end
+    function host:SetAnimationsDisabled(disabled)
+        ctx.runtime.disableAnimations=disabled==true
+        if not disabled then return end
+        for frame,animation in pairs(self.animations) do
+            if animation.tween and Enum.PlaybackState and animation.tween.PlaybackState==Enum.PlaybackState.Playing then
+                animation.tween:Cancel()
+                for key,value in pairs(animation.goal) do frame[key]=value end
+                animation.tween=nil
+            end
+        end
+    end
     function host:Tween(frame, properties)
         local animation=self.animations[frame]
+        if ctx.runtime.disableAnimations then
+            if animation and animation.tween then animation.tween:Cancel();animation.tween=nil end
+            for key,value in pairs(properties) do frame[key]=value end
+            return
+        end
         if not animation then
             animation={};self.animations[frame]=animation
             ctx.runtime:Connect(frame.Destroying,function()
@@ -408,6 +425,7 @@ return function(ctx, factories)
             end)
         end
         if animation.tween then animation.tween:Cancel() end
+        animation.goal=properties
         animation.tween=ctx.TweenService:Create(frame,TweenInfo.new(0.3,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),properties)
         animation.tween:Play()
     end
@@ -667,9 +685,11 @@ return function(ctx, factories)
         if self.ui then self.ui:Refresh() end
     end
     function host:Collect(state)
+        state.disableAnimations=ctx.runtime.disableAnimations==true
         for _,feature in pairs(self.features) do for key,value in pairs(feature.settings) do state[key]=self:Normalize(key,value) end end
     end
     function host:Apply(state)
+        if type(state.disableAnimations)=="boolean" then self:SetAnimationsDisabled(state.disableAnimations) end
         local changes,errors={},{}
         -- Restore every setting before callbacks read other features' settings.
         for name,feature in pairs(self.features) do
@@ -727,6 +747,18 @@ return function(ctx, factories)
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
     local visual={TeamHP=true,StorageESP=true,BedPlates=true,ItemESP=true,CropESP=true,BeehiveESP=true,DraftKitDisplay=true}
     local phase=0
+    local pending={}
+    local function runUpdate(name,feature,dt)
+        feature.updating=true
+        local start=os.clock()
+        local ok,err=xpcall(feature.Update,debug.traceback,feature,dt)
+        ctx.runtime:Measure(name,start)
+        feature.updating=false
+        if not ok then
+            if not feature.failed then warn("[AbaddonHub "..name.."] "..tostring(err));ctx.notify(name,"Update failed; see Output") end
+            feature.failed=true
+        else feature.failed=false end
+    end
     for name,feature in pairs(host.features) do
         if visual[name] then
             phase=(phase+0.618034)%1
@@ -750,16 +782,28 @@ return function(ctx, factories)
                 feature.elapsed=visual[name] and feature.elapsed%interval or 0
                 if not feature.updating and (feature.alwaysTick or (feature.enabledKey and feature.settings[feature.enabledKey])) then
                     if feature.enabledKey or ctx.alarm.state().enabled then watching=true end
-                    feature.updating=true
-                    local start=os.clock()
-                    local ok,err=xpcall(feature.Update,debug.traceback,feature,dt)
-                    ctx.runtime:Measure(name,start)
-                    feature.updating=false
-                    if not ok then
-                        if not feature.failed then warn("[AbaddonHub "..name.."] "..tostring(err));ctx.notify(name,"Update failed; see Output") end
-                        feature.failed=true
-                    else feature.failed=false end
+                    if visual[name] then
+                        if not feature.queued then
+                            feature.queued=true
+                            table.insert(pending,name)
+                        end
+                    else
+                        runUpdate(name,feature,dt)
+                    end
                 end
+            end
+        end
+        -- FIFO, at most one pending refresh per visual. Never delay health signals.
+        local budget=ctx.runtime.lowFPS and 1 or 2
+        local started=os.clock()
+        while budget>0 and #pending>0 and host.active do
+            local name=table.remove(pending,1)
+            local feature=host.features[name]
+            feature.queued=nil
+            if not feature.updating and (feature.alwaysTick or feature.settings[feature.enabledKey]) then
+                budget-=1
+                runUpdate(name,feature,dt)
+                if os.clock()-started>=0.002 then break end
             end
         end
         if watching then ctx.bridge:Discover() end
@@ -829,7 +873,10 @@ return function(ctx: any)
             local scripts=ctx.player:FindFirstChild("PlayerScripts")
             if scripts and scripts:FindFirstChild("TS") then table.insert(roots,scripts.TS) end
             local candidates={}
-            for _,root in pairs((not self.scanned or (self.wantInventory and not self:Field("InventoryUtil"))) and roots or {}) do
+            -- Retry known paths every discovery; back off expensive fallback walks when a module is absent.
+            local fallback=not self.scanned or (self.wantInventory and not self:Field("InventoryUtil")
+                and os.clock()>=(self.nextFallback or 0))
+            for _,root in pairs(fallback and roots or {}) do
                 for _,node in ipairs(root:GetDescendants()) do
                     if node:IsA("ModuleScript") then
                         local key=aliases[node.Name:lower():gsub("[^%w]","")]
@@ -915,6 +962,8 @@ return function(ctx: any)
                     end)
                 end
             end
+            if self:Field("InventoryUtil") then self.nextFallback=nil
+            elseif self.scanned and fallback and self.wantInventory then self.nextFallback=os.clock()+60 end
             self.scanning=false;self.scanned=true
         end)
     end
@@ -1785,7 +1834,7 @@ end
     end)()
     factories.InventoryESP = (function()
 return function(ctx)
-    local feature={settings={},enabledKey="inventoryEspEnabled",interval=0.15,slots={},armorSlots={}}
+    local feature={settings={},enabledKey="inventoryEspEnabled",interval=0.15,slots={},armorSlots={},spare={}}
     feature.options={{"inventoryEspEnabled","Enabled"},{"inventoryArmor","Chestplate and hand"}}
     local bridge=ctx.bridge
     function feature:Clear()
@@ -1845,10 +1894,18 @@ return function(ctx)
         self.status.Visible=statusHeight>0
         self.grid.Position=UDim2.new(0,10,0,68+statusHeight)
         -- Create only occupied slots, including inventories larger than 24 items.
-        for index=#self.slots,#items+1,-1 do self.slots[index].Frame:Destroy();self.slots[index]=nil end
+        for index=#self.slots,#items+1,-1 do
+            local slot=table.remove(self.slots)
+            if index<=24 then
+                slot.Frame.Visible=false;self.spare[index]=slot
+            else slot.Frame:Destroy() end
+        end
         for index,item in ipairs(items) do
             local slot=self.slots[index]
-            if not slot then slot=ctx.host:Slot(self.grid,32);slot.Frame.LayoutOrder=index;self.slots[index]=slot end
+            if not slot then
+                slot=self.spare[index] or ctx.host:Slot(self.grid,32)
+                self.spare[index]=nil;slot.Frame.LayoutOrder=index;self.slots[index]=slot
+            end
             ctx.host:Item(slot,item,true);slot.Frame.Visible=true
             local hand=inventory.hand
             local held=hand and ((item.tool and hand.tool and item.tool==hand.tool)
@@ -1884,7 +1941,7 @@ return function(ctx)
     function feature:Changed() if self.scope then self:Update() end end
     function feature:Stop()
         if self.scope then self.scope:Close();self.scope=nil end
-        self.slots={};self.armorSlots={};self.target=nil;self.window=nil;self.lastSnapshot=nil
+        self.slots={};self.spare={};self.armorSlots={};self.target=nil;self.window=nil;self.lastSnapshot=nil
     end
     return feature
 end
@@ -1945,7 +2002,7 @@ return function(ctx)
     function info:Record(parent)
         local record=self.records[parent]
         if record then return record end
-        record={slots={}}
+        record={slots={},spare={}}
         record.strip=Instance.new("Frame",parent);record.strip.Name="PlayerInfo";record.strip.BackgroundTransparency=1
         local layout=Instance.new("UIListLayout",record.strip);layout.FillDirection=Enum.FillDirection.Horizontal;layout.SortOrder=Enum.SortOrder.LayoutOrder
         layout.Padding=UDim.new(0,3);layout.HorizontalAlignment=Enum.HorizontalAlignment.Center
@@ -1954,10 +2011,18 @@ return function(ctx)
         return record
     end
     function info:Strip(record,items,pixels)
-        for index=#record.slots,#items+1,-1 do record.slots[index].Frame:Destroy();record.slots[index]=nil end
+        for index=#record.slots,#items+1,-1 do
+            local slot=table.remove(record.slots)
+            slot.Frame.Visible=false
+            slot.rendered=false
+            record.spare[index]=slot
+        end
         for index,item in ipairs(items) do
             local slot=record.slots[index]
-            if not slot then slot=ctx.host:Slot(record.strip,pixels);slot.Frame.LayoutOrder=index;record.slots[index]=slot end
+            if not slot then
+                slot=record.spare[index] or ctx.host:Slot(record.strip,pixels)
+                record.spare[index]=nil;slot.Frame.LayoutOrder=index;record.slots[index]=slot
+            end
             if slot.pixels~=pixels then
                 slot.Frame.Size=UDim2.new(0,pixels,0,pixels);slot.pixels=pixels
             end
@@ -3637,7 +3702,11 @@ return function(ctx)
         if self.friends then self.friends:Layout() end
         if self.stats then self.stats:Center() end
         local size=self.root and self.root.AbsoluteSize
-        if self.tabs then self.tabs.Size=UDim2.new(0,size and math.min(712,math.max(280,size.X-16)) or 712,0,40) end
+        if self.general then
+            self.general.Position=ctx.menuCenter(self.general)
+            self.general.Size=UDim2.new(0,math.clamp(size and size.X-32 or 460,260,460),0,126)
+        end
+        if self.tabs then self.tabs.Size=UDim2.new(0,size and math.min(798,math.max(280,size.X-16)) or 798,0,40) end
     end
     function ui:Start()
         self.scope=host:Scope()
@@ -3670,8 +3739,8 @@ return function(ctx)
         Instance.new("UICorner",tabs).CornerRadius=UDim.new(0,12);self.tabs=tabs
         self.tabButtons={};self.lines={}
         self.tabEdge=Instance.new("UIStroke",tabs);self.tabEdge.Transparency=0.8
-        local widths={0.13,0.16,0.22,0.16,0.16,0.17};local left=0
-        for index,name in ipairs({"Main","Widgets","Player Stats","Friends","Configs","Themes"}) do
+        local widths={0.11,0.14,0.18,0.14,0.14,0.14,0.15};local left=0
+        for index,name in ipairs({"Main","Widgets","Player Stats","Friends","Configs","Themes","General"}) do
             local button=Instance.new("TextButton",tabs);button.Text=name
             button.Size=UDim2.new(widths[index],-6,0,30);button.Position=UDim2.new(left,3,0,5);left=left+widths[index]
             button.Font=Enum.Font.GothamBold;button.TextSize=13;button.BorderSizePixel=0;button.AutoButtonColor=false;button.ZIndex=21
@@ -3682,6 +3751,20 @@ return function(ctx)
             line.Position=UDim2.new(0.18,0,1,2);line.Size=UDim2.new(0.64,0,0,3)
             Instance.new("UICorner",line).CornerRadius=UDim.new(1,0);self.lines[name]=line
         end
+        local general=Instance.new("Frame",root);general.Name="General";general.BorderSizePixel=0
+        general.AnchorPoint=Vector2.new(0.5,0.5);general.Visible=false
+        Instance.new("UICorner",general).CornerRadius=UDim.new(0,12)
+        self.general=general
+        self.heading=host:Text(general,"Heading","General",UDim2.new(1,-40,0,32),UDim2.new(0,20,0,12),19)
+        self.heading.TextXAlignment=Enum.TextXAlignment.Left
+        local button=Instance.new("TextButton",general);button.Name="DisableAnimations";button.Text="Disable UI animations"
+        button.Position=UDim2.new(0,18,0,60);button.Size=UDim2.new(1,-36,0,46)
+        button:SetAttribute("ControlRowHeight",46);button:SetAttribute("ControlTextSize",15)
+        host.controls:Choice(button,"check",function() return ctx.runtime.disableAnimations==true end)
+        self.scope:Connect(button.MouseButton1Click,function()
+            host:SetAnimationsDisabled(not ctx.runtime.disableAnimations)
+            host.controls:Paint(host.controls.records[button])
+        end)
         self.guides={}
         for _,axis in ipairs({"X","Y"}) do
             local guide=Instance.new("Frame",editor);guide.Name="Guide"..axis;guide.BorderSizePixel=0;guide.ZIndex=15;guide.Visible=false
@@ -3743,7 +3826,7 @@ return function(ctx)
         if not self.tabButtons[tab] or (self.tabReady and self.tab==tab) then return end
         self.tabReady=true
         if ctx.runtime.controls then ctx.runtime.controls:CancelCapture() end
-        self:EndOriginals();self.tab=tab
+        self:EndOriginals();self.tab=tab;self.general.Visible=tab=="General"
         self:LayoutMain()
         ctx.showMain(self.menuOpen and tab=="Main",self.menuOpen and tab~="Widgets",self.menuOpen and tab=="Configs",self.menuOpen and tab=="Themes")
         self.stats:SetOpen(self.menuOpen and tab=="Player Stats")
@@ -3756,7 +3839,7 @@ return function(ctx)
             elseif tab=="Configs" then window=self.pages and self.pages.configs.window
             elseif tab=="Themes" then window=self.pages and self.pages.themes.window end
             local scale=window and window.frame:FindFirstChild("MenuScale")
-            if scale then scale.Scale=window.scale*0.96;host:Tween(scale,{Scale=window.scale}) end
+            if scale and not ctx.runtime.disableAnimations then scale.Scale=window.scale*0.96;host:Tween(scale,{Scale=window.scale}) end
         end
         self:Theme()
     end
@@ -3871,7 +3954,7 @@ return function(ctx)
         if gy then guideY.Position=UDim2.new(0,0,0,gy-origin.Y);guideY.Size=UDim2.new(1,0,0,1) end
     end
     function ui:Update()
-        self.stats:Update()
+        if self.stats.open or self.stats.spectating then self.stats:Update() end
         if self.menuOpen and self.tab=="Widgets" then
             if ctx.renderWidgets then ctx.renderWidgets() end
             self:RefreshWidgets()
@@ -3899,6 +3982,8 @@ return function(ctx)
     end
     function ui:Theme()
         local style=ctx.style();local color=host:Contrast(style.background)
+        self.general.BackgroundColor3=style.background;self.general.BackgroundTransparency=math.min(0.08,style.transparency or 0)
+        self.heading.TextColor3=color
         self.tabs.BackgroundColor3=style.background;self.tabs.BackgroundTransparency=style.transparency*0.45
         self.tabEdge.Color=color
         for _,proxy in pairs(self.proxies) do proxy.edge.Color=style.accent end
@@ -5087,26 +5172,50 @@ return function(ctx)
             if row.healthScope then row.healthScope:Close() end
         end
         if self.scope then self.scope:Close();self.scope=nil end
-        self.window=nil;self.list=nil;table.clear(self.rows)
+        self.window=nil;self.list=nil;self.roster=nil;table.clear(self.rows)
     end
 
     function feature:Members()
         if ctx.runtime.widgetEditing then return ctx.runtime.widgetSamples.team end
         local ownTeam=ctx.bridge:Team(ctx.player)
-        local members={}
-        if not ownTeam then return members end
-        for _,player in ipairs(ctx.Players:GetPlayers()) do
-            if player.UserId~=ctx.player.UserId and ctx.bridge:SameTeam(player,ctx.player) then table.insert(members,player) end
+        local cache=self.roster
+        if not cache then
+            cache={members={},friends={},names={},seen={}}
+            self.roster=cache
         end
-        local friends=ctx.friends
-        table.sort(members,function(a,b)
-            local friendA=friends and friends:Contains(a.UserId)
-            local friendB=friends and friends:Contains(b.UserId)
-            if friendA~=friendB then return friendA==true end
-            local nameA,nameB=a.DisplayName:lower(),b.DisplayName:lower()
-            if nameA~=nameB then return nameA<nameB end
-            return a.UserId<b.UserId
-        end)
+        local members=cache.members
+        local seen=cache.seen
+        table.clear(seen)
+        local dirty=false
+        if ownTeam then
+            for _,player in ipairs(ctx.Players:GetPlayers()) do
+                if player.UserId~=ctx.player.UserId and ctx.bridge:SameTeam(player,ctx.player) then
+                    seen[player]=true
+                    local friend=ctx.friends and ctx.friends:Contains(player.UserId) or false
+                    if cache.names[player]==nil then table.insert(members,player) end
+                    if cache.names[player]~=player.DisplayName or cache.friends[player]~=friend then
+                        cache.names[player]=player.DisplayName
+                        cache.friends[player]=friend
+                        dirty=true
+                    end
+                end
+            end
+        end
+        for index=#members,1,-1 do
+            local player=members[index]
+            if not seen[player] then
+                cache.names[player],cache.friends[player]=nil,nil
+                table.remove(members,index)
+            end
+        end
+        if dirty then
+            table.sort(members,function(a,b)
+                if cache.friends[a]~=cache.friends[b] then return cache.friends[a] end
+                local nameA,nameB=a.DisplayName:lower(),b.DisplayName:lower()
+                if nameA~=nameB then return nameA<nameB end
+                return a.UserId<b.UserId
+            end)
+        end
         return members
     end
 
@@ -5185,7 +5294,7 @@ return function(ctx)
             kit=type(kit)=="string" and kit:match("^%s*([^,]+)") or nil
             if kit=="none" or not kit then kit=nil;image="" end
             if kit and (type(image)~="string" or image=="") then
-                image=host.features.DraftKitDisplay:KitImage(kit)
+                image=kit==row.kitName and row.image~="" and row.image or host.features.DraftKitDisplay:KitImage(kit)
             end
             if row.kitName~=kit or row.image~=image then
                 row.kitName,row.image=kit,image
@@ -6759,6 +6868,7 @@ espFolderPlayers = runtime:Own(Instance.new("Folder", runtime.espGui))
 espFolderPlayers.Name = "Abaddon_PlayerESP_Storage"
 -- Clean up ESP when a player leaves the game
 runtime:Connect(game.Players.PlayerRemoving, function(p)
+    if runtime.espInactive then runtime.espInactive[p]=nil end
     if runtime.playerEspHighlights then runtime:ClearPlayerOutlines(p) end
     if not espFolderPlayers or not espFolderPlayers.Parent then return end
     for _, suffix in ipairs({"_ESP", "_HL", "_BB"}) do
@@ -6810,6 +6920,7 @@ local function toggleBlur(state)
     if not blurEffect then return end
     if _blurTween then _blurTween:Cancel(); _blurTween = nil end
     local targetSize = state and 24 or 0
+    if runtime.disableAnimations then blurEffect.Size=targetSize;return end
     _blurTween = TS:Create(blurEffect, TweenInfo.new(0.5, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Size = targetSize})
     _blurTween:Play()
     local tween = _blurTween
@@ -6945,9 +7056,10 @@ local function repositionNotifs()
         local entry=notifStack[index]
         local frame=entry.frame
         if frame.Parent then
-            TS:Create(frame,TweenInfo.new(0.25,Enum.EasingStyle.Quad),{
+            if runtime.disableAnimations then frame.Position=UDim2.new(1,-16,1,bottom)
+            else TS:Create(frame,TweenInfo.new(runtime.disableAnimations and 0 or 0.25,Enum.EasingStyle.Quad),{
                 Position=UDim2.new(1,-16,1,bottom),
-            }):Play()
+            }):Play() end
             bottom=bottom-entry.height-notifCfg.gap
         end
     end
@@ -6959,8 +7071,9 @@ local function removeNotif(entry)
     local index=table.find(notifStack,entry)
     if index then table.remove(notifStack,index) end
     local frame=entry.frame
-    if frame.Parent then
-        TS:Create(frame,TweenInfo.new(0.24,Enum.EasingStyle.Quad,Enum.EasingDirection.In),{
+    if frame.Parent and runtime.disableAnimations then frame:Destroy()
+    elseif frame.Parent then
+        TS:Create(frame,TweenInfo.new(runtime.disableAnimations and 0 or 0.24,Enum.EasingStyle.Quad,Enum.EasingDirection.In),{
             Position=UDim2.new(1,notifCfg.w+16,1,frame.Position.Y.Offset),
         }):Play()
         runtime:Delay(0.25,function() frame:Destroy() end)
@@ -7045,7 +7158,8 @@ local function showNotification(title,lines,icon,duration)
     table.insert(notifStack,entry)
     runtime:Connect(frame.MouseButton1Click,function() removeNotif(entry) end,frame)
     runtime:Delay(0.02,repositionNotifs)
-    TS:Create(progress,TweenInfo.new(duration,Enum.EasingStyle.Linear),{Size=UDim2.new(0,0,0,3)}):Play()
+    if runtime.disableAnimations then progress.Visible=false
+    else TS:Create(progress,TweenInfo.new(duration,Enum.EasingStyle.Linear),{Size=UDim2.new(0,0,0,3)}):Play() end
     runtime:Delay(duration,function() removeNotif(entry) end)
     return entry
 end
@@ -7900,11 +8014,13 @@ function runtime:ClearPlayerOutlines(target)
     end
 end
 local function updatePlayerEsp()
+    runtime.espInactive=runtime.espInactive or {}
     runtime.highlights:Update()
     if currentEspMode~="Outline" or not isPlayerEspEnabled then runtime:ClearPlayerOutlines() end
     if not isPlayerEspEnabled then
         if not playerEspNeedsCleanup then return end
         playerEspNeedsCleanup=false
+        table.clear(runtime.espInactive)
         espFolderPlayers:ClearAllChildren()
         for _, p in pairs(game.Players:GetPlayers()) do
             if p.Character then
@@ -7919,11 +8035,10 @@ local function updatePlayerEsp()
     for _, targetPlayer in pairs(game.Players:GetPlayers()) do
         if targetPlayer ~= player then
             local char = targetPlayer.Character
-            if char and char:FindFirstChild("HumanoidRootPart") and char:FindFirstChild("Humanoid") then
-                local hum = char.Humanoid
-                local root = char.HumanoidRootPart
-                
-                if hum.Health > 0 then
+            local hum=char and char:FindFirstChild("Humanoid")
+            local root=char and char:FindFirstChild("HumanoidRootPart")
+            if root and hum and hum.Health>0 then
+                runtime.espInactive[targetPlayer]=nil
                     local teamColor=targetPlayer.Team and targetPlayer.Team.TeamColor.Color
                         or targetPlayer.TeamColor and targetPlayer.TeamColor.Color or Color3.new(1,1,1)
 
@@ -7977,13 +8092,8 @@ local function updatePlayerEsp()
                     local bbName = pName .. "_BB"
                     local bb = espFolderPlayers:FindFirstChild(bbName)
 
-                    -- Invalidate if adornee gone or mode changed
-                    if bb then
-                        if not bb.Adornee or not bb.Adornee.Parent then
-                            bb:Destroy(); bb = nil
-                        elseif bb:GetAttribute("EspMode") ~= currentEspMode then
-                            bb:Destroy(); bb = nil
-                        end
+                    if bb and bb:GetAttribute("EspMode")~=currentEspMode then
+                        bb:Destroy();bb=nil
                     end
 
                     local bbW,bbH,bbStudY=currentEspMode=="Label2" and 64 or 84,80,0.5
@@ -8059,7 +8169,7 @@ local function updatePlayerEsp()
 
                     else
                         -- BB exists: update dynamic values only
-                        bb.Adornee = root
+                        bb.Adornee = root;bb.Enabled=true
                         local hpSec = bb:FindFirstChild("HpSection",true)
                         if hpSec then
                             hpSec.Visible = isEspHpEnabled
@@ -8088,29 +8198,17 @@ local function updatePlayerEsp()
                         runtime.featureHost.info:ESP(targetPlayer,bb,teamColor,bbW,bbH)
                     end
 
-                else
-                    -- Player is dead or left: clean up everything
-                    runtime:ClearPlayerOutlines(targetPlayer)
-                    local oldBox = espFolderPlayers:FindFirstChild(targetPlayer.Name .. "_ESP")
-                    if oldBox then oldBox:Destroy() end
-                    local oldHl = espFolderPlayers:FindFirstChild(targetPlayer.Name .. "_HL")
-                    if oldHl then oldHl:Destroy() end
-                    local oldBb = espFolderPlayers:FindFirstChild(targetPlayer.Name .. "_BB")
-                    if oldBb then oldBb:Destroy() end
-                    -- legacy cleanup
-                    for _, suffix in ipairs({"_LBL","_LBL2","_PT","_HPBB"}) do
-                        local old = espFolderPlayers:FindFirstChild(targetPlayer.Name .. suffix)
-                        if old then old:Destroy() end
-                    end
-                    local oldHlChar = char:FindFirstChild("Abaddon_EspHighlight")
-                    if oldHlChar then oldHlChar:Destroy() end
-                end
-            else
+            elseif not runtime.espInactive[targetPlayer] then
+                runtime.espInactive[targetPlayer]=true
                 runtime:ClearPlayerOutlines(targetPlayer)
-                for _,suffix in ipairs({"_ESP","_HL","_BB"}) do
+                local bb=espFolderPlayers:FindFirstChild(targetPlayer.Name.."_BB")
+                if bb then bb.Enabled=false;bb.Adornee=nil end
+                for _,suffix in ipairs({"_ESP","_HL","_LBL","_LBL2","_PT","_HPBB"}) do
                     local artifact=espFolderPlayers:FindFirstChild(targetPlayer.Name..suffix)
                     if artifact then artifact:Destroy() end
                 end
+                local old=char and char:FindFirstChild("Abaddon_EspHighlight")
+                if old then old:Destroy() end
             end
         end
     end
@@ -8603,7 +8701,7 @@ local function createScanner(target)
     img.ImageColor3 = currentThemeColor
 
     scannerGui = bg
-    TS:Create(bg, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+    TS:Create(bg, TweenInfo.new(runtime.disableAnimations and 0 or 0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
         Size = UDim2.new(0, 200, 0, 200)
     }):Play()
 end
@@ -8801,7 +8899,7 @@ local function updateScanner(skipSearch)
         if container then
             local speed = scannerIsSpinning and (360 / 1.5) or (360 / 5)
             local dt = scannerDt
-            scannerRotation = scannerRotation + speed * dt
+            scannerRotation = runtime.disableAnimations and 0 or scannerRotation + speed * dt
             if scannerRotation >= 360 then
                 scannerRotation = scannerRotation - 360
             end
@@ -9004,8 +9102,8 @@ local function createAutokitWindow()
     local vdExpanded = false
     runtime:Connect(vdArr.MouseButton1Click, function()
         vdExpanded=not vdExpanded; runtime.controls:Disclosure(vdArr,vdExpanded)
-        TS:Create(vdDrop,TweenInfo.new(0.25),{Size=UDim2.new(1,0,0,vdExpanded and VD_EXPANDED or 0)}):Play()
-        TS:Create(vdSec, TweenInfo.new(0.25),{Size=UDim2.new(1,0,0,vdExpanded and 32+VD_EXPANDED or 32)}):Play()
+        TS:Create(vdDrop,TweenInfo.new(runtime.disableAnimations and 0 or 0.25),{Size=UDim2.new(1,0,0,vdExpanded and VD_EXPANDED or 0)}):Play()
+        TS:Create(vdSec, TweenInfo.new(runtime.disableAnimations and 0 or 0.25),{Size=UDim2.new(1,0,0,vdExpanded and 32+VD_EXPANDED or 32)}):Play()
     end)
 
     autokitWin = f
@@ -9746,7 +9844,7 @@ local function createVisualWindow()
         local exp = false
         runtime:Connect(arr.MouseButton1Click, function()
             exp = not exp; runtime.controls:Disclosure(arr,exp)
-            TS:Create(c, TweenInfo.new(0.3), {Size = exp and UDim2.new(1,0,0,OPEN_H) or UDim2.new(1,0,0,32)}):Play()
+            TS:Create(c, TweenInfo.new(runtime.disableAnimations and 0 or 0.3), {Size = exp and UDim2.new(1,0,0,OPEN_H) or UDim2.new(1,0,0,32)}):Play()
         end)
     end
 
@@ -9884,7 +9982,7 @@ local function createVisualWindow()
             runtime.controls:Disclosure(arr,exp)
             local size=exp and openSize() or UDim2.new(1,0,0,32)
             if runtime.featureHost then runtime.featureHost:Tween(c,{Size=size})
-            else TS:Create(c,TweenInfo.new(0.3),{Size=size}):Play() end
+            else TS:Create(c,TweenInfo.new(runtime.disableAnimations and 0 or 0.3),{Size=size}):Play() end
         end)
     end
     -- Milo ESP Section (DisguisedPlayerBlock scanner)
@@ -10024,7 +10122,7 @@ local function createVisualWindow()
         runtime:Connect(arr.MouseButton1Click, function()
             exp = not exp
             runtime.controls:Disclosure(arr,exp)
-            TS:Create(c, TweenInfo.new(0.3), {Size = exp and UDim2.new(1,0,0,155+(runtime.bedAlarmExtraHeight or 0)) or UDim2.new(1,0,0,32)}):Play()
+            TS:Create(c, TweenInfo.new(runtime.disableAnimations and 0 or 0.3), {Size = exp and UDim2.new(1,0,0,155+(runtime.bedAlarmExtraHeight or 0)) or UDim2.new(1,0,0,32)}):Play()
         end)
     end
 
@@ -10180,8 +10278,8 @@ local function createVisualWindow()
         local hcExpanded=false
         runtime:Connect(arr.MouseButton1Click, function()
             hcExpanded=not hcExpanded; runtime.controls:Disclosure(arr,hcExpanded)
-            TS:Create(drop,TweenInfo.new(0.25),{Size=UDim2.new(1,0,0,hcExpanded and HC_EXPANDED or 0)}):Play()
-            TS:Create(sec, TweenInfo.new(0.25),{Size=UDim2.new(1,0,0,hcExpanded and 32+HC_EXPANDED or 32)}):Play()
+            TS:Create(drop,TweenInfo.new(runtime.disableAnimations and 0 or 0.25),{Size=UDim2.new(1,0,0,hcExpanded and HC_EXPANDED or 0)}):Play()
+            TS:Create(sec, TweenInfo.new(runtime.disableAnimations and 0 or 0.25),{Size=UDim2.new(1,0,0,hcExpanded and 32+HC_EXPANDED or 32)}):Play()
         end)
     end
 
@@ -10224,7 +10322,7 @@ local function createVisualWindow()
         runtime:Connect(arrow.MouseButton1Click, function()
             expanded = not expanded
             runtime.controls:Disclosure(arrow,expanded)
-            TS:Create(hsContainer, TweenInfo.new(0.3), {Size = expanded and UDim2.new(1,0,0,249) or UDim2.new(1,0,0,32)}):Play()
+            TS:Create(hsContainer, TweenInfo.new(runtime.disableAnimations and 0 or 0.3), {Size = expanded and UDim2.new(1,0,0,249) or UDim2.new(1,0,0,32)}):Play()
         end)
     end
 
@@ -10433,8 +10531,8 @@ local function createVisualWindow()
         runtime:Connect(arr.MouseButton1Click, function()
             expanded = not expanded
             runtime.controls:Disclosure(arr,expanded)
-            TS:Create(drop, TweenInfo.new(0.25), {Size = UDim2.new(1, 0, 0, expanded and (EXPANDED - COLLAPSED) or 0)}):Play()
-            TS:Create(sec,  TweenInfo.new(0.25), {Size = UDim2.new(1, 0, 0, expanded and EXPANDED or COLLAPSED)}):Play()
+            TS:Create(drop, TweenInfo.new(runtime.disableAnimations and 0 or 0.25), {Size = UDim2.new(1, 0, 0, expanded and (EXPANDED - COLLAPSED) or 0)}):Play()
+            TS:Create(sec,  TweenInfo.new(runtime.disableAnimations and 0 or 0.25), {Size = UDim2.new(1, 0, 0, expanded and EXPANDED or COLLAPSED)}):Play()
         end)
     end
 
@@ -10595,8 +10693,8 @@ local function createVisualWindow()
         runtime:Connect(arr.MouseButton1Click, function()
             expanded = not expanded
             runtime.controls:Disclosure(arr,expanded)
-            TS:Create(drop, TweenInfo.new(0.25), {Size = UDim2.new(1, 0, 0, expanded and EXPANDED or 0)}):Play()
-            TS:Create(sec,  TweenInfo.new(0.25), {Size = UDim2.new(1, 0, 0, expanded and 32 + EXPANDED or 32)}):Play()
+            TS:Create(drop, TweenInfo.new(runtime.disableAnimations and 0 or 0.25), {Size = UDim2.new(1, 0, 0, expanded and EXPANDED or 0)}):Play()
+            TS:Create(sec,  TweenInfo.new(runtime.disableAnimations and 0 or 0.25), {Size = UDim2.new(1, 0, 0, expanded and 32 + EXPANDED or 32)}):Play()
         end)
     end
 
@@ -10786,8 +10884,8 @@ local function createVisualWindow()
         local _exp = false
         runtime:Connect(_arr.MouseButton1Click, function()
             _exp = not _exp; runtime.controls:Disclosure(_arr,_exp)
-            TS:Create(drop, TweenInfo.new(0.25), {Size=UDim2.new(1,0,0,_exp and _EXPANDED or 0)}):Play()
-            TS:Create(_sec, TweenInfo.new(0.25), {Size=UDim2.new(1,0,0,_exp and 36+_EXPANDED or 32)}):Play()
+            TS:Create(drop, TweenInfo.new(runtime.disableAnimations and 0 or 0.25), {Size=UDim2.new(1,0,0,_exp and _EXPANDED or 0)}):Play()
+            TS:Create(_sec, TweenInfo.new(runtime.disableAnimations and 0 or 0.25), {Size=UDim2.new(1,0,0,_exp and 36+_EXPANDED or 32)}):Play()
         end)
     end
     runtime.targetScannerButton=createToggle("Target Scanner", function(st) isTargetScannerEnabled=st; isTargetInfoEnabled=st end, false, "targetScanner")
@@ -11640,12 +11738,16 @@ toggleMenuWithAnimation = function(state)
             if frame then
                 if not savedWindowPositions[frame] then savedWindowPositions[frame] = frame.Position end
                 local properPos = savedWindowPositions[frame]
-                -- start above screen (Y = -1.5 scale)
-                frame.Position = UDim2.new(properPos.X.Scale, properPos.X.Offset, -1.5, 0)
-                frame.Visible = true
-                local tween = TS:Create(frame, TweenInfo.new(0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Position = properPos})
-                menuTweens[frame] = tween
-                tween:Play()
+                if runtime.disableAnimations then
+                    frame.Position=properPos;frame.Visible=true
+                else
+                    -- start above screen (Y = -1.5 scale)
+                    frame.Position = UDim2.new(properPos.X.Scale, properPos.X.Offset, -1.5, 0)
+                    frame.Visible = true
+                    local tween = TS:Create(frame, TweenInfo.new(0.55, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Position = properPos})
+                    menuTweens[frame] = tween
+                    tween:Play()
+                end
             end
         end
     else
@@ -11654,18 +11756,22 @@ toggleMenuWithAnimation = function(state)
             if frame then
                 if not savedWindowPositions[frame] then savedWindowPositions[frame] = frame.Position end
                 local properPos = savedWindowPositions[frame]
-                -- fly back up off screen
-                local tween = TS:Create(frame, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
-                    Position = UDim2.new(properPos.X.Scale, properPos.X.Offset, -1.5, 0)
-                })
-                menuTweens[frame] = tween
-                tween:Play()
-                runtime:Delay(0.37, function()
-                    if runtime.active and serial == menuAnimationSerial and not isMenuOpen and frame and frame.Parent then
-                        frame.Visible = false
-                        frame.Position = properPos
-                    end
-                end)
+                if runtime.disableAnimations then
+                    frame.Position=properPos;frame.Visible=false
+                else
+                    -- fly back up off screen
+                    local tween = TS:Create(frame, TweenInfo.new(0.35, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+                        Position = UDim2.new(properPos.X.Scale, properPos.X.Offset, -1.5, 0)
+                    })
+                    menuTweens[frame] = tween
+                    tween:Play()
+                    runtime:Delay(0.37, function()
+                        if runtime.active and serial == menuAnimationSerial and not isMenuOpen and frame and frame.Parent then
+                            frame.Visible = false
+                            frame.Position = properPos
+                        end
+                    end)
+                end
             end
         end
     end
@@ -12216,7 +12322,8 @@ local function showConfirm(title, msg, onYes)
     -- Close menu with animation first
     closeMenu()
 
-    task.wait(0.4)
+    local instant=manager.hub and manager.hub.disableAnimations
+    if not instant then task.wait(0.4) end
     if not manager:IsCurrent() then return false end
 
     local sg = Instance.new("ScreenGui", pg)
@@ -12248,7 +12355,7 @@ local function showConfirm(title, msg, onYes)
 
     -- Slide in from top
     local TS2 = game:GetService("TweenService")
-    TS2:Create(dlg, TweenInfo.new(0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+    TS2:Create(dlg, TweenInfo.new(instant and 0 or 0.45, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
         Position = UDim2.new(0.5, 0, 0.5, 0)
     }):Play()
 
@@ -12278,10 +12385,10 @@ local function showConfirm(title, msg, onYes)
         if settled or not manager:IsCurrent() then return end
         settled = true
         -- Slide out upward
-        TS2:Create(dlg, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        TS2:Create(dlg, TweenInfo.new(instant and 0 or 0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
             Position = UDim2.new(0.5, 0, -0.5, 0)
         }):Play()
-        manager:Delay(0.32, function()
+        manager:Delay(instant and 0 or 0.32, function()
             sg:Destroy()
             manager.dialog = nil
             manager.confirming = false
