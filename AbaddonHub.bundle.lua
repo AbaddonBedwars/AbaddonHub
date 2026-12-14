@@ -6655,7 +6655,7 @@ return function(ctx)
         local generation=self.generation
         self.scope=ctx.host:Scope()
         self.scope:Connect(ctx.Players.PlayerRemoving,function(p) self.expires[p.UserId]=nil;self:Refresh() end)
-        local elapsed,nextPoll,busy=0,0,false
+        local elapsed,nextPoll,busy,first=0,0,false,true
         local function step(dt)
             elapsed+=dt
             if elapsed<1 then return end
@@ -6665,7 +6665,8 @@ return function(ctx)
             runtime:Defer(function()
                 if generation~=self.generation then return end
                 local ok,success=pcall(self.Poll,self,generation)
-                busy=false;nextPoll=now()+(ok and success and 30 or 45)
+                busy=false;nextPoll=now()+(first and 5 or (ok and success and 30 or 45))
+                first=false
                 if generation==self.generation and not (ok and success) and not self.warned then
                     self.warned=true;warn("[AbaddonHub] Badge service unavailable. Check HTTP support.")
                 end
