@@ -3208,7 +3208,11 @@ return function(ctx)
         frame.AnchorPoint=Vector2.new(0.5,0.5);frame.Position=UDim2.new(0.5,0,0.5,0)
         frame.BorderSizePixel=0;frame.Visible=false
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10);self.frame=frame
-        self.title=host:Text(frame,"WinTitle","Player Stats",UDim2.new(1,-28,0,36),UDim2.new(0,14,0,6),20)
+        self.edge=Instance.new("UIStroke",frame);self.edge.Transparency=0.81
+        self.marker=Instance.new("Frame",frame);self.marker.Size=UDim2.new(0,4,0,22)
+        self.marker.Position=UDim2.new(0,14,0,14);self.marker.BorderSizePixel=0
+        Instance.new("UICorner",self.marker).CornerRadius=UDim.new(1,0)
+        self.title=host:Text(frame,"WinTitle","Player Stats",UDim2.new(1,-28,0,36),UDim2.new(0,26,0,6),18)
         left(self.title);self.title.Size=UDim2.new(0,132,0,36)
         self.summary=host:Text(frame,"RosterSummary","",UDim2.new(0,260,0,32),UDim2.new(1,-284,0,9),13)
         self.summary.TextXAlignment=Enum.TextXAlignment.Right
@@ -3567,6 +3571,7 @@ return function(ctx)
         local style=ctx.style();self.frame.BackgroundColor3=style.background;self.frame.BackgroundTransparency=style.transparency
         local ink=host:Contrast(style.background)
         local surface=mix(style.background,ink,0.07)
+        self.edge.Color=ink;self.marker.BackgroundColor3=style.accent
         self.title.TextColor3=ink;self.summary.TextColor3=ink;self.summary.TextTransparency=0.22
         self.tools.BackgroundColor3=surface
         self.profileTitle.TextColor3=host:Contrast(surface)
@@ -3632,7 +3637,7 @@ return function(ctx)
         if self.friends then self.friends:Layout() end
         if self.stats then self.stats:Center() end
         local size=self.root and self.root.AbsoluteSize
-        if self.tabs then self.tabs.Size=UDim2.new(0,size and math.min(600,math.max(280,size.X-16)) or 600,0,40) end
+        if self.tabs then self.tabs.Size=UDim2.new(0,size and math.min(712,math.max(280,size.X-16)) or 712,0,40) end
     end
     function ui:Start()
         self.scope=host:Scope()
@@ -3663,7 +3668,8 @@ return function(ctx)
         local tabs=Instance.new("Frame",root);tabs.Name="Tabs";tabs.AnchorPoint=Vector2.new(0.5,0);tabs.Position=UDim2.new(0.5,0,0,8)
         tabs.Size=UDim2.new(0,600,0,40);tabs.BorderSizePixel=0;tabs.ZIndex=20
         Instance.new("UICorner",tabs).CornerRadius=UDim.new(0,12);self.tabs=tabs
-        self.tabButtons={}
+        self.tabButtons={};self.lines={}
+        self.tabEdge=Instance.new("UIStroke",tabs);self.tabEdge.Transparency=0.8
         local widths={0.13,0.16,0.22,0.16,0.16,0.17};local left=0
         for index,name in ipairs({"Main","Widgets","Player Stats","Friends","Configs","Themes"}) do
             local button=Instance.new("TextButton",tabs);button.Text=name
@@ -3672,6 +3678,9 @@ return function(ctx)
             Instance.new("UICorner",button).CornerRadius=UDim.new(0,10)
             self.scope:Connect(button.MouseButton1Click,function() self:SetTab(name) end)
             self.tabButtons[name]=button
+            local line=Instance.new("Frame",button);line.Name="CurrentPage";line.BorderSizePixel=0;line.ZIndex=22
+            line.Position=UDim2.new(0.18,0,1,2);line.Size=UDim2.new(0.64,0,0,3)
+            Instance.new("UICorner",line).CornerRadius=UDim.new(1,0);self.lines[name]=line
         end
         self.guides={}
         for _,axis in ipairs({"X","Y"}) do
@@ -3704,7 +3713,7 @@ return function(ctx)
         ctx.saveWidget(proxy.frame,proxy.key,proxy.frame)
     end
     function ui:EndDrag()
-        if self.drag then self:Save(self.drag.proxy) end
+        if self.drag then self.drag.proxy.edge.Transparency=0.52;self:Save(self.drag.proxy) end
         self.drag=nil
         for _,guide in pairs(self.guides) do guide.Visible=false end
     end
@@ -3789,12 +3798,15 @@ return function(ctx)
                 -- A separate hit surface cannot become a UIListLayout row inside a widget.
                 local drag=scope:Own(Instance.new("TextButton",self.editorRoot));drag.Name="WidgetDrag";drag.Text=""
                 drag.BackgroundTransparency=1;drag.BorderSizePixel=0;drag.AutoButtonColor=false
-                proxy={scope=scope,entry=entry,key=key,frame=frame,button=drag,wasVisible=frame.Visible}
+                local edge=Instance.new("UIStroke",drag);edge.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
+                edge.Color=ctx.style().accent;edge.Transparency=0.52
+                Instance.new("UICorner",drag).CornerRadius=UDim.new(0,10)
+                proxy={scope=scope,edge=edge,entry=entry,key=key,frame=frame,button=drag,wasVisible=frame.Visible}
                 self.proxies[key]=proxy
                 scope:Connect(drag.InputBegan,function(input)
                     if not self.editing or input.UserInputType~=Enum.UserInputType.MouseButton1 then return end
                     local position=frame.AbsolutePosition
-                    self.drag={proxy=proxy,x=position.X,y=position.Y,pointerX=input.Position.X,pointerY=input.Position.Y}
+                    edge.Transparency=0;self.drag={proxy=proxy,x=position.X,y=position.Y,pointerX=input.Position.X,pointerY=input.Position.Y}
                 end)
             end
             proxy.entry=entry
@@ -3887,10 +3899,14 @@ return function(ctx)
     end
     function ui:Theme()
         local style=ctx.style();local color=host:Contrast(style.background)
-        self.tabs.BackgroundColor3=style.background;self.tabs.BackgroundTransparency=style.transparency
+        self.tabs.BackgroundColor3=style.background;self.tabs.BackgroundTransparency=style.transparency*0.45
+        self.tabEdge.Color=color
+        for _,proxy in pairs(self.proxies) do proxy.edge.Color=style.accent end
         for name,button in pairs(self.tabButtons) do
-            button.BackgroundColor3=name==self.tab and style.accent or style.background
-            button.BackgroundTransparency=0.2;button.TextColor3=name==self.tab and host:Contrast(style.accent) or color
+            local selected=name==self.tab
+            self.lines[name].Visible=selected;self.lines[name].BackgroundColor3=style.accent
+            button.BackgroundColor3=style.accent;button.BackgroundTransparency=selected and 0.84 or 1
+            button.TextColor3=color;button.TextTransparency=selected and 0 or 0.22
         end
         for _,guide in pairs(self.guides) do guide.BackgroundColor3=style.accent end
         self.stats:Theme()
@@ -3998,7 +4014,7 @@ return function(ctx)
         if record.kind=="header" then
             button.Font=Enum.Font.Gotham;button.TextSize=button:GetAttribute("ControlTextSize") or 14;button.BorderSizePixel=0;button.AutoButtonColor=false
             local corner=button:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",button)
-            corner.CornerRadius=UDim.new(0,12)
+            corner.CornerRadius=UDim.new(0,7)
             for _,child in ipairs(button:GetChildren()) do if child:IsA("UICorner") and child~=corner then child:Destroy() end end
             record.painting=false
             return
@@ -4006,7 +4022,7 @@ return function(ctx)
         button.Font=Enum.Font.Gotham;button.TextSize=12;button.AutoButtonColor=false;button.BorderSizePixel=0
         button.BackgroundColor3=neutral;button.BackgroundTransparency=0.6
         local corner=button:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",button)
-        corner.CornerRadius=UDim.new(0,12)
+        corner.CornerRadius=UDim.new(0,7)
         for _,child in ipairs(button:GetChildren()) do if child:IsA("UICorner") and child~=corner then child:Destroy() end end
         if record.kind=="arrow" then
             button.Text="";button.Size=UDim2.new(0,32,0,32)
@@ -4104,10 +4120,14 @@ return function(ctx)
         Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
         local fill=Instance.new("Frame",track);fill.Name="SliderFill";fill.BorderSizePixel=0;fill.BackgroundTransparency=0.2
         Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
+        local thumb=Instance.new("Frame",fill);thumb.Name="Handle";thumb.BorderSizePixel=0
+        thumb.Size=UDim2.new(0,10,0,14);thumb.AnchorPoint=Vector2.new(0.5,0.5)
+        Instance.new("UICorner",thumb).CornerRadius=UDim.new(1,0)
         local volume={row=row,track=track,fill=fill,label=label}
         function volume:Sync(value)
             if value~=nil then write(math.clamp(value,0,10)) end
             local gain=math.clamp(read(),0,10)
+            thumb.Position=UDim2.new(1,5-gain,0.5,0);thumb.BackgroundColor3=ctx.contrast(ctx.style().background)
             fill.Size=UDim2.new(gain/10,0,1,0);fill.BackgroundColor3=ctx.style().accent
             label.Text="Volume: "..math.floor(gain*10+0.5).."%";label.TextColor3=ctx.contrast(ctx.style().background)
         end
@@ -4222,8 +4242,10 @@ return function(ctx)
         if not control(node) or self.entries[node] then return end
         local entry={node=node,source=view.source,position=node.Position,view=view,order=#view.entries+1,scope=host:Scope()}
         local card=Instance.new("Frame",view.scroll);card.Name="FeatureCard";card.BackgroundTransparency=1;card.BorderSizePixel=0
+        Instance.new("UICorner",card).CornerRadius=UDim.new(0,10)
+        card.BackgroundColor3=host:Contrast(ctx.style().background);card.BackgroundTransparency=0.925
         local holder=Instance.new("Frame",card);holder.Name="OriginalControl";holder.BackgroundTransparency=1;holder.BorderSizePixel=0
-        holder.Size=UDim2.new(1/self.scale,0,1/self.scale,0)
+        holder.Size=UDim2.new(1/self.scale,-8,1/self.scale,-8);holder.Position=UDim2.new(0,6,0,6)
         local scale=Instance.new("UIScale",holder);scale.Scale=self.scale
         entry.card=card;entry.holder=holder
         self.entries[node]=entry;table.insert(view.entries,entry)
@@ -4258,7 +4280,7 @@ return function(ctx)
             entry.card.Visible=visible
             if not visible then continue end
             local column=index%columns+1;index=index+1
-            local height=math.max(32,entry.node.Size.Y.Offset)*self.scale
+            local height=math.max(32,entry.node.Size.Y.Offset)*self.scale+12
             entry.card.Position=UDim2.new(0,(column-1)*(width+gap),0,heights[column])
             entry.card.Size=UDim2.new(0,width,0,height)
             heights[column]=heights[column]+height+gap
@@ -4293,8 +4315,12 @@ return function(ctx)
         self.window:Theme()
         for name,view in pairs(self.views) do
             local selected=name==self.category
-            view.button.BackgroundColor3=selected and style.accent or Color3.fromRGB(40,40,40)
-            view.button.BackgroundTransparency=selected and 0.3 or 0.6
+            local ink=host:Contrast(style.background)
+            for _,entry in ipairs(view.entries) do
+                if not entry.removed then entry.card.BackgroundColor3=ink end
+            end
+            view.button.BackgroundColor3=selected and style.accent or ink
+            view.button.BackgroundTransparency=selected and 0.04 or 0.94
             view.button.TextColor3=host:Contrast(selected and style.accent or style.background)
             view.scroll.ScrollBarImageColor3=style.accent
         end
@@ -4311,9 +4337,9 @@ return function(ctx)
         end
         local sources=ctx.menuSections()
         for _,name in ipairs({"Visuals","Autokit"}) do
-            local button=Instance.new("TextButton",frame);button.Name=name.."Category";button.Text=name
+            local button=Instance.new("TextButton",frame);button.Name=name.."Category";button.Text="   "..name;button.TextXAlignment=Enum.TextXAlignment.Left
             button.Font=Enum.Font.GothamBold;button.TextSize=16;button.AutoButtonColor=false;button.BorderSizePixel=0
-            Instance.new("UICorner",button).CornerRadius=UDim.new(0,12)
+            Instance.new("UICorner",button).CornerRadius=UDim.new(0,8)
             local scroll=Instance.new("ScrollingFrame",frame);scroll.Name=name.."Features";scroll.BackgroundTransparency=1
             scroll.BorderSizePixel=0;scroll.ScrollBarThickness=0;scroll.ScrollingDirection=Enum.ScrollingDirection.Y;scroll.ClipsDescendants=true
             local item={button=button,scroll=scroll,source=sources[name],entries={}};self.views[name]=item
@@ -4353,7 +4379,8 @@ return function(ctx,options)
         self.sidebarWidth=options.sidebarWidth and math.min(options.sidebarWidth,math.max(options.sidebarMinWidth or 0,self.width*0.35)) or math.clamp(self.width*0.18,130,180)
         self.frame.Size=UDim2.new(0,self.width,0,self.height)
         self.frame.Position=ctx.menuCenter and ctx.menuCenter(self.frame) or UDim2.new(0.5,0,0.5,0)
-        self.title.Position=UDim2.new(0,self.sidebarWidth+22,0,15);self.title.Size=UDim2.new(1,-self.sidebarWidth-40,0,32)
+        self.title.Position=UDim2.new(0,self.sidebarWidth+36,0,15);self.title.Size=UDim2.new(1,-self.sidebarWidth-54,0,32)
+        self.rail.Size=UDim2.new(0,self.sidebarWidth,1,0)
         self.divider.Position=UDim2.new(0,self.sidebarWidth,0,18);self.divider.Size=UDim2.new(0,1,1,-36)
         self.sidebar.Position=UDim2.new(0,14,0,66);self.sidebar.Size=UDim2.new(0,self.sidebarWidth-28,1,-128)
         self.body.Position=UDim2.new(0,self.sidebarWidth+22,0,62);self.body.Size=UDim2.new(1,-self.sidebarWidth-40,1,-80)
@@ -4362,6 +4389,9 @@ return function(ctx,options)
         local style=ctx.style();local text=host:Contrast(style.background)
         self.frame.BackgroundColor3=style.background;self.frame.BackgroundTransparency=style.transparency
         self.brand.TextColor3=text;self.title.TextColor3=text
+        self.rail.BackgroundColor3=text;self.rail.BackgroundTransparency=0.935
+        self.edge.Color=text;self.edge.Transparency=0.81
+        self.marker.BackgroundColor3=style.accent
         self.divider.BackgroundColor3=text;self.divider.BackgroundTransparency=0.85
     end
     function window:Start()
@@ -4369,11 +4399,19 @@ return function(ctx,options)
         local frame=self.scope:Own(Instance.new("Frame",ctx.gui));frame.Name=options.name;frame.BorderSizePixel=0;frame.Visible=false
         frame.AnchorPoint=Vector2.new(0.5,0.5)
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,12);self.frame=frame
+        self.rail=Instance.new("Frame",frame);self.rail.Name="Rail";self.rail.BorderSizePixel=0
+        Instance.new("UICorner",self.rail).CornerRadius=UDim.new(0,12)
+        self.edge=Instance.new("UIStroke",frame);self.edge.Thickness=1
         local scale=Instance.new("UIScale",frame);scale.Name="MenuScale";scale.Scale=self.scale
         self.brand=host:Text(frame,"MenuTitle",options.title,UDim2.new(0,130,0,30),UDim2.new(0,20,0,17),options.textSize or 20)
         self.brand.TextXAlignment=Enum.TextXAlignment.Left
         self.title=host:Text(frame,"CategoryTitle",options.subtitle or options.title,UDim2.new(1,0,0,32),nil,options.textSize or 22)
         self.title.TextXAlignment=Enum.TextXAlignment.Left
+        self.title.TextTruncate=Enum.TextTruncate.AtEnd
+        self.marker=Instance.new("Frame",self.title);self.marker.Name="Accent";self.marker.BorderSizePixel=0
+        self.marker.Size=UDim2.new(0,4,0,22);self.marker.Position=UDim2.new(0,-14,0,5)
+        Instance.new("UICorner",self.marker).CornerRadius=UDim.new(1,0)
+        self.brand.TextTransparency=0.18
         self.divider=Instance.new("Frame",frame);self.divider.BorderSizePixel=0
         local sidebar=Instance.new("ScrollingFrame",frame);sidebar.Name="Sidebar";sidebar.BorderSizePixel=0;sidebar.BackgroundTransparency=1
         sidebar.ScrollBarThickness=0;sidebar.ScrollingDirection=Enum.ScrollingDirection.Y;sidebar.AutomaticCanvasSize=Enum.AutomaticSize.Y
@@ -4448,7 +4486,7 @@ return function(io,folder,kind)
         if not ok then return nil,tostring(value) end
         return value
     end
-    function store:Write(path,content)
+    function store:Write(path,content,expected)
         if path:sub(1,#folder+1)~=folder.."/" or path:sub(#folder+2):find("[/\\]") then return false,"Path is outside the storage folder" end
         if type(io.isfile)~="function" or type(io.readfile)~="function" or type(io.writefile)~="function" then return false,"File read/write API is unavailable" end
         local previous,existed
@@ -4456,6 +4494,7 @@ return function(io,folder,kind)
             self:Ensure();existed=io.isfile(path);if existed then previous=io.readfile(path) end
         end)
         if not ok then return false,tostring(err) end
+        if expected~=nil and previous~=expected then return false,"File changed externally","changed" end
         ok,err=pcall(function()
             io.writefile(path,content)
             if not io.isfile(path) or io.readfile(path)~=content then error("Written file could not be verified") end
@@ -4469,11 +4508,13 @@ return function(io,folder,kind)
         end
         return true
     end
-    function store:Save(name,data)
+    function store:Save(name,data,expected)
         local checked,err=self:Name(name);if not checked then return false,err end
         local ok,encoded=pcall(function() return io.Http:JSONEncode(data) end)
         if not ok then return false,tostring(encoded) end
-        return self:Write(self:Path(checked),encoded)
+        local saved,reason,code=self:Write(self:Path(checked),encoded,expected)
+        if saved then return true,nil,encoded end
+        return false,reason,code
     end
     function store:Load(name)
         local ok,data=pcall(function()
@@ -4499,7 +4540,7 @@ end
 -- User-named themes are independent files; applying one changes only appearance.
 -- Accent swatches inspired by the kits' skins and effects, in display-name order.
 local kitColors = {
-    {"Abaddon", 62, 232, 83},
+    {"Abaddon", 96, 232, 190},
     {"Adetunde", 138, 220, 255},
     {"Aery", 250, 110, 204},
     {"Agni", 255, 104, 47},
@@ -4657,10 +4698,10 @@ return function(ctx)
         local themeName=id=="KitColor" and "Kit: "..name or name
         host.controls:Choice(button,"radio",function() return ctx.theme.get().theme==themeName end)
         local swatch=Instance.new("Frame",button)
-        swatch.Name="ThemeColor";swatch.Size=UDim2.new(0,12,0,12);swatch.Position=UDim2.new(1,-20,0.5,-6)
+        swatch.Name="ThemeColor";swatch.Size=UDim2.new(0,20,0,18);swatch.Position=UDim2.new(1,-28,0.5,-9)
         swatch.BackgroundColor3=color;swatch.BorderSizePixel=0
-        Instance.new("UICorner",swatch).CornerRadius=UDim.new(1,0)
-        host.controls.records[button].caption.Size=UDim2.new(1,-56,1,0)
+        Instance.new("UICorner",swatch).CornerRadius=UDim.new(0,5)
+        host.controls.records[button].caption.Size=UDim2.new(1,-64,1,0)
         scope:Connect(button.MouseButton1Click,onClick)
         return button
     end
@@ -4736,12 +4777,12 @@ return function(ctx)
     end
     function library:Theme()
         self.window:Theme()
-        local style=ctx.style();self.nameBox.BackgroundColor3=Color3.fromRGB(40,40,40);self.nameBox.BackgroundTransparency=0.6
+        local style=ctx.style();self.nameBox.BackgroundColor3=host:Contrast(style.background);self.nameBox.BackgroundTransparency=0.91
         self.nameBox.TextColor3=host:Contrast(style.background)
         self.status.TextColor3=host:Contrast(style.background)
         for _,button in ipairs({self.saveButton,self.updateButton,self.deleteButton,self.refreshButton}) do
-            button.BackgroundColor3=button==self.saveButton and style.accent or Color3.fromRGB(40,40,40)
-            button.BackgroundTransparency=button==self.saveButton and 0.3 or 0.6
+            button.BackgroundColor3=button==self.saveButton and style.accent or host:Contrast(style.background)
+            button.BackgroundTransparency=button==self.saveButton and 0.05 or 0.91
             button.TextColor3=host:Contrast(button==self.saveButton and style.accent or style.background)
         end
     end
@@ -4779,7 +4820,7 @@ return function(ctx)
     local panel={}
     local host=ctx.host
     function panel:Start()
-        self.window=host.factories.MenuWindow(ctx,{name="Configs_Menu",title="Configs",subtitle="Configuration",maxWidth=820,maxHeight=500,sidebarWidth=280,sidebarMinWidth=146,textSize=16})
+        self.window=host.factories.MenuWindow(ctx,{name="Configs_Menu",title="Configs",subtitle="Profile settings",maxWidth=820,maxHeight=500,sidebarWidth=280,sidebarMinWidth=146,textSize=16})
         self.window:Start();self.frame=self.window.frame
         self.window.brand.Position=UDim2.new(0,92,0,17)
         self.window.brand.Size=UDim2.new(0,90,0,30)
@@ -4928,7 +4969,7 @@ return function(ctx)
             local avatar=Instance.new("ImageLabel",card)
             avatar.Size=UDim2.new(0,48,0,48);avatar.Position=UDim2.new(0,10,0,10);avatar.BackgroundTransparency=1
             avatar.Image="rbxthumb://type=AvatarHeadShot&id="..string.format("%.0f",account.Id).."&w=150&h=150"
-            round(avatar,10)
+            round(avatar,24)
             local display=host:Text(card,"DisplayName",account.DisplayName,UDim2.new(1,-174,0,24),UDim2.new(0,68,0,10),16)
             local username=host:Text(card,"Username","@"..account.Username,UDim2.new(1,-174,0,20),UDim2.new(0,68,0,36),14)
             for _,label in ipairs({display,username}) do
@@ -4988,13 +5029,13 @@ return function(ctx)
     function friends:Theme()
         self.window:Theme()
         local style=ctx.style();local text=host:Contrast(style.background)
-        self.input.BackgroundColor3=Color3.fromRGB(40,40,40);self.input.BackgroundTransparency=0.6
+        self.input.BackgroundColor3=text;self.input.BackgroundTransparency=0.92
         self.input.TextColor3=text;self.status.TextColor3=text;self.empty.TextColor3=text
-        self.add.BackgroundColor3=style.accent;self.add.BackgroundTransparency=0.3;self.add.TextColor3=host:Contrast(style.accent)
+        self.add.BackgroundColor3=style.accent;self.add.BackgroundTransparency=0.05;self.add.TextColor3=host:Contrast(style.accent)
         for _,row in ipairs(self.rows) do
-            row.card.BackgroundColor3=Color3.fromRGB(40,40,40);row.card.BackgroundTransparency=0.6
-            row.remove.BackgroundColor3=style.accent;row.remove.BackgroundTransparency=0.3
-            row.remove.TextColor3=self.add.TextColor3
+            row.card.BackgroundColor3=text;row.card.BackgroundTransparency=0.93
+            row.remove.BackgroundColor3=style.accent;row.remove.BackgroundTransparency=0.08
+            row.remove.TextColor3=self.add.TextColor3;row.username.TextTransparency=0.28
             row.display.TextColor3=text;row.username.TextColor3=text
         end
     end
@@ -6464,12 +6505,12 @@ local RS = game:GetService("RunService")
 local UIS = game:GetService("UserInputService")
 
 -- === ЗМІННІ КОНФІГУРАЦІЇ ===
-local currentThemeColor = Color3.fromRGB(0, 255, 0)
+local currentThemeColor = Color3.fromRGB(96, 232, 190)
 local currentThemeName = "Abaddon"
 -- Menu background color (default black)
-local menuBgColor = Color3.fromRGB(0, 0, 0)
-local menuBgTransparency = 0.4
-local menuBgR, menuBgG, menuBgB = 0, 0, 0
+local menuBgColor = Color3.fromRGB(18, 23, 33)
+local menuBgTransparency = 0.12
+local menuBgR, menuBgG, menuBgB = 18, 23, 33
 local activeButtonStates = {} 
 local buttonSyncFns = {}  -- registry: featureKey → function(bool) to sync button visual
 local sliderSyncFns = {}  -- registry: settingKey -> function(value) to sync slider
@@ -10956,7 +10997,7 @@ local function createConfigWindow()
     action("CfgDeleteBtn","Delete",1,1)
     local auto=Instance.new("TextButton",source);auto.Name="CfgAutoUpdate"
     auto.Position=UDim2.new(0,0,0,200);auto.Size=UDim2.new(1,0,0,36)
-    auto.Text="Auto-update every 20s";auto:SetAttribute("ControlRowHeight",36);auto:SetAttribute("ControlTextSize",14)
+    auto.Text="Autosave after 20s of inactivity";auto:SetAttribute("ControlRowHeight",36);auto:SetAttribute("ControlTextSize",14)
     auto.BorderSizePixel=0;auto.AutoButtonColor=false
     local target=Instance.new("TextLabel",source);target.Name="CfgAutoTarget"
     target.Position=UDim2.new(0,4,0,240);target.Size=UDim2.new(1,-8,0,22)
@@ -12279,15 +12320,16 @@ function manager:RefreshTheme(color)
     for _,name in ipairs({"CfgSaveBtn","CfgLoadBtn","CfgUpdateBtn","CfgDeleteBtn","CfgRefreshBtn"}) do
         local button=control(name)
         if button then
-            local transparency=0.3
+            local primary=name=="CfgLoadBtn" or name=="CfgSaveBtn"
+            local transparency=primary and 0.06 or 0.84
             button.BackgroundColor3=style.accent;button.BackgroundTransparency=transparency
             button.TextColor3=foreground(surface(style.accent,style.background,transparency))
         end
     end
     local name=control("CfgNameBox")
     if name then
-        name.BackgroundColor3=Color3.fromRGB(40,40,40);name.BackgroundTransparency=0.6
-        name.TextColor3=foreground(surface(name.BackgroundColor3,style.background,0.6))
+        name.BackgroundColor3=foreground(style.background);name.BackgroundTransparency=0.91
+        name.TextColor3=foreground(surface(name.BackgroundColor3,style.background,0.91))
     end
     local target=control("CfgAutoTarget")
     if target then
@@ -12298,8 +12340,8 @@ function manager:RefreshTheme(color)
     for _,entry in ipairs(rows) do
         if entry.button.Parent then
             local selected=selectedConfig==entry.name
-            local color=selected and style.accent or Color3.fromRGB(40,40,40)
-            local transparency=selected and 0.3 or 0.6
+            local color=selected and style.accent or foreground(style.background)
+            local transparency=selected and 0.06 or 0.93
             entry.button.BackgroundColor3=color
             entry.button.BackgroundTransparency=transparency
             entry.button.TextColor3=foreground(surface(color,style.background,transparency))
@@ -12330,7 +12372,7 @@ local function disarm()
     local old=activeConfig
     activeConfig=nil
     if old and old.timer then
-        pcall(task.cancel,old.timer)
+        if old.timer~=coroutine.running() then pcall(task.cancel,old.timer) end
         manager.threads[old.timer]=nil
     end
 end
@@ -12345,29 +12387,65 @@ local function checkFile(profile)
     end
     return activeConfig==profile and manager:IsCurrent()
 end
-local function tick(profile)
-    if manager.confirming or manager.applying then return end
-    local data,err=snapshot()
+-- _hubGetState builds a flat table except for mutable widget coordinates.
+local function remember(data)
+    if data.winPos then
+        local positions={}
+        for key,pos in pairs(data.winPos) do
+            positions[key]=type(pos)=="table" and table.clone(pos) or pos
+        end
+        data.winPos=positions
+    end
+    return data
+end
+local function persist(profile,current)
+    local data,err=validate(current)
     if not data then return false,err end
-    if equal(profile.baseline,data) then return end
-    if not checkFile(profile) then return end
-    local ok,reason=saveCfg(profile.name,data,true)
-    if not ok then return false,reason end
-    profile.raw=readfile(fpath(profile.name))
+    if equal(profile.baseline,data) then return true end
+    if activeConfig~=profile or not manager:IsCurrent() then return end
+    local payload=table.clone(data)
+    payload.autoUpdate=true
+    local ok,reason,result=configStore():Save(profile.name,payload,profile.raw)
+    if not ok then
+        if result=="changed" and activeConfig==profile then
+            disarm();manager:RefreshTheme()
+            warn("[AbaddonConfig] File changed externally. Autosave stopped.")
+            return
+        end
+        return false,reason
+    end
+    profile.raw=result
     profile.baseline=data
     return true
 end
 local function schedule(profile)
-    profile.timer=manager:Delay(20,function()
-        profile.timer=nil
-        if activeConfig~=profile or not profile.enabled then return end
-        local ok,saved,err=pcall(tick,profile)
-        if activeConfig~=profile or not profile.enabled or not manager:IsCurrent() then return end
-        if not ok or saved==false then
-            if not profile.warned then notif("Auto-update failed: "..tostring(ok and err or saved),false) end
-            profile.warned=true
-        else profile.warned=false end
-        schedule(profile)
+    local last=collectState()
+    if last then last=remember(last) end
+    profile.timer=manager:Spawn(function()
+        local quiet=nil
+        while activeConfig==profile and manager:IsCurrent() do
+            local elapsed=task.wait(0.25) or 0.25
+            if activeConfig~=profile or not manager:IsCurrent() then return end
+            if manager.applying then continue end
+            local current=collectState()
+            if not current then continue end
+            if not equal(last,current) then
+                last=remember(current)
+                quiet=0
+            elseif quiet then
+                quiet+=elapsed
+                if quiet<20 or manager.confirming then continue end
+                local ok,saved,err=pcall(persist,profile,last)
+                if not ok or saved==false then
+                    if not profile.warned then warn("[AbaddonConfig] Autosave failed: "..tostring(ok and err or saved)) end
+                    profile.warned=true
+                    quiet=0
+                else
+                    profile.warned=false
+                    quiet=nil
+                end
+            end
+        end
     end)
 end
 local function activate(name,enabled,state)
