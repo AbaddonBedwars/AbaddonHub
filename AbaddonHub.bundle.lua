@@ -97,7 +97,7 @@ end
     factories.UIContrast = (function()
 -- Contrast text against the composited control background, without text strokes.
 return function(ctx,contrast)
-    local ui={roots={},nodes={},surfaces={},dirty={},active=true}
+    local ui={roots={},nodes={},surfaces={},dirty={},invalid={},active=true}
     local function text(object) return object:IsA("TextLabel") or object:IsA("TextButton") or object:IsA("TextBox") end
     local function surface(object)
         return text(object) or object:IsA("Frame") or object:IsA("ScrollingFrame") or object:IsA("ImageLabel") or object:IsA("ImageButton") or object:IsA("ViewportFrame")
@@ -143,14 +143,26 @@ return function(ctx,contrast)
     function ui:Forget(node)
         local record=self.nodes[node];self.nodes[node]=nil
         if record then for _,connection in ipairs(record.connections) do connection:Disconnect();ctx.runtime.connections[connection]=nil end end
-        local background=self.surfaces[node];self.surfaces[node]=nil;self.dirty[node]=nil
+        local background=self.surfaces[node];self.surfaces[node]=nil;self.dirty[node]=nil;self.invalid[node]=nil
         if background then for _,connection in ipairs(background.connections) do connection:Disconnect();ctx.runtime.connections[connection]=nil end end
     end
+    -- Batch background changes and visit only the highest changed subtree.
     function ui:Invalidate(object)
-        if self.nodes[object] then self.dirty[object]=true end
-        for _,node in ipairs(object:GetDescendants()) do
-            if self.nodes[node] then self.dirty[node]=true end
+        self.invalid[object]=true
+    end
+    function ui:Flush()
+        local invalid=self.invalid
+        for object in pairs(invalid) do
+            local ancestor=object.Parent
+            while ancestor and not invalid[ancestor] do ancestor=ancestor.Parent end
+            if not ancestor then
+                if self.nodes[object] then self.dirty[object]=true end
+                for _,node in ipairs(object:GetDescendants()) do
+                    if self.nodes[node] then self.dirty[node]=true end
+                end
+            end
         end
+        table.clear(invalid)
     end
     function ui:HealthChanged(object)
         if (object.Name=="HPFill" or object.Name=="ShieldFill") and object.Parent then
@@ -173,10 +185,13 @@ return function(ctx,contrast)
                     table.insert(record.connections,ctx.runtime:Connect(node:GetPropertyChangedSignal(property),function() self:HealthChanged(node) end))
                 end
             end
-            table.insert(record.connections,ctx.runtime:Connect(node.AncestryChanged,function() self:Invalidate(node) end))
         end
         if not text(node) or self.nodes[node] then return end
         local record={root=root,connections={}};self.nodes[node]=record
+        -- AncestryChanged also fires for moved ancestors. Only the text needs contrast.
+        table.insert(record.connections,ctx.runtime:Connect(node.AncestryChanged,function()
+            if self.nodes[node]==record then self.dirty[node]=true end
+        end))
         local function update() self:Apply(node) end
         for _,property in ipairs({"TextColor3","TextStrokeTransparency"}) do
             table.insert(record.connections,ctx.runtime:Connect(node:GetPropertyChangedSignal(property),update))
@@ -203,6 +218,7 @@ return function(ctx,contrast)
         if not self.active then return end
         self:Watch(ctx.gui)
         for _,root in pairs(ctx.uiRoots and ctx.uiRoots() or {}) do self:Watch(root) end
+        if dirtyOnly then self:Flush() else table.clear(self.invalid) end
         local pending=dirtyOnly and self.dirty or self.nodes
         for node in pairs(pending) do
             self.dirty[node]=nil
@@ -886,7 +902,7 @@ end
 return function(ctx: any)
     -- Game exports differ across versions and may be supplied by an adapter.
     local bridge: any = {modules={},scanning=false,scanned=false,ranks={},rankPending={},rankActive=0,
-        inventoryCache={},inventoryPending={},inventoryDiagnostics={},moduleErrors={},metadataCache={},metadataPending={}}
+        inventoryCache={},inventoryPending={},equipmentCache={},equipmentPending={},inventoryDiagnostics={},moduleErrors={},metadataCache={},metadataPending={}}
     local Http=game:GetService("HttpService")
     local aliases={itemmeta="ItemMeta",projectilemeta="ProjectileMeta",
         bedwarskitmeta="BedwarsKitMeta",inventoryutil="InventoryUtil",syncevents="SyncEvents",clientsyncevents="SyncEvents",
@@ -1224,14 +1240,14 @@ return function(ctx: any)
         end
         return armor
     end
-    function bridge:ReadInventory(player)
+    function bridge:ReadInventory(player,compact)
         if not self.wantInventory then self.wantInventory=true;self.nextDiscovery=0 end
         self:Discover()
         local source=self:Source()
         local items,armor,hand,backpack,reportedEmpty=nil,{},nil,nil,false
         local score,chosen=-1,"none"
         local diagnostics={}
-        local function note(name,value) table.insert(diagnostics,name..": "..tostring(value)) end
+        local function note(name,value) if not compact then table.insert(diagnostics,name..": "..tostring(value)) end end
         local function accept(data,name)
             if type(data)~="table" then note(name,"returned "..type(data));return false end
             for _=1,3 do
@@ -1240,43 +1256,48 @@ return function(ctx: any)
                 elseif type(data.observedInventory)=="table" and empty then data=data.observedInventory
                 else break end
             end
-            local normalized=self:NormalizeItems(data.items,true)
-            local rawCount=0
-            if type(data.items)=="table" then for _ in pairs(data.items) do rawCount=rawCount+1 end end
-            if normalized then
-                reportedEmpty=true
-                local types,count={},0
-                for _,item in ipairs(normalized) do
-                    if self:DisplayItem(item) and not types[item.itemType] then types[item.itemType]=true;count=count+1 end
-                end
-                local quality=count*100+#normalized
-                if #normalized>0 and quality>score then items=normalized;score=quality;chosen=name end
-                note(name,"raw="..(type(data.items)=="table" and tostring(rawCount) or type(data.items))..", parsed="..#normalized)
-                if rawCount>0 and #normalized==0 then
-                    for _,sample in pairs(data.items) do
-                        local fields={}
-                        if typeof(sample)=="Instance" then table.insert(fields,"Instance/"..sample.ClassName)
-                        elseif type(sample)=="table" then
-                            for key,value in pairs(sample) do
-                                if #fields<8 then table.insert(fields,tostring(key).."="..typeof(value)) end
-                            end
-                            table.sort(fields)
-                        else table.insert(fields,typeof(sample)) end
-                        note(name.." sample",table.concat(fields,", "));break
+            -- HUD labels need equipment only. Never enumerate or sort backpack contents here.
+            local normalized
+            if not compact then
+                normalized=self:NormalizeItems(data.items,true)
+                local rawCount=0
+                if type(data.items)=="table" then for _ in pairs(data.items) do rawCount=rawCount+1 end end
+                if normalized then
+                    reportedEmpty=true
+                    local types,count={},0
+                    for _,item in ipairs(normalized) do
+                        if self:DisplayItem(item) and not types[item.itemType] then types[item.itemType]=true;count=count+1 end
                     end
-                end
-            else note(name,"no items table") end
+                    local quality=count*100+#normalized
+                    if #normalized>0 and quality>score then items=normalized;score=quality;chosen=name end
+                    note(name,"raw="..(type(data.items)=="table" and tostring(rawCount) or type(data.items))..", parsed="..#normalized)
+                    if rawCount>0 and #normalized==0 then
+                        for _,sample in pairs(data.items) do
+                            local fields={}
+                            if typeof(sample)=="Instance" then table.insert(fields,"Instance/"..sample.ClassName)
+                            elseif type(sample)=="table" then
+                                for key,value in pairs(sample) do
+                                    if #fields<8 then table.insert(fields,tostring(key).."="..typeof(value)) end
+                                end
+                                table.sort(fields)
+                            else table.insert(fields,typeof(sample)) end
+                            note(name.." sample",table.concat(fields,", "));break
+                        end
+                    end
+                else note(name,"no items table") end
+            end
             for slot,item in pairs(self:InventoryArmor(data.armor)) do
                 if not armor[slot] or (not armor[slot].tool and item.tool) then armor[slot]=item end
             end
             local held=self:DisplayItem(data.hand or data.heldItem)
             if held and (not hand or (not hand.tool and held.tool)) then hand=held end
+            if compact then return type(data.items)=="table" or type(data.items)=="string" or data.armor~=nil or held~=nil end
             backpack=backpack or self:DisplayItem(data.backpack)
             return normalized~=nil or data.armor~=nil or held~=nil
         end
         local function read(name,reader,owner)
             if type(reader)~="function" then note(name,"reader unavailable");return end
-            self.inventoryDiagnostics[player]=table.concat(diagnostics,"\n").."\n"..name..": read in progress"
+            if not compact then self.inventoryDiagnostics[player]=table.concat(diagnostics,"\n").."\n"..name..": read in progress" end
             local ok,data=pcall(reader,player)
             if ok then
                 -- A valid empty result is not evidence of a receiver mismatch.
@@ -1315,30 +1336,33 @@ return function(ctx: any)
             if holder:IsA("StringValue") and inventories then return inventories:FindFirstChild(holder.Value) end
         end
         local character=player.Character
-        local visited={}
         local referencedFolder=false
-        local function folder(name,object)
-            if not object then note(name,"missing or unresolved");return end
-            if visited[object] then return end
-            visited[object]=true
-            local ok,data=pcall(function()
-                local container=object:FindFirstChild("items") or object:FindFirstChild("Items") or object
-                return self:FolderItems(container,true)
-            end)
-            if ok then
-                referencedFolder=true;accept({items=data},name)
-                if #data==0 and not items then chosen=name end
-            else note(name,"error: "..tostring(data)) end
+        if not compact then
+            local visited={}
+            local function folder(name,object)
+                if not object then note(name,"missing or unresolved");return end
+                if visited[object] then return end
+                visited[object]=true
+                local ok,data=pcall(function()
+                    local container=object:FindFirstChild("items") or object:FindFirstChild("Items") or object
+                    return self:FolderItems(container,true)
+                end)
+                if ok then
+                    referencedFolder=true;accept({items=data},name)
+                    if #data==0 and not items then chosen=name end
+                else note(name,"error: "..tostring(data)) end
+            end
+            folder("Character.InventoryFolder",reference(character,"InventoryFolder"))
+            folder("Player.InventoryFolder",reference(player,"InventoryFolder"))
+            folder("ReplicatedStorage.Inventories",inventories and (inventories:FindFirstChild(player.Name) or inventories:FindFirstChild(tostring(player.UserId))))
         end
-        folder("Character.InventoryFolder",reference(character,"InventoryFolder"))
-        folder("Player.InventoryFolder",reference(player,"InventoryFolder"))
-        folder("ReplicatedStorage.Inventories",inventories and (inventories:FindFirstChild(player.Name) or inventories:FindFirstChild(tostring(player.UserId))))
         local function equipment(object)
             return object and self:DisplayItem({itemType=object:GetAttribute("itemType") or object:GetAttribute("ItemType") or object.Name,amount=1,tool=object})
         end
         for slot=1,3 do if not armor[slot] then armor[slot]=equipment(reference(character,"ArmorInvItem_"..(slot-1))) end end
         if not hand then hand=equipment(reference(character,"HandInvItem") or character and character:FindFirstChildOfClass("Tool")) end
         local hasEquipment=next(armor)~=nil or hand~=nil
+        if compact then return {armor=armor,hand=hand},hasEquipment end
         local fullData=items~=nil or referencedFolder or (player==ctx.player and reportedEmpty)
         local equipmentOnly=not fullData and hasEquipment
         note("Selected source",chosen)
@@ -1375,30 +1399,42 @@ return function(ctx: any)
         end)
         return items
     end
-    function bridge:Inventory(player)
+    function bridge:Inventory(player,compact)
+        local cache=compact and self.equipmentCache or self.inventoryCache
+        local requests=compact and self.equipmentPending or self.inventoryPending
         local character=player.Character
-        local pending=self.inventoryPending[player]
+        if compact then
+            local full=self.inventoryCache[player]
+            if full and full.character==character and full.expires>os.clock() then return full.data,full.available end
+            local reading=self.inventoryPending[player]
+            if reading and reading.character==character and os.clock()-reading.started<5 then
+                local last=cache[player] or full
+                if last and last.character==character then return last.data,last.available end
+                return nil,false
+            end
+        end
+        local pending=requests[player]
         if pending and (pending.character~=character or os.clock()-pending.started>=5) then
-            self.inventoryPending[player]=nil
+            requests[player]=nil
             self:CancelJob(pending.thread)
-            self.inventoryDiagnostics[player]="Inventory read timed out; retrying the current character"
+            if not compact then self.inventoryDiagnostics[player]="Inventory read timed out; retrying the current character" end
         end
-        local cached=self.inventoryCache[player]
-        if (not cached or cached.character~=character or cached.expires<=os.clock()) and not self.inventoryPending[player] then
+        local cached=cache[player]
+        if (not cached or cached.character~=character or cached.expires<=os.clock()) and not requests[player] then
             local request={character=character,started=os.clock()}
-            self.inventoryPending[player]=request
+            requests[player]=request
             local thread=ctx.runtime:Spawn(function()
-                local ok,data,available=pcall(self.ReadInventory,self,player)
-                if self.inventoryPending[player]~=request then return end
+                local ok,data,available=pcall(self.ReadInventory,self,player,compact)
+                if requests[player]~=request then return end
                 if ctx.runtime.active and player.Parent and player.Character==character then
-                    if not ok then self.inventoryDiagnostics[player]="Inventory read error: "..tostring(data) end
-                    self.inventoryCache[player]={character=character,data=ok and data or nil,available=ok and available or false,expires=os.clock()+0.2}
+                    if not compact and not ok then self.inventoryDiagnostics[player]="Inventory read error: "..tostring(data) end
+                    cache[player]={character=character,data=ok and data or nil,available=ok and available or false,expires=os.clock()+0.2}
                 end
-                self.inventoryPending[player]=nil
+                requests[player]=nil
             end)
-            if self.inventoryPending[player]==request then request.thread=thread end
+            if requests[player]==request then request.thread=thread end
         end
-        cached=self.inventoryCache[player]
+        cached=cache[player]
         if not cached or cached.character~=character then return nil,false end
         return cached.data,cached.available
     end
@@ -1600,6 +1636,8 @@ return function(ctx: any)
     function bridge:Dispose()
         for _,request in pairs(self.inventoryPending) do self:CancelJob(request.thread) end
         table.clear(self.ranks);table.clear(self.rankPending);table.clear(self.inventoryCache);table.clear(self.inventoryPending)
+        for _,request in pairs(self.equipmentPending) do self:CancelJob(request.thread) end
+        table.clear(self.equipmentCache);table.clear(self.equipmentPending)
         table.clear(self.inventoryDiagnostics)
         table.clear(self.metadataCache);table.clear(self.metadataPending)
         self.rankActive=0
@@ -1619,6 +1657,9 @@ return function(ctx: any)
         local inventoryRequest=bridge.inventoryPending[player]
         if inventoryRequest then bridge:CancelJob(inventoryRequest.thread) end
         bridge.inventoryCache[player]=nil;bridge.inventoryPending[player]=nil;bridge.inventoryDiagnostics[player]=nil
+        local equipmentRequest=bridge.equipmentPending[player]
+        if equipmentRequest then bridge:CancelJob(equipmentRequest.thread) end
+        bridge.equipmentCache[player]=nil;bridge.equipmentPending[player]=nil
         local request=bridge.metadataPending[player]
         if request then bridge:CancelJob(request.thread) end
         bridge.metadataCache[player]=nil;bridge.metadataPending[player]=nil
@@ -1830,35 +1871,57 @@ return function(ctx)
     end
     function feature:Update()
         if not self.scope then return end
+        if not next(self.records) then return end
+        local style,visibleItems=ctx.style(),{}
+        local show=self.settings.storageShowAmount
+        local transparency=self.settings.storageBackground and style.transparency or 1
         for chest,entry in pairs(self.records) do
             if not chest.Parent or bridge:PersonalChest(chest) then self:Remove(chest)
             else
                 local part=bridge:Part(chest)
                 if part then
                     if not entry.billboard then self:Create(chest,entry,part) end
-                    entry.billboard.Adornee=part
+                    if entry.billboard.Adornee~=part then entry.billboard.Adornee=part end
                     local items=bridge:ChestItems(chest)
                     -- Some games attach ChestFolderValue to the primary part.
                     if not items and part~=chest then items=bridge:ChestItems(part) end
-                    local visibleItems={}
-                    for _,item in ipairs(items or {}) do
-                        item=bridge:DisplayItem(item)
-                        if item then table.insert(visibleItems,item) end
-                    end
+                    table.clear(visibleItems)
                     local amounts=false
-                    for index=1,math.min(6,#visibleItems) do if self.settings.storageShowAmount and (visibleItems[index].amount or 1)>1 then amounts=true;break end end
+                    if items then
+                        for _,item in ipairs(items) do
+                            item=bridge:DisplayItem(item)
+                            if item then
+                                table.insert(visibleItems,item)
+                                if show and (item.amount or 1)>1 then amounts=true end
+                                if #visibleItems==6 then break end
+                            end
+                        end
+                    end
+                    local count=#visibleItems
                     for index,slot in ipairs(entry.slots) do
                         local item=visibleItems[index]
-                        slot.Frame.Visible=item~=nil;ctx.host:Item(slot,item,self.settings.storageShowAmount)
-                        slot.Frame.Size=UDim2.new(0,36,0,amounts and 48 or 36)
-                        slot.Amount.Visible=amounts and slot.Amount.Text~=""
-                        slot.Amount.TextSize=#slot.Amount.Text>5 and 8 or 10
+                        if item then
+                            local image=item.image or bridge:ItemImage(item.itemType) or ""
+                            local amount=show and item.amount or nil
+                            if slot.kind~=item.itemType or slot.image~=image or slot.label~=item.label or slot.amount~=amount then
+                                ctx.host:Item(slot,{itemType=item.itemType,label=item.label,image=image,amount=amount},show)
+                                slot.Frame.Visible=true
+                                slot.Amount.Visible=slot.Amount.Text~=""
+                                slot.Amount.TextSize=#slot.Amount.Text>5 and 8 or 10
+                                slot.kind,slot.image,slot.label,slot.amount=item.itemType,image,item.label,amount
+                            end
+                        elseif slot.kind or entry.count==nil then
+                            slot.Frame.Visible=false;slot.kind=nil
+                        end
+                        if entry.amounts~=amounts then slot.Frame.Size=UDim2.new(0,36,0,amounts and 48 or 36) end
                     end
-                    entry.container.BackgroundColor3=ctx.style().background
-                    entry.container.BackgroundTransparency=self.settings.storageBackground and ctx.style().transparency or 1
-                    local count=math.min(6,#visibleItems)
-                    entry.billboard.Size=UDim2.new(0,math.max(8,count*39-3+8),0,amounts and 56 or 44)
-                    entry.billboard.Enabled=count>0
+                    if entry.container.BackgroundColor3~=style.background then entry.container.BackgroundColor3=style.background end
+                    if entry.container.BackgroundTransparency~=transparency then entry.container.BackgroundTransparency=transparency end
+                    if entry.count~=count or entry.amounts~=amounts then
+                        entry.billboard.Size=UDim2.new(0,math.max(8,count*39-3+8),0,amounts and 56 or 44)
+                        entry.count,entry.amounts=count,amounts
+                    end
+                    if entry.billboard.Enabled~=(count>0) then entry.billboard.Enabled=count>0 end
                 elseif entry.billboard then entry.billboard.Enabled=false end
             end
         end
@@ -1998,47 +2061,58 @@ return function(ctx)
         local text=tostring(value):lower()
         return text~="" and text~="none" and text~="empty" and text~="nil" and text~="unavailable"
     end
+    local categoryBits={scannerHand=1,scannerArmor=2,scannerKit=4,scannerRank=8,scannerEnchant=16}
+    local function maskFor(settings,scanner)
+        if not settings then return 31 end
+        if scanner then
+            return (settings.scannerHand and 1 or 0)+(settings.scannerArmor and 2 or 0)
+                +(settings.scannerKit and 4 or 0)+(settings.scannerRank and 8 or 0)+(settings.scannerEnchant and 16 or 0)
+        end
+        return (settings.espInfoHand and 1 or 0)+(settings.espInfoArmor and 2 or 0)
+            +(settings.espInfoKit and 4 or 0)+(settings.espInfoRank and 8 or 0)+(settings.espInfoEnchant and 16 or 0)
+    end
+    local function filter(cached,scanner,mask)
+        local mode=scanner and "scanner" or "esp"
+        local previous=cached[mode]
+        if previous and previous.mask==mask then return previous.items end
+        local filtered,kit={}
+        for index,item in ipairs(cached.items) do
+            local key=cached.categories[index]
+            if bit32.btest(mask,categoryBits[key]) then
+                if scanner and key=="scannerKit" then kit=item else table.insert(filtered,item) end
+            end
+        end
+        if kit then table.insert(filtered,kit) end
+        cached[mode]={items=filtered,mask=mask}
+        return filtered
+    end
     function info:Items(player,scanner)
         local feature=ctx.host.features[scanner and "TargetScanner" or "ESPInfo"]
-        local settings=feature and feature.settings
-        local function enabled(key) return not settings or settings[scanner and key or key:gsub("^scanner","espInfo")] end
-        local function filter(cached)
-            local mode=scanner and "scanner" or "esp"
-            local mask=0
-            for index,key in ipairs(cached.categories) do
-                if enabled(key) then mask=bit32.bor(mask,bit32.lshift(1,index-1)) end
-            end
-            local previous=cached[mode]
-            if previous and previous.mask==mask then return previous.items end
-            local filtered,kit={}
-            for index,item in ipairs(cached.items) do
-                local key=cached.categories[index]
-                if bit32.btest(mask,bit32.lshift(1,index-1)) then
-                    if scanner and key=="scannerKit" then kit=item else table.insert(filtered,item) end
-                end
-            end
-            if kit then table.insert(filtered,kit) end
-            cached[mode]={items=filtered,mask=mask}
-            return filtered
-        end
+        local mask=maskFor(feature and feature.settings,scanner)
         local cached=self.cache[player]
-        local wantRank=enabled("scannerRank")
-        if cached and cached.character==player.Character and cached.expires>os.clock() and (not wantRank or cached.rankRequested) then return filter(cached) end
+        local wantRank=bit32.btest(mask,8)
+        local wantGear=bit32.btest(mask,3)
+        if cached and cached.character==player.Character and cached.expires>os.clock()
+            and (not wantRank or cached.rankRequested) and (not wantGear or cached.gearRequested) then
+            return filter(cached,scanner,mask)
+        end
         bridge:Discover()
-        local inventory=bridge:Inventory(player)
         local items,categories={},{}
         local function add(item,key) if item then table.insert(items,item);table.insert(categories,key) end end
-        add(bridge:HeldItem(player,inventory),"scannerHand")
-        add(bridge:DisplayItem(inventory and inventory.armor and inventory.armor[2]),"scannerArmor")
+        if wantGear then
+            local inventory=bridge:Inventory(player,true)
+            add(bridge:HeldItem(player,inventory),"scannerHand")
+            add(bridge:DisplayItem(inventory and inventory.armor and inventory.armor[2]),"scannerArmor")
+        end
         local meta=bridge:Metadata(player,wantRank)
         for _,key in ipairs({"kit","rank","enchant"}) do
             if present(meta[key]) or (type(meta[key.."Image"])=="string" and meta[key.."Image"]~="") then
                 add({itemType=key,label=present(meta[key]) and tostring(meta[key]) or key,image=meta[key.."Image"],amount=1},"scanner"..key:sub(1,1):upper()..key:sub(2))
             end
         end
-        cached={character=player.Character,items=items,categories=categories,rankRequested=wantRank,expires=os.clock()+0.2}
+        cached={character=player.Character,items=items,categories=categories,rankRequested=wantRank,gearRequested=wantGear,expires=os.clock()+0.2}
         self.cache[player]=cached
-        return filter(cached)
+        return filter(cached,scanner,mask)
     end
     function info:Record(parent)
         local record=self.records[parent]
@@ -2607,23 +2681,28 @@ return function(ctx,spec)
         for object,record in pairs(self.records) do
             if not object.Parent then self:Remove(object);continue end
             local part=bridge:Part(object)
-            local position=bridge:Position(object)
+            local position=part and part.Position
             local name=spec.kind=="crop" and self:Name(object) or ""
             local visible=part~=nil and position~=nil
             if spec.kind=="item" and position and position.Y<=-200 then visible=false end
-            record.billboard.Enabled=visible
-            if not visible then continue end
+            local billboard=record.billboard
+            if not visible then
+                if billboard.Enabled then billboard.Enabled=false end
+                continue
+            end
+            if billboard.Adornee~=part then billboard.Adornee=part end
             if spec.kind=="item" then
                 local itemType=object:GetAttribute("ItemType") or object:GetAttribute("itemType") or object.Name
                 local image=bridge:ItemImage(itemType)
-                record.billboard.Adornee=part
-                record.billboard.Enabled=type(image)=="string" and image~=""
                 local amount=object:GetAttribute("Amount") or object:GetAttribute("amount") or 1
                 amount=finite(amount) and math.max(0,math.floor(amount)) or 1
-                if amount==0 then record.billboard.Enabled=false end
+                local enabled=amount>0 and type(image)=="string" and image~=""
+                if billboard.Enabled~=enabled then billboard.Enabled=enabled end
+                if record.amount==amount and record.image==image and record.background==style.background then continue end
+                record.amount,record.image,record.background=amount,image,style.background
                 record.slot.Icon.Image=image or ""
                 record.slot.Amount.Text=tostring(amount);record.slot.Amount.TextColor3=color
-                record.slot.Amount.TextSize=#tostring(amount)>5 and 8 or 10
+                record.slot.Amount.TextSize=#record.slot.Amount.Text>5 and 8 or 10
                 record.slot.Frame.BackgroundColor3=style.background;record.slot.Frame.BackgroundTransparency=0.5
                 continue
             end
@@ -2633,7 +2712,9 @@ return function(ctx,spec)
                 level=finite(level) and math.max(0,math.floor(level)) or 0
                 text=tostring(level)
             end
-            record.billboard.Adornee=part
+            if not billboard.Enabled then billboard.Enabled=true end
+            if record.text==text and record.background==style.background and record.size==textSize then continue end
+            record.background=style.background
             local label=record.label
             label.Text=text;label.TextSize=textSize;label.TextColor3=color
             label.BackgroundColor3=style.background;label.BackgroundTransparency=0.5
@@ -2983,11 +3064,29 @@ return function(ctx)
         record.frame.BackgroundColor3=ctx.style().background;record.frame.BackgroundTransparency=0.5
     end
     function feature:Dirty(position)
-        self.blockIndex=nil
         for bed,record in pairs(self.records) do
+            if record.dirty then continue end
             local p=bridge:Position(bed)
             if not position or p and (p-position).Magnitude<=48 then record.dirty=true end
         end
+    end
+    -- Patch the fallback grid when a block changes. Keep the periodic full
+    -- rebuild for streaming gaps and missed events. Keys match bridge:BlockIndex.
+    function feature:BlockChanged(object,added)
+        local p=bridge:Position(object)
+        if self.blockIndex then
+            if not p then
+                self.blockIndex=nil
+            else
+                local key=math.round(p.X/3)..","..math.round(p.Y/3)..","..math.round(p.Z/3)
+                if added and object:IsDescendantOf(ctx.workspace) then
+                    self.blockIndex[key]=object
+                elseif self.blockIndex[key]==object then
+                    self.blockIndex[key]=nil
+                end
+            end
+        end
+        self:Dirty(p)
     end
     function feature:BindEvents()
         local events=bridge:Field("VapeEvents") or getgenv().VapeEvents or bridge:Field("SyncEvents") or {}
@@ -3013,13 +3112,14 @@ return function(ctx)
         for _,bed in ipairs(ctx.CollectionService:GetTagged("bed")) do self:Add(bed) end
         self.scope:Connect(ctx.CollectionService:GetInstanceAddedSignal("bed"),function(bed) self:Add(bed);self:Update() end)
         self.scope:Connect(ctx.CollectionService:GetInstanceRemovedSignal("bed"),function(bed) self:Remove(bed) end)
-        local function changed(object)
-            if ctx.CollectionService:HasTag(object,"block") then self:Dirty(bridge:Position(object)) end
-        end
-        self.scope:Connect(ctx.workspace.DescendantAdded,changed);self.scope:Connect(ctx.workspace.DescendantRemoving,changed)
-        local function blockChanged(object) self:Dirty(bridge:Position(object)) end
-        self.scope:Connect(ctx.CollectionService:GetInstanceAddedSignal("block"),blockChanged)
-        self.scope:Connect(ctx.CollectionService:GetInstanceRemovedSignal("block"),blockChanged)
+        self.scope:Connect(ctx.workspace.DescendantAdded,function(object)
+            if ctx.CollectionService:HasTag(object,"block") then self:BlockChanged(object,true) end
+        end)
+        self.scope:Connect(ctx.workspace.DescendantRemoving,function(object)
+            if ctx.CollectionService:HasTag(object,"block") then self:BlockChanged(object,false) end
+        end)
+        self.scope:Connect(ctx.CollectionService:GetInstanceAddedSignal("block"),function(object) self:BlockChanged(object,true) end)
+        self.scope:Connect(ctx.CollectionService:GetInstanceRemovedSignal("block"),function(object) self:BlockChanged(object,false) end)
         self:Update()
     end
     function feature:Theme()
@@ -6705,7 +6805,7 @@ end)()
 local runtime = (function()
     local env = getgenv()
     if env._abaddonRuntime then env._abaddonRuntime:Dispose() end
-    local self = {active = true, connections = {}, tasks = {}, owned = {}, serial = 0}
+    local self = {active = true, connections = {}, tasks = {}, owned = {}, sweepIn = 256}
 
     local metrics={}
     local frames,elapsed,worst,slow=0,0,0,0
@@ -6772,11 +6872,15 @@ local runtime = (function()
     end
     function self:Connect(signal, callback, owner)
         if not self.active then return nil end
-        self.serial = self.serial + 1
-        if self.serial % 256 == 0 then
+        -- Amortize cleanup as the UI grows instead of walking all connections
+        -- after every fixed-size group of new controls.
+        self.sweepIn = self.sweepIn - 1
+        if self.sweepIn <= 0 then
+            local live = 0
             for c in pairs(self.connections) do
-                if not c.Connected then self.connections[c] = nil end
+                if c.Connected then live = live + 1 else self.connections[c] = nil end
             end
+            self.sweepIn = math.max(256, math.floor(live / 2))
         end
         local c, ownerConn
         c = signal:Connect(function(...)
@@ -7553,87 +7657,72 @@ local function addKitEspBillboard(part, icon)
 end
 
 local function resetKitEsp()
+    runtime.kitSession=nil
     for _, c in pairs(kitEspConnections) do
         pcall(function() c:Disconnect() end)
+        runtime.connections[c]=nil
     end
     table.clear(kitEspConnections)
     kitEspFolder:ClearAllChildren()
     table.clear(kitEspObjs)
 end
 
--- === FIXED ADDKIT FUNCTION ===
-local function addKit(tag, icon, custom)
-    if not custom then
-        local tracked={}
-        local function update(object,removed)
-            local part
-            if not removed and object.Parent then
-                if object:IsA("BasePart") then part=object
-                elseif object:IsA("Model") then part=object.PrimaryPart end
-            end
-            local previous=tracked[object]
-            if previous and previous~=part and kitEspObjs[previous] then
-                kitEspObjs[previous]:Destroy();kitEspObjs[previous]=nil
-            end
-            if removed then tracked[object]=nil else tracked[object]=part or false end
-            if part then addKitEspBillboard(part,icon) end
+local function addKit(tag,icon)
+    local tracked={}
+    local function update(object,removed)
+        local part
+        if not removed and object.Parent then
+            if object:IsA("BasePart") then part=object
+            elseif object:IsA("Model") then part=object.PrimaryPart end
         end
-        table.insert(kitEspConnections,runtime:Connect(CollectionService:GetInstanceAddedSignal(tag),function(object) update(object) end))
-        table.insert(kitEspConnections,runtime:Connect(CollectionService:GetInstanceRemovedSignal(tag),function(object) update(object,true) end))
-        for _,object in ipairs(CollectionService:GetTagged(tag)) do update(object) end
-        local elapsed=0
-        table.insert(kitEspConnections,runtime:Connect(RS.Heartbeat,function(dt)
-            elapsed=elapsed+dt
-            if elapsed<0.25 then return end
-            elapsed=0
-            for object in pairs(tracked) do update(object,not CollectionService:HasTag(object,tag)) end
-        end))
-    else
-        local function check(v)
-            if isKitEspEnabled and v.Parent and v:IsA("Model") and v.Name == tag then
-                local part = v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")
-                if part then
-                    addKitEspBillboard(part, icon)
-                end
-            end
+        local previous=tracked[object]
+        if previous and previous~=part and kitEspObjs[previous] then
+            kitEspObjs[previous]:Destroy();kitEspObjs[previous]=nil
         end
-
-        local con = runtime:Connect(game.Workspace.DescendantAdded, function(v)
-             if v.Name~=tag or not v:IsA("Model") then return end
-             runtime:Delay(0.5, function()
-                 check(v)
-             end)
-        end)
-        table.insert(kitEspConnections, con)
-
-        local conRemove = runtime:Connect(game.Workspace.DescendantRemoving, function(v)
-            if isKitEspEnabled and v.Parent and v:IsA("Model") and v.Name == tag then
-                local part = v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")
-                if part and kitEspObjs[part] then
-                     kitEspObjs[part]:Destroy()
-                     kitEspObjs[part] = nil
-                end
-            end
-        end)
-        table.insert(kitEspConnections, conRemove)
-
-        for _, v in pairs(game.Workspace:GetDescendants()) do
-            check(v)
-        end
+        if removed then tracked[object]=nil else tracked[object]=part or false end
+        if part then addKitEspBillboard(part,icon) end
     end
+    table.insert(kitEspConnections,runtime:Connect(CollectionService:GetInstanceAddedSignal(tag),function(object) update(object) end))
+    table.insert(kitEspConnections,runtime:Connect(CollectionService:GetInstanceRemovedSignal(tag),function(object) update(object,true) end))
+    for _,object in ipairs(CollectionService:GetTagged(tag)) do update(object) end
+    local elapsed=0
+    table.insert(kitEspConnections,runtime:Connect(RS.Heartbeat,function(dt)
+        elapsed=elapsed+dt
+        if elapsed<0.25 then return end
+        elapsed=0
+        for object in pairs(tracked) do update(object,not CollectionService:HasTag(object,tag)) end
+    end))
 end
 
 local function enableKitEsp()
+    if runtime.kitSession then return end
     resetKitEsp()
-    addKit("bee", "bee")
-    addKit("treeOrb", "natures_essence_1")
-    addKit("Thorns", "thorns", true)
-    addKit("Mushrooms", "mushrooms", true)
-    addKit("Flower", "wild_flower", true)
-    addKit("CritStar", "crit_star", true)
-    addKit("VitalityStar", "vitality_star", true)
-    addKit("SpiritGardenerEnergy", "spirit_energy", true) 
-    addKit("DesertPotEntity", "desert_pot", true) 
+    local icons={Thorns="thorns",Mushrooms="mushrooms",Flower="wild_flower",CritStar="crit_star",
+        VitalityStar="vitality_star",SpiritGardenerEnergy="spirit_energy",DesertPotEntity="desert_pot"}
+    runtime.kitSession=icons
+    addKit("bee","bee")
+    addKit("treeOrb","natures_essence_1")
+    local function check(v)
+        local icon=icons[v.Name]
+        if not icon or not v:IsA("Model") or not v:IsDescendantOf(game.Workspace) then return end
+        local part=v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")
+        if part then addKitEspBillboard(part,icon) end
+    end
+    table.insert(kitEspConnections,runtime:Connect(game.Workspace.DescendantAdded,function(v)
+        if not icons[v.Name] or not v:IsA("Model") then return end
+        runtime:Delay(0.5,function()
+            if runtime.kitSession==icons and isKitEspEnabled then check(v) end
+        end)
+    end))
+    table.insert(kitEspConnections,runtime:Connect(game.Workspace.DescendantRemoving,function(v)
+        if not icons[v.Name] or not v:IsA("Model") then return end
+        local part=v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")
+        if part and kitEspObjs[part] then
+            kitEspObjs[part]:Destroy()
+            kitEspObjs[part]=nil
+        end
+    end))
+    for _,v in ipairs(game.Workspace:GetDescendants()) do check(v) end
 end
 
 -- === STRATEGIC BLOCK ESP FUNCTIONS ===
@@ -8544,11 +8633,11 @@ local function miloEspEnable()
     if _miloEspConn1 and _miloEspConn1.Connected then return end
     -- Scan existing
     for _, obj in ipairs(workspace:GetDescendants()) do
-        pcall(miloEspAddHighlight, obj)
+        if obj.Name=="Handle" then pcall(miloEspAddHighlight,obj) end
     end
     -- Watch for new ones
     _miloEspConn1 = runtime:Connect(workspace.DescendantAdded, function(obj)
-        runtime:Defer(miloEspAddHighlight,obj)
+        if obj.Name=="Handle" then runtime:Defer(miloEspAddHighlight,obj) end
     end)
     -- Clean up when removed
     _miloEspConn2 = runtime:Connect(workspace.DescendantRemoving, function(obj)
