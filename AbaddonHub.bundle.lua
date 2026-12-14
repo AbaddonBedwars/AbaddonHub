@@ -37,6 +37,16 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
+    detectEnabled={type="boolean",default=false},
+    detectLevel={type="number",min=1,max=3,step=1,default=2},
+    detectSpeed={type="boolean",default=true},
+    detectKillaura={type="boolean",default=true},
+    detectReach={type="boolean",default=true},
+    detectFly={type="boolean",default=true},
+    detectFastBreak={type="boolean",default=true},
+    detectScaffold={type="boolean",default=true},
+    detectChestSteal={type="boolean",default=true},
+    detectAntiFall={type="boolean",default=true},
     teamHpEnabled={type="boolean",default=false},
     autoToolEnabled={type="boolean",default=false}, bedPlatesEnabled={type="boolean",default=false},
     tracerEnabled={type="boolean",default=false},
@@ -708,6 +718,7 @@ return function(ctx, factories)
         table.clear(self.windows);table.clear(self.refreshers)
     end
     ctx.bridge=factories.BedwarsBridge(ctx)
+    host.features.CheatDetector=factories.CheatDetector(ctx)
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
     for _,name in ipairs({"BedAlarm","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP"}) do
@@ -838,7 +849,10 @@ return function(ctx: any)
             }
             if self.wantTools or self.wantMatchState or self.wantInventory then known.Store={"client","ui","store"} end
             if self.wantTools then known.Knit={"client","knit"} end
-            if self.wantDamage then known.ZapNetworking={"client","lib","network"} end
+            if self.wantDamage then
+                known.ZapNetworking={"client","lib","network"}
+                known.CombatConstant={"shared","combat","combat-constant"}
+            end
             for key,path in pairs(known) do
                 local node
                 if path[1]=="shared" then node=ctx.ReplicatedStorage:FindFirstChild("TS")
@@ -3096,6 +3110,59 @@ return function(ctx)
             self.frame.Position=UDim2.new(0,viewport.X/2-origin.X,0,viewport.Y/2-origin.Y)
         else self.frame.Position=UDim2.new(0.5,0,0.5,0) end
     end
+    function stats:BuildDetector()
+        local detector=host.features.CheatDetector
+        self.detector=detector
+        local panel=Instance.new("Frame",self.frame);panel.Name="DetectorSettings"
+        panel.Position=UDim2.new(0,-264,0,50);panel.Size=UDim2.new(0,264,1,-64)
+        panel.BorderSizePixel=0;panel.BackgroundTransparency=0.08
+        Instance.new("UICorner",panel).CornerRadius=UDim.new(0,12)
+        self.tools=panel
+        self.toggleTools=self:Button(self.frame,"Cheat Detector",UDim2.new(0,174,0,32),UDim2.new(0,150,0,9),function()
+            self.toolsOpen=not self.toolsOpen
+            if self.toolsOpen then self.selected=nil end
+            self:Drawer(false)
+            self:Update()
+        end)
+        local function text(name,y,height,size)
+            local label=left(host:Text(panel,name,"",UDim2.new(1,-24,0,height),UDim2.new(0,12,0,y),size))
+            label.TextWrapped=true
+            return label
+        end
+        self.status=text("Status",6,24,14)
+        self.sources=text("Sources",30,32,11)
+        local function choice(key,caption,y)
+            local b=self:Button(panel,caption,UDim2.new(1,-20,0,28),UDim2.new(0,10,0,y),function()
+                host:Set(detector,key,not detector.settings[key])
+                self:Update()
+            end)
+            b.Name=key
+            host.controls:Choice(b,"check",function() return detector.settings[key] end)
+        end
+        choice("detectEnabled","Enable detector",66)
+        self.level=self:Button(panel,"",UDim2.new(1,-20,0,30),UDim2.new(0,10,0,100),function()
+            host:Set(detector,"detectLevel",detector.settings.detectLevel%3+1)
+            self:Update()
+        end)
+        for index,key in ipairs(detector.checks) do choice("detect"..key,key,138+(index-1)*31) end
+        self.count=text("Flags",388,24,13)
+        local list=Instance.new("ScrollingFrame",panel)
+        list.Name="AlertHistory";list.BackgroundTransparency=1;list.BorderSizePixel=0
+        list.Size=UDim2.new(1,-24,0,110);list.Position=UDim2.new(0,12,0,414)
+        list.AutomaticCanvasSize=Enum.AutomaticSize.Y;list.CanvasSize=UDim2.new();list.ScrollBarThickness=3
+        self.log=left(host:Text(list,"Recent","",UDim2.new(1,-6,0,0),nil,12))
+        self.log.AutomaticSize=Enum.AutomaticSize.Y;self.log.TextWrapped=true;self.log.LineHeight=1.3
+    end
+    function stats:RefreshDetector()
+        local d=self.detector
+        self.toggleTools.Text=(self.toolsOpen and "Close" or "Cheat Detector")..(d.total>0 and "  ·  "..d.total or "")
+        if not self.toolsOpen then return end
+        self.status.Text=d:Status()
+        self.level.Text="Strictness  ·  "..d.presets[d.settings.detectLevel]
+        self.sources.Text=d.scope and ("Combat  "..(d.damage and "ready" or "unavailable").."   /   Break  "..(d.breaks and "ready" or "unavailable")) or "Flags are estimates. Click a card to review."
+        self.count.Text="Alerts  ·  "..d.total
+        self.log.Text=d.total==0 and "No alerts" or table.concat(d.recent,"\n")
+    end
     function stats:Start(parent)
         self.scope=host:Scope()
         local frame=Instance.new("Frame",parent);frame.Name="PlayerStats";frame.Size=UDim2.new(0,1080,0,600)
@@ -3105,7 +3172,8 @@ return function(ctx)
         frame.BorderSizePixel=0;frame.Visible=false
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10);self.frame=frame
         self.title=host:Text(frame,"WinTitle","Player Stats",UDim2.new(1,-28,0,36),UDim2.new(0,14,0,6),20)
-        left(self.title)
+        left(self.title);self.title.Size=UDim2.new(0,132,0,36)
+        self:BuildDetector()
         self.panels={}
         local roster=Instance.new("ScrollingFrame",frame);roster.Name="Players";roster.Size=UDim2.new(1,-24,1,-64)
         roster.Position=UDim2.new(0,12,0,50);roster.BackgroundTransparency=1;roster.BorderSizePixel=0;roster.ScrollBarThickness=4
@@ -3192,9 +3260,12 @@ return function(ctx)
         else history:CloseHistory() end
     end
     function stats:Drawer(show)
-        if self.showing==show then return end
-        self.showing=show
-        host:Tween(self.roster,{Size=UDim2.new(1,show and -394 or -24,1,-64)})
+        if show then self.toolsOpen=false end
+        local tools=self.toolsOpen==true
+        if self.showing==show and self.toolsShown==tools then return end
+        self.showing=show;self.toolsShown=tools
+        host:Tween(self.tools,{Position=UDim2.new(0,tools and 12 or -264,0,50)})
+        host:Tween(self.roster,{Position=UDim2.new(0,tools and 288 or 12,0,50),Size=UDim2.new(1,show and -394 or tools and -300 or -24,1,-64)})
         host:Tween(self.drawer,{Position=UDim2.new(1,show and -370 or 0,0,12)})
     end
     function stats:Panel(index)
@@ -3278,6 +3349,9 @@ return function(ctx)
                         self.selected=player;self:Update()
                     end,row.scope)
                     row.scope:Own(row.button)
+                    row.alert=Instance.new("UIStroke",row.button);row.alert.Name="PossibleCheat"
+                    row.alert.ApplyStrokeMode=Enum.ApplyStrokeMode.Border
+                    row.alert.Color=Color3.fromRGB(255,56,78);row.alert.Thickness=3;row.alert.Enabled=false
                     row.kit=host:Slot(row.button,110);row.kit.Frame.Name="Kit"
                     row.kit.Frame.Size=UDim2.new(1,-6,0,126);row.kit.Frame.Position=UDim2.new(0,3,0,3)
                     row.kit.Icon.ScaleType=Enum.ScaleType.Fit;row.kit.Text.TextSize=13
@@ -3294,6 +3368,7 @@ return function(ctx)
                     row.button.Size=UDim2.new(1/across,-10,0,190)
                     row.button.Position=UDim2.new(x/across,8-x*6/across,0,62+200*math.floor((index-1)/across))
                 end
+                row.alert.Enabled=self.detector.flags[player]~=nil
                 row.name.Text=player.DisplayName
                 row.friend.Visible=row.friend.Image~="" and ctx.friends~=nil and ctx.friends:Contains(player.UserId)
                 local kit=player:GetAttribute("PlayingAsKits")
@@ -3372,6 +3447,7 @@ return function(ctx)
         if not self.open then return end
         self:Center()
         self:UpdateRoster(revision)
+        self:RefreshDetector()
         if self.revision~=revision or not self.open then return end
         local player=self.selected
         if not player then
@@ -3394,6 +3470,8 @@ return function(ctx)
             local value=player:GetAttribute(key) or char and char:GetAttribute(key)
             if type(value)=="number" or type(value)=="string" then table.insert(facts,key..": "..tostring(value)) end
         end
+        local flag=self.detector.flags[player]
+        if flag then table.insert(facts,"Possible "..flag) end
         self.facts.Text=table.concat(facts,"   |   ")
         self:SyncSpectateControls()
         local meta=bridge:Metadata(player,true);local metadata={}
@@ -3422,6 +3500,10 @@ return function(ctx)
     function stats:Theme()
         if not self.frame then return end
         local style=ctx.style();self.frame.BackgroundColor3=style.background;self.frame.BackgroundTransparency=style.transparency
+        self.tools.BackgroundColor3=style.background
+        for _,button in ipairs({self.toggleTools,self.level}) do
+            button.BackgroundColor3=style.accent;button.TextColor3=host:Contrast(style.accent)
+        end
         self.drawer.BackgroundColor3=style.background;self.drawer.BackgroundTransparency=0.08
         self.close.BackgroundColor3=style.accent;self.close.TextColor3=host:Contrast(style.accent)
         for _,panel in ipairs(self.panels) do
@@ -5373,7 +5455,7 @@ end
     factories.StaffDetector = (function()
 -- Separate real staff evidence, spectator attribution and eliminated match players.
 return function(ctx)
-    local detector={records={},played={},seen={},roleActive=0}
+    local detector={records={},played={},seen={},names={},roleActive=0}
     local runtime,players=ctx.runtime,ctx.players
     local now=ctx.now or os.clock
     local clans={gg=true,gg2=true,dv=true,dv2=true}
@@ -5383,12 +5465,13 @@ return function(ctx)
     for _,id in ipairs(users) do blacklist[id]=true end
     local function current(p,record) return detector.records[p]==record and p.Parent==players and runtime.active end
     local function eligible(p,record)
-        return current(p,record) and record.watching and not record.played and not record.staff
+        return current(p,record) and record.watching and not record.played
             and not ctx.onTeam(p) and ctx.publicMatch()
     end
     local function following(p)
         local id=tonumber(p.FollowUserId)
-        if not id or id==0 then return end
+        if not id or id==0 or id==p.UserId then return end
+        if detector.names[id] then return detector.names[id] end
         for _,other in ipairs(players:GetPlayers()) do
             if other~=p and other.Parent==players and other.UserId==id then return other.Name end
         end
@@ -5396,7 +5479,9 @@ return function(ctx)
     function detector:Report(p,record,kind,detail,evidence)
         if not current(p,record) then return end
         if record.staff and kind~="moderator" then return end
-        record.kind=kind;record.detail=detail;record.checked=true
+        if record.kind==kind and record.detail==detail then return end
+        record.kind=kind;record.detail=detail
+        if not record.staff then record.checked=true end
         local key=kind..":"..detail
         record.notified=record.notified or {}
         if not record.notified[key] then
@@ -5407,7 +5492,16 @@ return function(ctx)
     function detector:Flag(p,record,detail,confirmed)
         if not current(p,record) or (record.staffConfirmed and not confirmed) then return end
         record.staff=true;record.staffConfirmed=confirmed==true
-        self:Report(p,record,"moderator",detail,{confirmed=confirmed==true,flagged=not confirmed})
+        record.reason=detail
+        self:StaffNotice(p,record)
+    end
+    function detector:StaffNotice(p,record,source)
+        local target=following(p)
+        if target then source=(record.rejoined and "Rejoined following @" or "Joined following @")..target end
+        if source then record.source=source;record.checked=true end
+        local text=record.source or (record.rejoined and "Rejoined this server" or "Join source unknown")
+        self:Report(p,record,"moderator",record.reason.."\n"..text,
+            {confirmed=record.staffConfirmed,flagged=not record.staffConfirmed})
     end
     function detector:CheckStaff(p,record)
         if p==ctx.player or not current(p,record) then return end
@@ -5446,7 +5540,7 @@ return function(ctx)
             if not read or type(entries)~="table" then return nil,nil,nil,true end
             for _,friend in ipairs(entries) do
                 local id=type(friend)=="table" and tonumber(friend.Id)
-                if id then friends[id]=true end
+                if id and id~=p.UserId then friends[id]=true end
             end
             target=following(p)
             if target then return "spectator","Joined following @"..target end
@@ -5455,7 +5549,14 @@ return function(ctx)
                     return "spectator","Likely joined via @"..other.Name
                 end
             end
+            for _,friend in ipairs(entries) do
+                local id=type(friend)=="table" and tonumber(friend.Id)
+                if id and id~=p.UserId and detector.names[id] then
+                    return "spectator","Likely joined via @"..detector.names[id].." (left)"
+                end
+            end
             if pages.IsFinished then
+                if record.staff then return "spectator","Join source unknown" end
                 if record.fresh and not record.rejoined and (tonumber(p.FollowUserId) or 0)==0
                     and now()-record.joinedAt<=20 then
                     return "moderator","Unexplained spectator join: no friends found in this public match",{possible=true}
@@ -5467,11 +5568,12 @@ return function(ctx)
         end
     end
     function detector:Check(p,record)
-        if record.checking or record.staff then return end
+        if record.checking then return end
         if record.checked then
             local target=following(p)
             if target and eligible(p,record) then
-                self:Report(p,record,"spectator",(record.rejoined and "Rejoined following @" or "Joined following @")..target)
+                record.source=(record.rejoined and "Rejoined following @" or "Joined following @")..target
+                self:Report(p,record,"spectator",record.source)
             end
             return
         end
@@ -5483,17 +5585,21 @@ return function(ctx)
             runtime:Delay(8,function()
                 if record.checking~=token or not eligible(p,record) then return end
                 record.checking=false
-                self:Report(p,record,"spectator","Joined as spectator; join source unavailable")
+                if record.staff then self:StaffNotice(p,record,"Join source unknown")
+                else self:Report(p,record,"spectator","Joined as spectator; join source unavailable") end
             end)
             local kind,detail,evidence,retry
             if eligible(p,record) then kind,detail,evidence,retry=resolve(p,record)
-            else retry=record.watching and not record.played and not record.staff and not ctx.onTeam(p) end
+            else retry=record.watching and not record.played and not ctx.onTeam(p) end
             if record.checking~=token then return end
             record.checking=false
-            if kind and eligible(p,record) then self:Report(p,record,kind,detail,evidence)
+            if kind and eligible(p,record) then
+                if record.staff then self:StaffNotice(p,record,detail)
+                else record.source=kind=="spectator" and detail or nil;self:Report(p,record,kind,detail,evidence) end
             elseif retry and current(p,record) then
                 if record.attempts>=3 and eligible(p,record) then
-                    self:Report(p,record,"spectator","Joined as spectator; join source unavailable")
+                    if record.staff then self:StaffNotice(p,record,"Join source unknown")
+                    else self:Report(p,record,"spectator","Joined as spectator; join source unavailable") end
                 else self:Check(p,record) end
             end
         end)
@@ -5519,13 +5625,18 @@ return function(ctx)
             end
             record={joinedAt=joinedAt,fresh=fresh==true,played=previous~=nil,eliminated=previous and previous.eliminated,
                 finalKill=previous and previous.finalKill,rejoined=self.seen[p.UserId]==true,kind="spectator"}
+            self.names[p.UserId]=p.Name
             self.seen[p.UserId]=true;self.records[p]=record
         end
         record.watching=watching
         -- A retained match team also identifies fighters already spectating when enabled.
         if ctx.onTeam(p) then record.played=true;self.played[p.UserId]=record end
         self:CheckStaff(p,record)
-        if record.staff then return end
+        if record.staff then
+            if (tonumber(p.FollowUserId) or 0)>0 and following(p) then self:StaffNotice(p,record) end
+            if watching and not record.played and not record.checked then self:Check(p,record) end
+            return
+        end
         if not watching then
             if ctx.onTeam(p) then record.eliminated=false;record.finalKill=false end
             record.kind="spectator";return
@@ -5546,9 +5657,349 @@ return function(ctx)
     end
     function detector:Remove(p) self.records[p]=nil end
     function detector:Stop()
-        table.clear(self.records);table.clear(self.played);table.clear(self.seen)
+        table.clear(self.records);table.clear(self.played);table.clear(self.seen);table.clear(self.names)
     end
     return detector
+end
+    end)()
+    factories.CheatDetector = (function()
+-- Local observations only. A flag is a reason to review, not proof.
+return function(ctx)
+    local bridge,players,world,tags=ctx.bridge,ctx.Players,ctx.workspace,ctx.CollectionService
+    local now=ctx.detectorClock or os.clock
+    local d={enabledKey="detectEnabled",interval=0.05,settings={},flags={},recent={},total=0,
+        checks={"Speed","Killaura","Reach","Fly","FastBreak","Scaffold","ChestSteal","AntiFall"},
+        presets={"Lenient","Balanced","Strict"}}
+    local limits={{speed=10,reach=3,hits=6,gap=0.06},{speed=6,reach=2,hits=4,gap=0.04},{speed=3,reach=1,hits=3,gap=0.02}}
+    for key,rule in pairs(ctx.host.factories.Schema) do
+        if key:sub(1,6)=="detect" then d.settings[key]=rule.default end
+    end
+    local function enabled(key) return d.settings["detect"..key] end
+    local function preset() return limits[d.settings.detectLevel] or limits[2] end
+    local function rootOf(p)
+        local c=p and p.Character
+        local h=c and c:FindFirstChildOfClass("Humanoid")
+        if h and h.Health>0 then return c:FindFirstChild("HumanoidRootPart") or c.PrimaryPart,h,c end
+    end
+    local function record(p)
+        local r=d.records[p]
+        if not r or r.char~=p.Character then
+            r={char=p.Character,counts={},times={}}
+            d.records[p]=r
+        end
+        return r
+    end
+    local function inspect(p,t)
+        if not p or p==ctx.player or p.Parent~=players then return end
+        local root,h,c=rootOf(p)
+        if not root then return end
+        local r=record(p)
+        local tp=tonumber(p:GetAttribute("LastTeleported"))
+        if h.SeatPart or c:FindFirstChildOfClass("ForceField") or c:FindFirstChildOfClass("VehicleSeat")
+            or (tonumber(c:GetAttribute("InflatedBalloons")) or 0)>0 or c:FindFirstChild("OwlLiftForce")
+            or (tp and world:GetServerTimeNow()-tp<=1.5) or (r.hurt and t-r.hurt<1.5) then return end
+        return r,root,h
+    end
+    function d:Flag(p,key,detail)
+        if not self.scope or not enabled(key) or p==ctx.player or p.Parent~=players then return end
+        local t=now()
+        local cd=self.cooldowns[p] or {};self.cooldowns[p]=cd
+        if cd[key] and cd[key]>t then return end
+        cd[key]=t+(key=="ChestSteal" and 15 or 20)
+        self.flags[p]=key;self.total+=1
+        local message="@"..p.Name.."  ·  "..key
+        table.insert(self.recent,1,message)
+        if #self.recent>8 then table.remove(self.recent) end
+        ctx.notify("Possible "..key,p.DisplayName.." (@"..p.Name..")\n"..detail)
+    end
+    local function score(p,r,key,step,threshold,detail,expire)
+        local count=r.counts[key] or 0
+        if expire then
+            local times=r.times[key] or {};r.times[key]=times
+            local t=now()
+            while times[1] and t-times[1]>=45 do table.remove(times,1) end
+            if step>0 then
+                if #times>=threshold then table.remove(times,1) end
+                table.insert(times,t)
+            elseif #times>0 then table.remove(times,1) end
+            count=#times
+        else count=math.clamp(count+step,0,threshold) end
+        r.counts[key]=count
+        if step>0 and count>=threshold then d:Flag(p,key,detail) end
+    end
+    local function ping()
+        local pending=d.pending and now()-d.pending or 0
+        return math.max(pending,d.ping or math.huge)
+    end
+    function d:Sample()
+        if self.pending then return end
+        local scope=self.scope
+        self.pending=now()
+        self.worker=ctx.runtime:Spawn(function()
+            local start=now()
+            local ok,value=pcall(function()
+                if ctx.detectorPing then return ctx.detectorPing() end
+                local remote=game:GetService("RobloxReplicatedStorage"):FindFirstChild("GetServerVersion")
+                if remote then remote:InvokeServer();return now()-start end
+            end)
+            if not ok or type(value)~="number" then
+                ok,value=pcall(function() return ctx.player:GetNetworkPing() end)
+            end
+            if self.scope~=scope then return end
+            self.pending=nil
+            if not ok or type(value)~="number" or value<0 then self.ping=nil;return end
+            local samples=self.samples
+            table.insert(samples,value)
+            if #samples>9 then table.remove(samples,1) end
+            local sorted=table.clone(samples);table.sort(sorted)
+            self.ping=math.max(value,sorted[math.ceil(#sorted/2)])
+        end)
+    end
+    local function item(p)
+        local c=p.Character
+        local tool=c and c:FindFirstChildOfClass("Tool")
+        local name=tool and tool.Name
+        if not name then
+            local snapshot=bridge.inventoryCache[p]
+            local inv=snapshot and snapshot.character==c and snapshot.expires>now() and snapshot.data
+            name=inv and inv.hand and inv.hand.itemType
+        end
+        return name and bridge:ItemMetadata(name) or {},name
+    end
+    function d:Damage(e)
+        if not self.scope or type(e)~="table" then return end
+        local victim=bridge:Player(e.entityInstance)
+        local t=now()
+        if victim then record(victim).hurt=t end
+        local lag=ping()
+        if lag>0.35 or e.damageType~=0 or not e.fromEntity then return end
+        local p=bridge:Player(e.fromEntity)
+        local r,root=inspect(p,t)
+        if not r or (r.hit and t-r.hit<0.05) then return end
+        local meta,name=item(p)
+        local sword=type(meta.sword)=="table" and meta.sword or {}
+        local preset=preset()
+        local prev=r.hit;r.hit=t
+        if enabled("Killaura") and prev then
+            local gap=t-prev
+            local cd=name=="frosty_hammer" and 0.3 or tonumber(sword.attackSpeed) or 0.3
+            score(p,r,"Killaura",gap<cd-preset.gap and 1 or -1,preset.hits+1,string.format("Hit interval %.0f ms",gap*1000),true)
+        end
+        local other=rootOf(victim)
+        if enabled("Reach") and other then
+            local constants=bridge:Field("CombatConstant") or {}
+            local range=tonumber(sword.attackRange) or constants.RAYCAST_SWORD_CHARACTER_DISTANCE or 14.4
+            local dist=(root.Position-other.Position).Magnitude
+            score(p,r,"Reach",dist>(range+preset.reach)*(1+lag) and 1 or -1,3,string.format("Distance %.1f studs",dist),true)
+        end
+    end
+    function d:Break(p)
+        if not self.scope or not enabled("FastBreak") or ping()>0.35 then return end
+        local t=now();local r=inspect(p,t)
+        if not r then return end
+        local prev=r.broken;r.broken=t
+        if not prev or t-prev<0.02 then return end
+        local meta=item(p);local power=2
+        if type(meta.breakBlock)=="table" then
+            for _,v in pairs(meta.breakBlock) do if type(v)=="number" then power=math.max(power,v) end end
+        end
+        local min=math.max(0.3-power*0.02-math.min(ping(),0.2),0.08)
+        score(p,r,"FastBreak",t-prev<min and 1 or -1,preset().hits,string.format("Break interval %.0f ms",(t-prev)*1000),true)
+    end
+    function d:Place(block)
+        if not self.scope or not (enabled("Scaffold") or enabled("AntiFall")) then return end
+        local id=tonumber(block:GetAttribute("PlacedByUserId"))
+        local p=id and players:GetPlayerByUserId(id)
+        if not p or p==ctx.player or p.Parent~=players then return end
+        local t=now();record(p).placed=t
+        if not enabled("Scaffold") or ping()>0.35 then return end
+        local r=inspect(p,t)
+        if not r then return end
+        -- Use only an existing inventory observation. Never request a full list for this check.
+        local cache=bridge.inventoryCache[p]
+        local inv=cache and cache.character==p.Character and cache.expires>t and cache.data
+        if not inv or inv.equipmentOnly then return end
+        local hand=inv.hand and bridge:ItemMetadata(inv.hand.itemType)
+        if not hand or hand.block then return end
+        for _,entry in pairs(inv.items or {}) do
+            local meta=bridge:ItemMetadata(entry.itemType)
+            if meta and meta.block then
+                score(p,r,"Scaffold",1,preset().hits+2,"Block placed with another item equipped",true)
+                break
+            end
+        end
+    end
+    function d:Movement(speed,air)
+        local t,lag=now(),ping()
+        if lag>0.35 or bridge:MatchState()~=1 then
+            for _,r in pairs(self.records) do r.pos=nil;r.y=nil;r.hit=nil;r.broken=nil end
+            return
+        end
+        local limit=preset()
+        for _,p in ipairs(players:GetPlayers()) do
+            if p==ctx.player then continue end
+            local r,root,h=inspect(p,t)
+            if not r then
+                r=self.records[p]
+                if r then r.pos=nil;r.y=nil;r.counts.Speed=0;r.counts.Fly=0;r.counts.AntiFall=0 end
+                continue
+            end
+            local pos=root.Position
+            if speed and enabled("Speed") and (not r.pos or t-r.time>=0.25+lag) then
+                if r.pos and h.FloorMaterial~=Enum.Material.Air then
+                    local dx,dz=pos.X-r.pos.X,pos.Z-r.pos.Z
+                    local rate=math.sqrt(dx*dx+dz*dz)/(t-r.time)
+                    score(p,r,"Speed",rate>(math.max(h.WalkSpeed or 0,20)+limit.speed)*(1+lag) and 1 or -1,
+                        limit.hits+1,string.format("%.1f studs/s",rate))
+                end
+                r.pos=pos;r.time=t
+            end
+            if air and (enabled("Fly") or enabled("AntiFall")) then
+                local vy=root.AssemblyLinearVelocity.Y
+                if r.y then
+                    local dy=pos.Y-r.y
+                    local flat=math.abs(dy)<0.4
+                    local snap=dy>3 and vy<=1
+                    local fly=enabled("Fly") and flat
+                    local anti=enabled("AntiFall") and (snap or (flat and vy> -5)) and (not r.placed or t-r.placed>=2)
+                    local depth=0
+                    if (fly or anti) and h.FloorMaterial==Enum.Material.Air and not bridge:PlacedBlock(pos-Vector3.new(0,4,0)) then
+                        self.rays.FilterDescendantsInstances={p.Character}
+                        local length=anti and 300 or 18
+                        local hit=world:Raycast(pos,Vector3.new(0,-length,0),self.rays)
+                        depth=hit and (pos-hit.Position).Magnitude or math.huge
+                    end
+                    if enabled("Fly") then
+                        local flipped=(vy>=0)~=(r.vy>=0) and math.abs(vy)>3
+                        score(p,r,"Fly",fly and depth>18 and (flipped and 2 or 1) or -1,limit.hits*3+1,"Hovering above ground")
+                    end
+                    if enabled("AntiFall") then
+                        score(p,r,"AntiFall",anti and depth>300 and (snap and 2 or 1) or -1,limit.hits*3+1,"Unusual movement over the void")
+                    end
+                end
+                r.y=pos.Y;r.vy=vy
+            end
+        end
+    end
+    function d:Chest(chest,removed)
+        local ref=not removed and chest:FindFirstChild("ChestFolderValue")
+        local folder=ref and ref.Value
+        local old=self.chests[chest]
+        if old and old.folder==folder then return end
+        if old then old.scope:Close();self.chests[chest]=nil end
+        if not folder then return end
+        local scope=ctx.host:Scope()
+        self.chests[chest]={scope=scope,folder=folder}
+        local start,count=0,0
+        scope:Connect(folder.ChildRemoved,function(child)
+            if not enabled("ChestSteal") or not child:IsA("Accessory") or not chest.Parent or not folder.Parent then return end
+            local t=now()
+            if t-start>0.05 then count=0;start=t end
+            count+=1
+            if count~=6 then return end
+            local pos=bridge:Position(chest)
+            if not pos then return end
+            local best,dist=nil,120
+            for _,p in ipairs(players:GetPlayers()) do
+                local root=rootOf(p)
+                if root then
+                    local distance=(root.Position-pos).Magnitude
+                    if distance<=dist then best,dist=p,distance end
+                end
+            end
+            if best and best~=ctx.player and dist>=16 then
+                self:Flag(best,"ChestSteal",string.format("Nearest player, %.0f studs away. Attribution uncertain.",dist))
+            end
+        end)
+    end
+    function d:Bind()
+        local scope=self.scope
+        if not self.damage then self.damage=bridge:ObserveDamage(scope,function(e) self:Damage(e) end) end
+        if not self.breaks then
+            local zap=bridge:Field("ZapNetworking")
+            local event=zap and zap.BreakBlockEventZap
+            if event and type(event.On)=="function" then
+                local ok,conn=pcall(event.On,function(_,_,_,fourth,fifth)
+                    if scope.active and ctx.runtime.active then
+                        local p=typeof(fourth)=="Instance" and fourth:IsA("Player") and fourth or fifth
+                        if typeof(p)=="Instance" and p:IsA("Player") then self:Break(p) end
+                    end
+                end)
+                if ok and conn then
+                    self.breaks=type(conn)=="function" and {Disconnect=conn} or conn
+                    scope.connections[self.breaks]=true
+                end
+            end
+        end
+    end
+    function d:Update()
+        if not self.scope then return end
+        local t=now()
+        if t>=self.nextPoll then
+            self.nextPoll=t+1
+            self:Sample();self:Bind()
+            if enabled("ChestSteal") then
+                for _,chest in ipairs(tags:GetTagged("chest")) do self:Chest(chest) end
+            end
+        end
+        local speed,air=t>=self.nextSpeed,t>=self.nextAir
+        if speed then self.nextSpeed=t+0.099 end
+        if air then self.nextAir=t+0.149 end
+        if (speed and enabled("Speed")) or (air and (enabled("Fly") or enabled("AntiFall"))) then self:Movement(speed,air) end
+    end
+    function d:Start()
+        if self.scope then return end
+        local scope=ctx.host:Scope();self.scope=scope
+        self.nextPoll,self.nextSpeed,self.nextAir=0,0,0
+        self.chests,self.records,self.cooldowns,self.samples={},{},{},{}
+        self.rays=RaycastParams.new();self.rays.RespectCanCollide=true;self.rays.FilterType=Enum.RaycastFilterType.Exclude
+        bridge.wantMatchState=true;bridge.wantDamage=true;bridge.wantBlocks=true;bridge.nextDiscovery=0;bridge:Discover()
+        scope:Connect(players.PlayerRemoving,function(p) self.records[p]=nil;self.cooldowns[p]=nil;self.flags[p]=nil end)
+        scope:Connect(tags:GetInstanceAddedSignal("block"),function(block)
+            if not (enabled("AntiFall") or enabled("Scaffold")) then return end
+            if not self.placements then
+                local batch={}
+                self.placements=batch
+                ctx.runtime:Defer(function()
+                    if not scope.active then return end
+                    self.placements=nil
+                    for part in pairs(batch) do
+                        if part.Parent and part:GetAttribute("PlacedByUserId") then self:Place(part) end
+                    end
+                end)
+            end
+            self.placements[block]=true
+        end)
+        scope:Connect(tags:GetInstanceAddedSignal("chest"),function(chest) if enabled("ChestSteal") then self:Chest(chest) end end)
+        scope:Connect(tags:GetInstanceRemovedSignal("chest"),function(chest) self:Chest(chest,true) end)
+        self:Update()
+    end
+    function d:Changed()
+        if not self.scope then return end
+        for _,r in pairs(self.records) do r.counts={};r.times={};r.hit=nil;r.broken=nil;r.y=nil;r.pos=nil end
+        if not enabled("ChestSteal") then for chest in pairs(self.chests) do self:Chest(chest,true) end end
+        for p,key in pairs(self.flags) do if not enabled(key) then self.flags[p]=nil end end
+    end
+    function d:Stop()
+        if not self.scope then return end
+        self.scope:Close();self.scope=nil
+        for _,entry in pairs(self.chests) do entry.scope:Close() end
+        if self.pending and self.worker then
+            ctx.runtime:Clean(function() task.cancel(self.worker) end)
+            ctx.runtime.tasks[self.worker]=nil
+        end
+        self.chests={};self.records={};self.cooldowns={};self.placements=nil
+        self.pending=nil;self.worker=nil;self.ping=nil;self.damage=nil;self.breaks=nil
+        table.clear(self.flags);table.clear(self.recent);self.total=0
+    end
+    function d:Status()
+        if not self.scope then return "Off" end
+        local lag=ping()
+        if lag==math.huge then return "Waiting for ping" end
+        local state=lag>0.35 and "High ping" or (bridge:MatchState()==1 and "Live" or "No match")
+        return string.format("%s  ·  %.0f ms",state,lag*1000)
+    end
+    return d
 end
     end)()
     factories.AutoVoidDrop = (function()
@@ -7904,6 +8355,7 @@ local function toggleStaffStats(state)
         if bridge and not bridge.wantMatchState then
             bridge.wantMatchState=true;bridge.nextDiscovery=0;bridge:Discover()
         end
+        local notices=setmetatable({},{__mode="kv"})
         runtime.staffDetector=featureFactories.StaffDetector({
             runtime=runtime,players=Players,player=player,onTeam=staffOnTeam,
             publicMatch=function() return bridge and bridge:PublicMatch() end,
@@ -7913,7 +8365,9 @@ local function toggleStaffStats(state)
                 local title=kind=="moderator" and (evidence and evidence.confirmed and "Staff detected"
                     or evidence and evidence.flagged and "Staff watchlist" or "Possible moderator")
                     or kind=="eleminated" and "Player eliminated" or "Spectator joined"
-                showNotification(title,{{text=p.DisplayName.." (@"..p.Name..")"},{text=detail}},kind,kind=="moderator" and 30 or kind=="spectator" and 20 or 10)
+                local old=notices[p]
+                if old and old.frame and old.frame.Parent then removeNotif(old) end
+                notices[p]=showNotification(title,{{text=p.DisplayName.." (@"..p.Name..")"},{text=detail}},kind,kind=="moderator" and 30 or kind=="spectator" and 20 or 10)
             end,
         })
         local detector=runtime.staffDetector
