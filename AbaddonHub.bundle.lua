@@ -370,8 +370,17 @@ local function styleTrack(bar,fill,overlay,vertical)
     line(overlay,"ShieldEdge",vertical and UDim2.new(1,0,0,1) or UDim2.new(0,2,1,0),
         vertical and UDim2.new(0,0,1,-1) or UDim2.new(),Color3.fromRGB(30,89,149),0.1)
 end
+local verticalState=setmetatable({},{__mode="k"})
 function display.Bar(bar,character,humanoid,color,vertical,ratio)
     local health,maximum,shield=display.Read(character,humanoid)
+    if vertical then
+        local last=verticalState[bar]
+        if last and last.health==health and last.maximum==maximum and last.shield==shield
+            and last.color==color and last.ratio==ratio then return end
+        last=last or {}
+        last.health,last.maximum,last.shield,last.color,last.ratio=health,maximum,shield,color,ratio
+        verticalState[bar]=last
+    end
     local fill=bar:FindFirstChild("HPFill")
     -- While protected, the health layer fills the track; the shield recedes from
     -- the opposite edge. Breaking it reveals the actual remaining base health.
@@ -7207,6 +7216,7 @@ espFolderPlayers = runtime:Own(Instance.new("Folder", runtime.espGui))
 espFolderPlayers.Name = "Abaddon_PlayerESP_Storage"
 -- Clean up ESP when a player leaves the game
 runtime:Connect(game.Players.PlayerRemoving, function(p)
+    if runtime.espViews then runtime.espViews[p]=nil end
     if runtime.espInactive then runtime.espInactive[p]=nil end
     if runtime.playerEspHighlights then runtime:ClearPlayerOutlines(p) end
     if not espFolderPlayers or not espFolderPlayers.Parent then return end
@@ -8280,13 +8290,17 @@ function runtime:ClearPlayerOutlines(target)
         end
     end
 end
-local function updatePlayerEsp()
+runtime.espViews={}
+local function updatePlayerEsp(dt)
     runtime.espInactive=runtime.espInactive or {}
-    runtime.highlights:Update()
+    if not dt or not isPlayerEspEnabled then runtime.espBatch=nil end
+    local batch=runtime.espBatch
+    if not batch then runtime.highlights:Update() end
     if currentEspMode~="Outline" or not isPlayerEspEnabled then runtime:ClearPlayerOutlines() end
     if not isPlayerEspEnabled then
         if not playerEspNeedsCleanup then return end
         playerEspNeedsCleanup=false
+        table.clear(runtime.espViews)
         table.clear(runtime.espInactive)
         espFolderPlayers:ClearAllChildren()
         for _, p in pairs(game.Players:GetPlayers()) do
@@ -8299,8 +8313,21 @@ local function updatePlayerEsp()
     end
 
     playerEspNeedsCleanup=true
-    for _, targetPlayer in pairs(game.Players:GetPlayers()) do
-        if targetPlayer ~= player then
+    local roster=batch and batch.roster or game.Players:GetPlayers()
+    local first=batch and batch.cursor or 1
+    local last=#roster
+    if dt then
+        local count=batch and batch.count or math.max(2,math.ceil(#roster*dt/0.05))
+        last=math.min(last,first+count-1)
+        if last<#roster then
+            batch=batch or {roster=roster,count=count}
+            batch.cursor=last+1
+            runtime.espBatch=batch
+        else runtime.espBatch=nil end
+    end
+    for i=first,last do
+        local targetPlayer=roster[i]
+        if targetPlayer ~= player and (not dt or targetPlayer.Parent) then
             local char = targetPlayer.Character
             local hum=char and char:FindFirstChild("Humanoid")
             local root=char and char:FindFirstChild("HumanoidRootPart")
@@ -8434,33 +8461,34 @@ local function updatePlayerEsp()
                             Instance.new("UICorner", inner).CornerRadius = UDim.new(0, 3)
                         end
 
-                    else
-                        -- BB exists: update dynamic values only
-                        bb.Adornee = root;bb.Enabled=true
-                        local hpSec = bb:FindFirstChild("HpSection",true)
-                        if hpSec then
-                            hpSec.Visible = isEspHpEnabled
-                            local bg = hpSec:FindFirstChild("BarBG")
-                            if bg then
-                                bg.BackgroundColor3=featureFactories.ColorContrast(teamColor);bg.BackgroundTransparency=0
-                                -- HealthDisplay updates both layers below.
-                            end
-                        end
-
-                        if currentEspMode == "Label2" then
-                            local rect = bb:FindFirstChild("Rect",true)
+                    end
+                    local view=runtime.espViews[targetPlayer]
+                    if not view or view.bb~=bb then
+                        local hp=bb:FindFirstChild("HpSection",true)
+                        view={bb=bb,hp=hp,bar=hp and hp:FindFirstChild("BarBG")}
+                        runtime.espViews[targetPlayer]=view
+                    end
+                    if bb.Adornee~=root then bb.Adornee=root end
+                    if not bb.Enabled then bb.Enabled=true end
+                    if view.hp and view.hp.Visible~=isEspHpEnabled then view.hp.Visible=isEspHpEnabled end
+                    if view.color~=teamColor then
+                        if view.bar then view.bar.BackgroundColor3=featureFactories.ColorContrast(teamColor) end
+                        if currentEspMode=="Label2" then
+                            local rect=bb:FindFirstChild("Rect",true)
                             if rect then
-                                for _, l in rect:GetChildren() do
-                                    if l:IsA("Frame") then l.BackgroundColor3 = teamColor end
+                                for _,line in rect:GetChildren() do
+                                    if line:IsA("Frame") then line.BackgroundColor3=teamColor end
                                 end
                             end
-                        elseif currentEspMode == "Point" then
-                            local od = bb:FindFirstChild("OuterDiamond",true)
-                            if od then od.BackgroundColor3 = teamColor end
+                        elseif currentEspMode=="Point" then
+                            local diamond=bb:FindFirstChild("OuterDiamond",true)
+                            if diamond then diamond.BackgroundColor3=teamColor end
                         end
+                        view.color=teamColor
                     end
-                    local healthBar=bb:FindFirstChild("BarBG",true)
-                    if healthBar then featureFactories.HealthDisplay.Bar(healthBar,char,hum,teamColor,true) end
+                    if view.bar and isEspHpEnabled then
+                        featureFactories.HealthDisplay.Bar(view.bar,char,hum,teamColor,true)
+                    end
                     if runtime.featureHost then
                         runtime.featureHost.info:ESP(targetPlayer,bb,teamColor,bbW,bbH)
                     end
@@ -9022,7 +9050,7 @@ runtime.updateTargetHUD=function(tick)
                 local realRatio=shield>0 and 1 or math.clamp(baseHealth/maxHealth,0,1)
                 if runtime.scannerShield and runtime.scannerShield>0 and shield==0 then scannerDisplayHp=realRatio end
                 runtime.scannerShield=shield
-                if scannerDisplayHp == nil then scannerDisplayHp = realRatio end
+                if runtime.disableAnimations or scannerDisplayHp == nil then scannerDisplayHp = realRatio end
 
                 -- Плавно наближаємо до реального значення
                 scannerDisplayHp = scannerDisplayHp + (realRatio - scannerDisplayHp) * 0.12
@@ -9069,6 +9097,7 @@ runtime.updateTargetHUD=function(tick)
 end
 
 local function updateScanner(skipSearch)
+    if skipSearch and isTargetScannerEnabled and (runtime.disableAnimations or not currentTarget) then return end
     if not isTargetScannerEnabled then
         currentTarget = nil
         runtime.scannerLastSeen=nil;runtime.scannerShield=nil
@@ -9891,6 +9920,9 @@ local function createRadar(editOnly)
         end
 
         local myPos = myRoot.Position
+        local myCF=myRoot.CFrame
+        local right,forward=myCF.RightVector,myCF.LookVector
+        local pixels=half/RADAR_RANGE
         local seen,roster = {},{}
 
         for _, p in pairs(runtime.widgetEditing and runtime.widgetSamples.players or Players:GetPlayers()) do
@@ -9899,16 +9931,9 @@ local function createRadar(editOnly)
                 local root = p.Character:FindFirstChild("HumanoidRootPart")
                 if root then
                     local diff = root.Position - myPos
-                    -- Camera-relative direction
-                    local myCF = myRoot.CFrame
-                    local relX = myCF.RightVector:Dot(diff)
-                    local relZ = myCF.LookVector:Dot(diff)
-                    local dist = math.sqrt(relX*relX + relZ*relZ)
-                    -- Always show dot; ClipsDescendants on bg clips those outside circle
                     do
-                        local scale = dist / RADAR_RANGE  -- no clamp: can go beyond 1
-                        local nx = (relX / math.max(dist, 0.01)) * scale * half
-                        local nz = (relZ / math.max(dist, 0.01)) * scale * half
+                        local nx = right:Dot(diff)*pixels
+                        local nz = forward:Dot(diff)*pixels
                         -- dot color = team color, fallback = theme color
                         local col = p.Team and p.TeamColor.Color or currentThemeColor
                         local dot = _radarBlips[p]
@@ -9921,15 +9946,19 @@ local function createRadar(editOnly)
                             Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
                             _radarBlips[p] = dot
                         end
-                        dot.BackgroundColor3 = col
+                        if dot.BackgroundColor3~=col then dot.BackgroundColor3=col end
                         -- Smooth lerp to new position
                         local point=displayed[p] or Vector2.new(0,0)
                         local x,y=nx-point.X,-nz-point.Y
                         point=Vector2.new(math.abs(x)<=1 and nx or point.X+x*0.18,
                             math.abs(y)<=1 and -nz or point.Y+y*0.18)
                         displayed[p]=point
-                        dot.Position=UDim2.new(0.5,math.round(point.X),0.5,math.round(point.Y))
-                        dot.Visible = true
+                        local px,py=math.round(point.X),math.round(point.Y)
+                        local pos=dot.Position
+                        if pos.X.Scale~=0.5 or pos.X.Offset~=px or pos.Y.Offset~=py then
+                            dot.Position=UDim2.new(0.5,px,0.5,py)
+                        end
+                        if not dot.Visible then dot.Visible=true end
                         seen[p] = true
                     end
                 end
@@ -12119,10 +12148,10 @@ mainLoopConnection = runtime:Connect(RS.RenderStepped, function(dt)
     
     -- Native adornments follow their Adornee automatically; refresh data at 20 Hz.
     espElapsed=espElapsed+dt
-    if espElapsed>=0.05 then
-        espElapsed=espElapsed%0.05
+    if runtime.espBatch or espElapsed>=0.05 then
+        if not runtime.espBatch then espElapsed=espElapsed%0.05 end
         local start=os.clock()
-        local success, err = pcall(updatePlayerEsp)
+        local success, err = pcall(updatePlayerEsp,dt)
         runtime:Measure("PlayerESP",start)
         if not success then warn("ESP Error:", err) end
     end
