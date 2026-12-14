@@ -4820,11 +4820,12 @@ return function(ctx)
     local panel={}
     local host=ctx.host
     function panel:Start()
-        self.window=host.factories.MenuWindow(ctx,{name="Configs_Menu",title="Configs",subtitle="Profile settings",maxWidth=820,maxHeight=500,sidebarWidth=280,sidebarMinWidth=146,textSize=16})
+        self.window=host.factories.MenuWindow(ctx,{name="Configs_Menu",title="Profiles",subtitle="Profile editor",maxWidth=740,maxHeight=392,sidebarWidth=248,sidebarMinWidth=248,textSize=19})
         self.window:Start();self.frame=self.window.frame
-        self.window.brand.Position=UDim2.new(0,92,0,17)
+        self.window.brand.Position=UDim2.new(0,20,0,17)
         self.window.brand.Size=UDim2.new(0,90,0,30)
-        self.autoloadTitle=host:Text(self.frame,"AutoloadTitle","Autoload",UDim2.new(0,72,0,30),UDim2.new(0,14,0,17),16)
+        self.autoloadTitle=host:Text(self.frame,"AutoloadTitle","Autoload",UDim2.new(0,72,0,30),UDim2.new(0,162,0,17),13)
+        self.autoloadTitle.TextTransparency=0.22
         self.source=ctx.configEditor();self.window:Mount(self.source,1)
         self.list=self.source:FindFirstChild("CfgListContainer",true)
         self.refresh=self.source:FindFirstChild("CfgRefreshBtn",true)
@@ -4835,20 +4836,32 @@ return function(ctx)
         end
         self.window.sidebar.AutomaticCanvasSize=Enum.AutomaticSize.None
         if self.refresh then self.refresh.Parent=self.frame end
-        self:Layout()
+        self:Layout();self:Theme()
     end
     function panel:Layout()
-        self.window:Layout()
+        local window=self.window
+        window:Layout()
+        local camera=ctx.camera()
+        local view=camera and camera.ViewportSize or Vector2.new(1200,720)
+        -- Keep text at native resolution on desktop. Shrink the whole form only when necessary.
+        window.width,window.height=740,392
+        window.scale=math.clamp(math.min((view.X-24)/740,(view.Y-108)/392),0.1,1)
+        self.frame.MenuScale.Scale=window.scale
+        self.frame.Size=UDim2.new(0,740,0,392)
+        window.sidebar.Position=UDim2.new(0,14,0,62)
+        window.sidebar.Size=UDim2.new(0,220,1,-134)
         if self.refresh then
-            self.refresh.Position=UDim2.new(0,14,1,-52);self.refresh.Size=UDim2.new(0,self.window.sidebarWidth-28,0,36)
+            self.refresh.Position=UDim2.new(0,14,1,-56);self.refresh.Size=UDim2.new(0,220,0,40)
         end
-        -- The editor keeps a useful line length even on a large monitor.
-        local width=math.min(480,self.window.width-self.window.sidebarWidth-40)
-        self.source.Size=UDim2.new(0,width,1,0)
+        self.source.Size=UDim2.new(0,450,1,0)
     end
     function panel:Theme()
         self.window:Theme()
-        self.autoloadTitle.TextColor3=host:Contrast(ctx.style().background)
+        local style=ctx.style()
+        self.frame.BackgroundTransparency=math.min(style.transparency or 0,0.045)
+        self.window.rail.BackgroundTransparency=0.95
+        self.window.brand.TextTransparency=0
+        self.autoloadTitle.TextColor3=host:Contrast(style.background)
         local manager=getgenv()._abaddonConfigManager
         if manager and manager.RefreshTheme then manager:RefreshTheme(ctx.style().accent) end
     end
@@ -10969,45 +10982,49 @@ local function createConfigWindow()
     if configWin then configWin:Destroy() end
     local f=Instance.new("Frame",gui);f.Name="Config_Main";f.Size=UDim2.new(0,220,0,520)
     f.BackgroundColor3=menuBgColor;f.BackgroundTransparency=menuBgTransparency;f.BorderSizePixel=0
-    Instance.new("UICorner",f).CornerRadius=UDim.new(0,12)
+    Instance.new("UICorner",f).CornerRadius=UDim.new(0,8)
     local source=Instance.new("Frame",f);source.Name="ConfigControls";source.Size=UDim2.new(1,0,1,0);source.BackgroundTransparency=1
     local label=Instance.new("TextLabel",source);label.Name="CfgNameLabel";label.Text="Config name"
-    label.Size=UDim2.new(1,0,0,20);label.BackgroundTransparency=1;label.Font=Enum.Font.GothamBold;label.TextSize=16
+    label.Size=UDim2.new(1,0,0,20);label.BackgroundTransparency=1;label.Font=Enum.Font.GothamBold;label.TextSize=14
     label.TextXAlignment=Enum.TextXAlignment.Left;label.TextColor3=Color3.new(1,1,1)
     local name=Instance.new("TextBox",source);name.Name="CfgNameBox";name.Size=UDim2.new(1,0,0,44);name.Position=UDim2.new(0,0,0,28)
-    name.Text="";name.PlaceholderText="New config name...";name.ClearTextOnFocus=false
+    name.Text="";name.PlaceholderText="Enter a profile name";name.ClearTextOnFocus=false
     name.Font=Enum.Font.Gotham;name.TextSize=16;name.BorderSizePixel=0;name.BackgroundColor3=Color3.fromRGB(40,40,40)
     name.TextXAlignment=Enum.TextXAlignment.Left
-    local padding=Instance.new("UIPadding",name);padding.PaddingLeft=UDim.new(0,12);padding.PaddingRight=UDim.new(0,12)
+    local padding=Instance.new("UIPadding",name);padding.PaddingLeft=UDim.new(0,8);padding.PaddingRight=UDim.new(0,8)
     name.BackgroundTransparency=0.6;name.TextColor3=Color3.new(1,1,1)
-    Instance.new("UICorner",name).CornerRadius=UDim.new(0,12)
+    Instance.new("UICorner",name).CornerRadius=UDim.new(0,8)
     local actions=Instance.new("Frame",source);actions.Name="CfgActions";actions.Size=UDim2.new(1,0,0,100)
     actions.Position=UDim2.new(0,0,0,88);actions.BackgroundTransparency=1
     local function action(id,text,column,row)
         local button=Instance.new("TextButton",actions);button.Name=id;button.Text=text
         button.Size=UDim2.new(0.5,-5,0,44);button.Position=UDim2.new(column*0.5,column==1 and 5 or 0,0,row*54)
-        button.Font=Enum.Font.GothamBold;button.TextSize=16;button.BorderSizePixel=0;button.AutoButtonColor=false
+        button.Font=Enum.Font.GothamBold;button.TextSize=15;button.BorderSizePixel=0;button.AutoButtonColor=false
         button.BackgroundColor3=currentThemeColor;button.BackgroundTransparency=0.3;button.TextColor3=Color3.new(1,1,1)
-        Instance.new("UICorner",button).CornerRadius=UDim.new(0,12)
+        Instance.new("UICorner",button).CornerRadius=UDim.new(0,8)
         return button
     end
     action("CfgLoadBtn","Load",0,0)
     action("CfgSaveBtn","Save new",1,0)
-    local update=action("CfgUpdateBtn","Update",0,1)
+    local update=action("CfgUpdateBtn","Save changes",0,1)
     action("CfgDeleteBtn","Delete",1,1)
-    local auto=Instance.new("TextButton",source);auto.Name="CfgAutoUpdate"
-    auto.Position=UDim2.new(0,0,0,200);auto.Size=UDim2.new(1,0,0,36)
-    auto.Text="Autosave after 20s of inactivity";auto:SetAttribute("ControlRowHeight",36);auto:SetAttribute("ControlTextSize",14)
+    local card=Instance.new("Frame",source);card.Name="CfgAutosaveCard";card.BorderSizePixel=0
+    card.Position=UDim2.new(0,0,0,206);card.Size=UDim2.new(1,0,0,104)
+    card.BackgroundTransparency=0.94
+    Instance.new("UICorner",card).CornerRadius=UDim.new(0,10)
+    local auto=Instance.new("TextButton",card);auto.Name="CfgAutoUpdate"
+    auto.Position=UDim2.new(0,12,0,52);auto.Size=UDim2.new(1,-24,0,40)
+    auto.Text="Autosave 20s after the last change";auto:SetAttribute("ControlRowHeight",40);auto:SetAttribute("ControlTextSize",15)
     auto.BorderSizePixel=0;auto.AutoButtonColor=false
-    local target=Instance.new("TextLabel",source);target.Name="CfgAutoTarget"
-    target.Position=UDim2.new(0,4,0,240);target.Size=UDim2.new(1,-8,0,22)
-    target.BackgroundTransparency=1;target.Font=Enum.Font.Gotham;target.TextSize=13
+    local target=Instance.new("TextLabel",card);target.Name="CfgAutoTarget"
+    target.Position=UDim2.new(0,16,0,12);target.Size=UDim2.new(1,-32,0,28)
+    target.BackgroundTransparency=1;target.Font=Enum.Font.GothamBold;target.TextSize=15
     target.TextXAlignment=Enum.TextXAlignment.Left;target.TextTruncate=Enum.TextTruncate.AtEnd
     target.Text="Load or save a config first"
-    local refresh=Instance.new("TextButton",source);refresh.Name="CfgRefreshBtn";refresh.Text="Refresh configs";refresh.Size=UDim2.new(1,0,0,36)
+    local refresh=Instance.new("TextButton",source);refresh.Name="CfgRefreshBtn";refresh.Text="Refresh list";refresh.Size=UDim2.new(1,0,0,36)
     refresh.Font=Enum.Font.Gotham;refresh.TextSize=16;refresh.BorderSizePixel=0;refresh.AutoButtonColor=false
     refresh.BackgroundColor3=currentThemeColor;refresh.BackgroundTransparency=0.3;refresh.TextColor3=Color3.new(1,1,1)
-    Instance.new("UICorner",refresh).CornerRadius=UDim.new(0,12)
+    Instance.new("UICorner",refresh).CornerRadius=UDim.new(0,8)
     local list=Instance.new("ScrollingFrame",source);list.Name="CfgListContainer";list.Size=UDim2.new(1,0,1,0)
     list.BackgroundTransparency=1;list.BorderSizePixel=0;list.ScrollBarThickness=0;list.AutomaticCanvasSize=Enum.AutomaticSize.Y
     list.CanvasSize=UDim2.new(0,0,0,0);list.ScrollingDirection=Enum.ScrollingDirection.Y
@@ -12320,10 +12337,12 @@ function manager:RefreshTheme(color)
     for _,name in ipairs({"CfgSaveBtn","CfgLoadBtn","CfgUpdateBtn","CfgDeleteBtn","CfgRefreshBtn"}) do
         local button=control(name)
         if button then
-            local primary=name=="CfgLoadBtn" or name=="CfgSaveBtn"
-            local transparency=primary and 0.06 or 0.84
-            button.BackgroundColor3=style.accent;button.BackgroundTransparency=transparency
-            button.TextColor3=foreground(surface(style.accent,style.background,transparency))
+            local primary=name=="CfgLoadBtn"
+            local transparency=primary and 0 or name=="CfgSaveBtn" and 0.79 or 0.9
+            local tint=name=="CfgDeleteBtn" and Color3.fromRGB(246,80,100)
+                or (name=="CfgUpdateBtn" or name=="CfgRefreshBtn") and foreground(style.background) or style.accent
+            button.BackgroundColor3=tint;button.BackgroundTransparency=transparency
+            button.TextColor3=foreground(surface(tint,style.background,transparency))
         end
     end
     local name=control("CfgNameBox")
@@ -12331,6 +12350,8 @@ function manager:RefreshTheme(color)
         name.BackgroundColor3=foreground(style.background);name.BackgroundTransparency=0.91
         name.TextColor3=foreground(surface(name.BackgroundColor3,style.background,0.91))
     end
+    local card=control("CfgAutosaveCard")
+    if card then card.BackgroundColor3=foreground(style.background) end
     local target=control("CfgAutoTarget")
     if target then
         target.Text=activeConfig and ("Active: "..activeConfig.name) or "Load or save a config first"
@@ -12341,7 +12362,8 @@ function manager:RefreshTheme(color)
         if entry.button.Parent then
             local selected=selectedConfig==entry.name
             local color=selected and style.accent or foreground(style.background)
-            local transparency=selected and 0.06 or 0.93
+            local transparency=selected and 0.79 or 0.94
+            entry.marker.Visible=selected;entry.marker.BackgroundColor3=style.accent
             entry.button.BackgroundColor3=color
             entry.button.BackgroundTransparency=transparency
             entry.button.TextColor3=foreground(surface(color,style.background,transparency))
@@ -12515,12 +12537,17 @@ local function buildList()
             row.Name="ConfigEntry";row.LayoutOrder=index;row.Size=UDim2.new(1,0,0,42);row.BackgroundTransparency=1
             row:SetAttribute("ConfigName",name)
             local button=Instance.new("TextButton",row);button.Name="ConfigName";button.Text=name
-            button.Position=UDim2.new(0,78,0,0);button.Size=UDim2.new(1,-78,1,0)
+            button.Position=UDim2.new();button.Size=UDim2.new(1,-72,1,0)
+            button.TextXAlignment=Enum.TextXAlignment.Left
+            local pad=Instance.new("UIPadding",button);pad.PaddingLeft=UDim.new(0,14);pad.PaddingRight=UDim.new(0,8)
+            local marker=Instance.new("Frame",row);marker.Name="Selected";marker.BorderSizePixel=0
+            marker.Size=UDim2.new(0,3,0,22);marker.Position=UDim2.new(0,4,0,10);marker.ZIndex=2
+            Instance.new("UICorner",marker).CornerRadius=UDim.new(1,0)
             button.Font=Enum.Font.Gotham;button.TextSize=16
             button.BorderSizePixel=0;button.AutoButtonColor=false;button.TextTruncate=Enum.TextTruncate.AtEnd
             Instance.new("UICorner",button).CornerRadius=UDim.new(0,12)
             local autoload=Instance.new("TextButton",row)
-            autoload.Name="Autoload";autoload.Text="";autoload.Size=UDim2.new(0,72,1,0)
+            autoload.Name="Autoload";autoload.Position=UDim2.new(1,-72,0,0);autoload.Text="";autoload.Size=UDim2.new(0,72,1,0)
             autoload.BackgroundTransparency=1;autoload.AutoButtonColor=false
             local circle=Instance.new("Frame",autoload)
             circle.Name="Radio";circle.AnchorPoint=Vector2.new(0.5,0.5);circle.Position=UDim2.new(0.5,0,0.5,0)
@@ -12531,7 +12558,7 @@ local function buildList()
             dot.Name="Dot";dot.AnchorPoint=Vector2.new(0.5,0.5);dot.Position=UDim2.new(0.5,0,0.5,0)
             dot.Size=UDim2.new(0,9,0,9);dot.BorderSizePixel=0
             Instance.new("UICorner",dot).CornerRadius=UDim.new(1,0)
-            table.insert(rows,{name=name,button=button,autoload=autoload,ring=ring,dot=dot})
+            table.insert(rows,{name=name,marker=marker,button=button,autoload=autoload,ring=ring,dot=dot})
             manager:Connect(button.MouseButton1Click,function() if not manager.confirming then selectConfig(name) end end)
             manager:Connect(autoload.MouseButton1Click,function() toggleAutoload(name) end)
         end
