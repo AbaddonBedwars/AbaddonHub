@@ -3110,15 +3110,15 @@ return function(ctx)
             self.frame.Position=UDim2.new(0,viewport.X/2-origin.X,0,viewport.Y/2-origin.Y)
         else self.frame.Position=UDim2.new(0.5,0,0.5,0) end
     end
-    function stats:BuildDetector()
+    function stats:BuildPlayerTools()
         local detector=host.features.CheatDetector
         self.detector=detector
-        local panel=Instance.new("Frame",self.frame);panel.Name="DetectorSettings"
+        local panel=Instance.new("Frame",self.frame);panel.Name="PlayerTools"
         panel.Position=UDim2.new(0,-264,0,50);panel.Size=UDim2.new(0,264,1,-64)
         panel.BorderSizePixel=0;panel.BackgroundTransparency=0.08
         Instance.new("UICorner",panel).CornerRadius=UDim.new(0,12)
         self.tools=panel
-        self.toggleTools=self:Button(self.frame,"Cheat Detector",UDim2.new(0,174,0,32),UDim2.new(0,150,0,9),function()
+        self.toggleTools=self:Button(self.frame,"Player Tools",UDim2.new(0,174,0,32),UDim2.new(0,150,0,9),function()
             self.toolsOpen=not self.toolsOpen
             if self.toolsOpen then self.selected=nil end
             self:Drawer(false)
@@ -3129,8 +3129,22 @@ return function(ctx)
             label.TextWrapped=true
             return label
         end
-        self.status=text("Status",6,24,14)
-        self.sources=text("Sources",30,32,11)
+        self.detectorButton=self:Button(panel,"Cheat Detector",UDim2.new(1,-56,0,32),UDim2.new(0,10,0,10),function()
+            host:Set(detector,"detectEnabled",not detector.settings.detectEnabled)
+            self:Update()
+        end)
+        self.detectorButton.Name="detectEnabled"
+        self.expanded=true
+        self.expandDetector=self:Button(panel,"",UDim2.new(0,32,0,32),UDim2.new(1,-42,0,10),function()
+            self.expanded=not self.expanded
+            self.options.Visible=self.expanded
+            host.controls:Disclosure(self.expandDetector,self.expanded)
+        end)
+        host.controls:Disclosure(self.expandDetector,true)
+        panel=Instance.new("Frame",panel);panel.Name="DetectorOptions";panel.BackgroundTransparency=1
+        panel.Size=UDim2.new(1,0,1,-46);panel.Position=UDim2.new(0,0,0,46);self.options=panel
+        self.status=text("Status",0,22,14)
+        self.sources=text("Sources",22,29,11)
         local function choice(key,caption,y)
             local b=self:Button(panel,caption,UDim2.new(1,-20,0,28),UDim2.new(0,10,0,y),function()
                 host:Set(detector,key,not detector.settings[key])
@@ -3139,23 +3153,22 @@ return function(ctx)
             b.Name=key
             host.controls:Choice(b,"check",function() return detector.settings[key] end)
         end
-        choice("detectEnabled","Enable detector",66)
-        self.level=self:Button(panel,"",UDim2.new(1,-20,0,30),UDim2.new(0,10,0,100),function()
+        self.level=self:Button(panel,"",UDim2.new(1,-20,0,30),UDim2.new(0,10,0,56),function()
             host:Set(detector,"detectLevel",detector.settings.detectLevel%3+1)
             self:Update()
         end)
-        for index,key in ipairs(detector.checks) do choice("detect"..key,key,138+(index-1)*31) end
-        self.count=text("Flags",388,24,13)
+        for index,key in ipairs(detector.checks) do choice("detect"..key,"Detect "..key,94+(index-1)*31) end
+        self.count=text("Flags",344,24,13)
         local list=Instance.new("ScrollingFrame",panel)
         list.Name="AlertHistory";list.BackgroundTransparency=1;list.BorderSizePixel=0
-        list.Size=UDim2.new(1,-24,0,110);list.Position=UDim2.new(0,12,0,414)
+        list.Size=UDim2.new(1,-24,0,110);list.Position=UDim2.new(0,12,0,370)
         list.AutomaticCanvasSize=Enum.AutomaticSize.Y;list.CanvasSize=UDim2.new();list.ScrollBarThickness=3
         self.log=left(host:Text(list,"Recent","",UDim2.new(1,-6,0,0),nil,12))
         self.log.AutomaticSize=Enum.AutomaticSize.Y;self.log.TextWrapped=true;self.log.LineHeight=1.3
     end
     function stats:RefreshDetector()
         local d=self.detector
-        self.toggleTools.Text=(self.toolsOpen and "Close" or "Cheat Detector")..(d.total>0 and "  ·  "..d.total or "")
+        self.toggleTools.Text=self.toolsOpen and "Close Player Tools" or "Player Tools"
         if not self.toolsOpen then return end
         self.status.Text=d:Status()
         self.level.Text="Strictness  ·  "..d.presets[d.settings.detectLevel]
@@ -3173,7 +3186,7 @@ return function(ctx)
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10);self.frame=frame
         self.title=host:Text(frame,"WinTitle","Player Stats",UDim2.new(1,-28,0,36),UDim2.new(0,14,0,6),20)
         left(self.title);self.title.Size=UDim2.new(0,132,0,36)
-        self:BuildDetector()
+        self:BuildPlayerTools()
         self.panels={}
         local roster=Instance.new("ScrollingFrame",frame);roster.Name="Players";roster.Size=UDim2.new(1,-24,1,-64)
         roster.Position=UDim2.new(0,12,0,50);roster.BackgroundTransparency=1;roster.BorderSizePixel=0;roster.ScrollBarThickness=4
@@ -3501,6 +3514,10 @@ return function(ctx)
         if not self.frame then return end
         local style=ctx.style();self.frame.BackgroundColor3=style.background;self.frame.BackgroundTransparency=style.transparency
         self.tools.BackgroundColor3=style.background
+        local active=self.detector.settings.detectEnabled
+        self.detectorButton.BackgroundColor3=active and style.accent or Color3.fromRGB(40,40,40)
+        self.detectorButton.BackgroundTransparency=active and 0.3 or 0.6
+        self.detectorButton.TextColor3=host:Contrast(self.detectorButton.BackgroundColor3)
         for _,button in ipairs({self.toggleTools,self.level}) do
             button.BackgroundColor3=style.accent;button.TextColor3=host:Contrast(style.accent)
         end
@@ -10874,6 +10891,15 @@ local function createConfigWindow()
     action("CfgSaveBtn","Save new",1,0)
     local update=action("CfgUpdateBtn","Update",0,1)
     action("CfgDeleteBtn","Delete",1,1)
+    local auto=Instance.new("TextButton",source);auto.Name="CfgAutoUpdate"
+    auto.Position=UDim2.new(0,0,0,200);auto.Size=UDim2.new(1,0,0,36)
+    auto.Text="Auto-update every 20s";auto:SetAttribute("ControlRowHeight",36);auto:SetAttribute("ControlTextSize",14)
+    auto.BorderSizePixel=0;auto.AutoButtonColor=false
+    local target=Instance.new("TextLabel",source);target.Name="CfgAutoTarget"
+    target.Position=UDim2.new(0,4,0,240);target.Size=UDim2.new(1,-8,0,22)
+    target.BackgroundTransparency=1;target.Font=Enum.Font.Gotham;target.TextSize=13
+    target.TextXAlignment=Enum.TextXAlignment.Left;target.TextTruncate=Enum.TextTruncate.AtEnd
+    target.Text="Load or save a config first"
     local refresh=Instance.new("TextButton",source);refresh.Name="CfgRefreshBtn";refresh.Text="Refresh configs";refresh.Size=UDim2.new(1,0,0,36)
     refresh.Font=Enum.Font.Gotham;refresh.TextSize=16;refresh.BorderSizePixel=0;refresh.AutoButtonColor=false
     refresh.BackgroundColor3=currentThemeColor;refresh.BackgroundTransparency=0.3;refresh.TextColor3=Color3.new(1,1,1)
@@ -11953,13 +11979,15 @@ end
 local function listCfgs() return configStore():List() end
 local function exists(name) return configStore():Exists(name) end
 local function writeVerified(path,content) return configStore():Write(path,content) end
-local function saveCfg(name,data)
+local function saveCfg(name,data,autoUpdate)
     local clean,err=validate(data);if not clean then return false,err end
+    if autoUpdate then clean.autoUpdate=true end
     return configStore():Save(name,clean)
 end
 local function loadCfg(name)
     local data,err=configStore():Load(name);if data==nil then return nil,err end
-    return validate(data)
+    local clean,reason=validate(data)
+    return clean,reason,type(data)=="table" and data.autoUpdate==true
 end
 local function deleteCfg(name) return configStore():Delete(name) end
 local function getAutoload()
@@ -12170,6 +12198,7 @@ end
 
 -- State
 local selectedConfig=nil
+local activeConfig=nil
 local autoloadConfig=getAutoload() or ""
 local loadRevision=0
 local rows={}
@@ -12197,6 +12226,11 @@ function manager:RefreshTheme(color)
         name.BackgroundColor3=Color3.fromRGB(40,40,40);name.BackgroundTransparency=0.6
         name.TextColor3=foreground(surface(name.BackgroundColor3,style.background,0.6))
     end
+    local target=control("CfgAutoTarget")
+    if target then
+        target.Text=activeConfig and ("Active: "..activeConfig.name) or "Load or save a config first"
+        target.TextColor3=foreground(style.background)
+    end
     local label=control("CfgNameLabel");if label then label.TextColor3=foreground(style.background) end
     for _,entry in ipairs(rows) do
         if entry.button.Parent then
@@ -12214,6 +12248,96 @@ function manager:RefreshTheme(color)
         end
     end
     if controls() then controls():Refresh() end
+end
+-- The active profile changes only after Load, Save, Update or Autoload succeeds.
+-- Selecting a row or typing a new name must never redirect background writes.
+local function snapshot()
+    local data,err=collectState()
+    if not data then return nil,err end
+    return validate(data)
+end
+local function equal(a,b)
+    if a==b then return true end
+    if type(a)~="table" or type(b)~="table" then return false end
+    for k,v in pairs(a) do if not equal(v,b[k]) then return false end end
+    for k in pairs(b) do if a[k]==nil then return false end end
+    return true
+end
+local function disarm()
+    local old=activeConfig
+    activeConfig=nil
+    if old and old.timer then
+        pcall(task.cancel,old.timer)
+        manager.threads[old.timer]=nil
+    end
+end
+local function checkFile(profile)
+    local ok,raw=pcall(readfile,fpath(profile.name))
+    if not ok or raw~=profile.raw then
+        if activeConfig==profile then
+            disarm();manager:RefreshTheme()
+            notif("Config missing or changed outside the hub. Reload it before saving.",false)
+        end
+        return false
+    end
+    return activeConfig==profile and manager:IsCurrent()
+end
+local function tick(profile)
+    if manager.confirming or manager.applying then return end
+    local data,err=snapshot()
+    if not data then return false,err end
+    if equal(profile.baseline,data) then return end
+    if not checkFile(profile) then return end
+    local ok,reason=saveCfg(profile.name,data,true)
+    if not ok then return false,reason end
+    profile.raw=readfile(fpath(profile.name))
+    profile.baseline=data
+    return true
+end
+local function schedule(profile)
+    profile.timer=manager:Delay(20,function()
+        profile.timer=nil
+        if activeConfig~=profile or not profile.enabled then return end
+        local ok,saved,err=pcall(tick,profile)
+        if activeConfig~=profile or not profile.enabled or not manager:IsCurrent() then return end
+        if not ok or saved==false then
+            if not profile.warned then notif("Auto-update failed: "..tostring(ok and err or saved),false) end
+            profile.warned=true
+        else profile.warned=false end
+        schedule(profile)
+    end)
+end
+local function activate(name,enabled,state)
+    disarm()
+    local ok,raw=pcall(readfile,fpath(name))
+    if not ok then manager:RefreshTheme();return end
+    local profile={name=name,enabled=enabled==true,raw=raw}
+    activeConfig=profile
+    if profile.enabled then
+        profile.baseline=state and validate(state) or snapshot()
+        if not profile.baseline then
+            disarm();notif("Auto-update unavailable. Reload this config.",false)
+        else schedule(profile) end
+    end
+    manager:RefreshTheme()
+end
+local function toggleAutoUpdate()
+    if manager.confirming or manager.applying then return end
+    local profile=activeConfig
+    if not profile then notif("Load or save a config first",false);return end
+    if not checkFile(profile) then return end
+    local data,err=configStore():Load(profile.name)
+    if type(data)~="table" then notif(err or "Invalid config",false);return end
+    local enabled=not profile.enabled
+    local state
+    if enabled then
+        state,err=snapshot()
+        if not state then notif(err,false);return end
+    end
+    data.autoUpdate=enabled or nil
+    local ok,reason=configStore():Save(profile.name,data)
+    if not ok then notif(reason,false);return end
+    activate(profile.name,enabled,state)
 end
 local function selectConfig(name)
     selectedConfig=name
@@ -12279,6 +12403,11 @@ local function wireButtons()
     local saveBtn = getSave()
     if not saveBtn then warn("[AbaddonConfig] Save not found"); return false end
 
+    local auto=control("CfgAutoUpdate")
+    if auto and controls() then
+        controls():Choice(auto,"check",function() return activeConfig~=nil and activeConfig.enabled end)
+        manager:Connect(auto.MouseButton1Click,toggleAutoUpdate)
+    end
     manager:Connect(saveBtn.MouseButton1Click, function()
         if manager.confirming then return end
         local nb = getNameBox()
@@ -12292,10 +12421,14 @@ local function wireButtons()
         local function saveCurrent()
             local state, stateError = collectState()
             if not state then notif(stateError, false); return end
-            local saved, saveError = saveCfg(name, state)
+            local enabled=false
+            if alreadyExists then local _,_,previous=loadCfg(name);enabled=previous end
+            local saved, saveError = saveCfg(name, state,enabled)
             if not saved then notif(saveError, false); return end
             if nb and nb.Parent then nb.Text = name end
             selectedConfig = name
+            loadRevision+=1
+            activate(name,enabled,state)
             buildList()
             notif("Saved: " .. name, true)
         end
@@ -12317,8 +12450,10 @@ local function wireButtons()
             confirm("Update Config", 'Update "'..name..'" with current settings?', function()
                 local state, stateError = collectState()
                 if not state then notif(stateError, false); return end
-                local saved, saveError = saveCfg(name, state)
+                local _,_,enabled=loadCfg(name)
+                local saved, saveError = saveCfg(name, state,enabled)
                 if not saved then notif(saveError, false); return end
+                loadRevision+=1;activate(name,enabled,state)
                 notif("Updated: "..name, true)
             end)
         end)
@@ -12329,9 +12464,12 @@ local function wireButtons()
         if manager.confirming then return end
         if not selectedConfig then notif("Select a saved config first",false);return end
         local name=selectedConfig
-        local data,err=loadCfg(name);if not data then notif(err,false);return end
+        local data,err,enabled=loadCfg(name);if not data then notif(err,false);return end
         loadRevision+=1
-        local ok;ok,err=applyState(data);if not ok then notif(err,false);return end
+        disarm();manager.applying=true
+        local ok;ok,err=applyState(data);manager.applying=false
+        if not ok then manager:RefreshTheme();notif(err,false);return end
+        activate(name,enabled)
         selectConfig(name);notif("Loaded: "..name,true)
     end) end
     local delete=control("CfgDeleteBtn")
@@ -12340,6 +12478,7 @@ local function wireButtons()
         local name=selectedConfig
         confirm("Delete Config",'Delete "'..name..'"? This cannot be undone.',function()
             local ok,err=deleteCfg(name);if not ok then notif(err,false);return end
+            if activeConfig and activeConfig.name==name then disarm() end
             if selectedConfig==name then selectedConfig=nil end
             if autoloadConfig==name then
                 ok,err=setAutoload("");if not ok then buildList();notif("Deleted config; autoload was not cleared: "..err,false);return end
@@ -12364,10 +12503,13 @@ local function tryAutoload()
     local revision=loadRevision
     task.wait(0.8)
     if not manager:IsCurrent() or loadRevision~=revision or manager.confirming then return end
-    local data, loadError = loadCfg(name)
+    local data, loadError, enabled = loadCfg(name)
     if not data then notif("Autoload failed: " .. loadError, false); return end
+    disarm();manager.applying=true
     local applied, applyError = applyState(data)
+    manager.applying=false
     if not applied then notif("Autoload failed: " .. applyError, false); return end
+    activate(name,enabled)
     autoloadConfig = name
     selectedConfig = name
     local box=getNameBox();if box then box.Text=name end
