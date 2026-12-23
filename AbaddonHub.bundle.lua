@@ -4463,6 +4463,7 @@ return function(ctx)
         end
         for block,row in pairs(self.rows) do if not seen[block] then row:Destroy();self.rows[block]=nil end end
     end
+    local warningColor=Color3.fromRGB(255,176,48)
     function tab:Events(events)
         local entries={}
         for id,event in pairs(type(events)=="table" and events or {}) do
@@ -4490,17 +4491,25 @@ return function(ctx)
                 local timer=host:Text(frame,"Time","",UDim2.new(0,56,0,28),UDim2.new(1,-63,0,9),15)
                 timer.BackgroundTransparency=0;timer.BorderSizePixel=0
                 Instance.new("UICorner",timer).CornerRadius=UDim.new(0,7)
-                card={frame=frame,icon=icon,title=title,timer=timer,stripe=stripe};self.cards[i]=card
+                local warning=Instance.new("UIStroke",frame)
+                warning.Name="CountdownWarning";warning.Color=warningColor;warning.Thickness=2
+                card={frame=frame,icon=icon,title=title,timer=timer,stripe=stripe,warning=warning};self.cards[i]=card
             end
             card.frame.BackgroundColor3=style.background;card.frame.BackgroundTransparency=style.transparency
-            card.stripe.BackgroundColor3=style.accent
+            local remaining=(event.time or now)-now
+            local urgent=remaining>0 and remaining<=30
+            -- Use the existing HUD tick; keep the countdown readable through both phases.
+            local lit=urgent and (ctx.runtime.disableAnimations or (30-remaining)%1<0.5)
+            local accent=lit and warningColor or style.accent
+            card.warning.Enabled=lit
+            card.stripe.BackgroundColor3=accent
             card.title.Text=event.name;card.title.TextColor3=host:Contrast(style.background)
             card.icon.Image=type(event.image)=="string" and event.image or ""
             card.icon.Visible=card.icon.Image~=""
             local x=card.icon.Visible and 48 or 16
             card.title.Position=UDim2.new(0,x,0,0);card.title.Size=UDim2.new(1,-x-65,1,0)
-            card.timer.BackgroundColor3=style.accent;card.timer.TextColor3=host:Contrast(style.accent)
-            local left=math.max(0,math.ceil((event.time or now)-now))
+            card.timer.BackgroundColor3=accent;card.timer.TextColor3=host:Contrast(accent)
+            local left=math.max(0,math.ceil(remaining))
             card.timer.Text=event.time and string.format("%02d:%02d",math.floor(left/60),left%60) or "LIVE"
         end
         for i=#self.cards,#entries+1,-1 do self.cards[i].frame:Destroy();self.cards[i]=nil end
