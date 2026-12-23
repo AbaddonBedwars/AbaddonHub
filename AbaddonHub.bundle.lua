@@ -4762,6 +4762,193 @@ return function(ctx)
     return feature
 end
     end)()
+    factories.StrategicTracker = (function()
+-- Match-wide strict kit filter. Unknown players do not enable any kit.
+local owners={
+    pumpkin="farmer_cletus",melon="farmer_cletus",carrot="farmer_cletus",
+    chicken_egg_block="taliyah",beehive="beekeeper",pinata="pinata",satellite_dish="disruptor",
+    soulvine_flower="spirit_gardener",crystalheart_flower="spirit_gardener",tearbloom_flower="spirit_gardener",
+}
+local tags={
+    HarvestableCrop={"pumpkin","melon","carrot","chicken_egg_block","soulvine_flower","crystalheart_flower","tearbloom_flower"},
+    beehive={"beehive"},["piggy-bank"]={"pinata"},["satellite-dish"]={"satellite_dish"},
+    spirit_gardener_energy={"soulvine_flower","crystalheart_flower","tearbloom_flower"},
+    block={"tesla_trap","soulvine_flower","crystalheart_flower","tearbloom_flower"},
+}
+local function parse(value,set)
+    if type(value)~="string" then return false end
+    local found=false
+    for token in value:gmatch("[^,]+") do
+        local id=token:lower():match("^%s*(.-)%s*$")
+        if id~="" and id~="none" and id~="random" then set[id]=true;found=true end
+    end
+    return found
+end
+local function draftKit(draft,id)
+    if type(draft)~="table" then return end
+    local function lookup(team)
+        local t=type(team)=="table" and team.kitSelection
+        if type(t)~="table" then return end
+        local v=t[tostring(id)] or t[id]
+        if type(v)=="table" then return v.kit end
+        return v
+    end
+    local v=lookup(draft.teamData)
+    if v then return v end
+    if type(draft.enemyTeamData)=="table" then
+        for _,team in pairs(draft.enemyTeamData) do
+            v=lookup(team)
+            if v then return v end
+        end
+    end
+end
+
+return function(ctx,filters,draw)
+    local host,cs,rt=ctx.host,ctx.CollectionService,ctx.runtime
+    local root=host:Scope()
+    local roster,groups,objects={},{},{}
+    local tracker={}
+    local function drop(obj,tag)
+        local rec=objects[obj]
+        if not rec then return end
+        rec.tags[tag]=nil
+        if next(rec.tags) then return end
+        objects[obj]=nil
+        rec.scope:Close()
+        if rec.cleanup then rec.cleanup() end
+    end
+    local function track(obj,tag,key)
+        local rec=objects[obj]
+        if rec then rec.tags[tag]=true;return end
+        local scope=host:Scope()
+        rec={scope=scope,tags={[tag]=true},key=key}
+        objects[obj]=rec
+        local function sync()
+            local part=obj:IsDescendantOf(ctx.workspace) and ctx.bridge:Part(obj) or nil
+            if part==rec.part then return end
+            if rec.cleanup then rec.cleanup();rec.cleanup=nil end
+            rec.part=part
+            if part then
+                rt:QueueMarkers(function()
+                    if scope.active and rec.part==part and not rec.cleanup and part:IsDescendantOf(ctx.workspace) then
+                        rec.cleanup=draw(part,key)
+                    end
+                end)
+            end
+        end
+        scope:Connect(obj.AncestryChanged,sync)
+        if obj:IsA("Model") then
+            scope:Connect(obj:GetPropertyChangedSignal("PrimaryPart"),sync)
+            scope:Connect(obj.ChildAdded,sync)
+            scope:Connect(obj.ChildRemoved,sync)
+        end
+        sync()
+    end
+    local function updateGroup(tag,keys,kits)
+        local group=groups[tag]
+        local enabled={}
+        local added=false
+        for _,key in ipairs(keys) do
+            if filters[key]~=false and (key=="tesla_trap" or kits[owners[key]]) then
+                enabled[key]=true
+                if not group or not group.enabled[key] then added=true end
+            end
+        end
+        if group then
+            local removed=false
+            for key in pairs(group.enabled) do if not enabled[key] then removed=true end end
+            if not removed and not added then return end
+            if removed then
+                for obj,rec in pairs(objects) do
+                    if rec.tags[tag] and not enabled[rec.key] then drop(obj,tag) end
+                end
+            end
+            if not next(enabled) then group.scope:Close();groups[tag]=nil;return end
+        elseif not added then return
+        else
+            group={scope=host:Scope()}
+            groups[tag]=group
+            function group.insert(obj)
+                local key=obj.Name
+                if #keys==1 then key=keys[1] end
+                if group.enabled[key] then track(obj,tag,key) end
+            end
+            group.scope:Connect(cs:GetInstanceAddedSignal(tag),group.insert)
+            group.scope:Connect(cs:GetInstanceRemovedSignal(tag),function(obj) drop(obj,tag) end)
+        end
+        group.enabled=enabled
+        if added then for _,obj in ipairs(cs:GetTagged(tag)) do group.insert(obj) end end
+    end
+    local store,connection,pending,retrying
+    local function disconnect()
+        if connection then pcall(function() (connection.Disconnect or connection.disconnect)(connection) end) end
+        connection,store=nil,nil
+    end
+    local function schedule()
+        if pending or not root.active then return end
+        pending=true
+        rt:Defer(function() pending=false;tracker:Refresh() end)
+    end
+    function tracker:Refresh()
+        if not root.active then return end
+        local kits,unknown={},{}
+        for p in pairs(roster) do
+            if p:GetAttribute("Spectator")~=true and not parse(p:GetAttribute("PlayingAsKits"),kits) then
+                table.insert(unknown,p.UserId)
+            end
+        end
+        local source=#unknown>0 and ctx.bridge:KitStore() or nil
+        if source~=store then
+            disconnect()
+            store=source
+            local signal=store and store.changed
+            if signal then
+                local connect=signal.Connect or signal.connect
+                if connect then connection=connect(signal,function(new,old)
+                    if type(new)=="table" and type(old)=="table" and new.Draft==old.Draft and new~=old then return end
+                    schedule()
+                end) end
+            end
+        end
+        if store then
+            local ok,state=pcall(store.getState,store)
+            if ok and type(state)=="table" then
+                for _,id in ipairs(unknown) do parse(draftKit(state.Draft,id),kits) end
+            end
+        elseif #unknown>0 and not retrying then
+            ctx.bridge:LoadStore()
+            retrying=true
+            rt:Delay(2,function() retrying=false;schedule() end)
+        end
+        for tag,keys in pairs(tags) do updateGroup(tag,keys,kits) end
+    end
+    local function join(p)
+        if roster[p] then return end
+        local scope=host:Scope()
+        roster[p]=scope
+        for _,key in ipairs({"PlayingAsKits","Spectator","Team"}) do
+            scope:Connect(p:GetAttributeChangedSignal(key),schedule)
+        end
+    end
+    function tracker:Stop()
+        root:Close()
+        disconnect()
+        for _,scope in pairs(roster) do scope:Close() end
+        for _,g in pairs(groups) do g.scope:Close() end
+        for _,rec in pairs(objects) do
+            rec.scope:Close()
+            if rec.cleanup then rec.cleanup() end
+        end
+        table.clear(roster);table.clear(groups);table.clear(objects)
+    end
+    root:Connect(ctx.Players.PlayerAdded,function(p) join(p);schedule() end)
+    root:Connect(ctx.Players.PlayerRemoving,function(p)
+        if roster[p] then roster[p]:Close();roster[p]=nil;schedule() end
+    end)
+    for _,p in ipairs(ctx.Players:GetPlayers()) do join(p) end
+    return tracker
+end
+    end)()
     factories.WorkspaceUI = (function()
 -- Arrange original widget instances in place; only their renderer input changes in edit mode.
 return function(ctx)
@@ -8578,17 +8765,6 @@ local function styleStatusCard(frame)
 end
 
 -- === STRATEGIC BLOCK ESP FUNCTIONS ===
-local function getStrategicAdornPart(obj)
-    if obj:IsA("BasePart") then
-        return obj
-    elseif obj:IsA("Model") then
-        return obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart")
-    end
-    return nil
-end
-
-local strategicGeneration = 0
-
 local function applyStrategicTransparency(adornment, value)
     local target = adornment.Adornee
     local key = adornment:GetAttribute("StrategicKey")
@@ -8697,82 +8873,28 @@ local function createStrategicAdornment(targetPart, color, customSize, customCFr
         if not targetPart:IsDescendantOf(workspace) then cleanup() end
     end)
     strategicEspConnections[pollConn] = true
+    return cleanup
 end
 
 -- Tesla uses the same marker, fitted to its own part.
-local function processTeslaObject(obj)
-    if not isStrategicEspEnabled or obj.Name ~= "tesla_trap" or strategicBlockEnabled.tesla_trap == false then return end
-    local generation = strategicGeneration
-    runtime:QueueMarkers(function()
-        if not isStrategicEspEnabled or generation ~= strategicGeneration then return end
-        if not obj.Parent or strategicBlockEnabled.tesla_trap == false then return end
-        local part = getStrategicAdornPart(obj)
-        if part then
-            createStrategicAdornment(part,TESLA_COLOR,part.Size+Vector3.new(0.3,0.3,0.3),nil,"tesla_trap")
-        end
-    end)
-end
-
-local function processStrategicObject(obj)
-    if not isStrategicEspEnabled then return end
-    -- Ігноруємо все що стосується tesla_trap
-    if obj.Name == "tesla_trap" then return end
-    if obj.Parent and obj.Parent.Name == "tesla_trap" then return end
-
-    local color = STRATEGIC_TARGETS[obj.Name]
-    if not color then return end
-    if strategicBlockEnabled[obj.Name] == false then return end
-
-    -- Адорнуємо тільки якщо батько — workspace або прямий контейнер (не інший стратегік блок)
-    -- Це запобігає дублюванню через stage_1/leaf/carrot всередині
-    local parent = obj.Parent
-    if parent then
-        -- Якщо батько має те саме ім'я що є в STRATEGIC_TARGETS — це дочірній дублікат, пропускаємо
-        if STRATEGIC_TARGETS[parent.Name] then return end
-        -- Якщо батько називається "stage_1" або подібне — це вкладений об'єкт, пропускаємо
-        if string.find(string.lower(parent.Name), "stage") then return end
-    end
-
-    local generation = strategicGeneration
-    runtime:QueueMarkers(function()
-        if not isStrategicEspEnabled or generation ~= strategicGeneration then return end
-        if not obj or not obj.Parent then return end
-        if strategicBlockEnabled[obj.Name] == false then return end
-
-        local targetPart = getStrategicAdornPart(obj)
-        if not targetPart then return end
-        if activeStrategicAdornments[targetPart] then return end
-
-        createStrategicAdornment(targetPart, color, nil, nil, obj.Name)
-    end)
-end
-
 local function enableStrategicEsp()
-    if next(strategicEspConnections) then return end
-    for _, v in ipairs(game.Workspace:GetDescendants()) do
-        processStrategicObject(v)
-        if v.Name == "tesla_trap" then
-            processTeslaObject(v)
-        end
-    end
-
-    local generation = strategicGeneration
-    local con = runtime:Connect(game.Workspace.DescendantAdded, function(obj)
-        if not STRATEGIC_TARGETS[obj.Name] and obj.Name~="tesla_trap" then return end
-        runtime:Delay(0.2, function()
-            if not isStrategicEspEnabled or generation ~= strategicGeneration then return end
-            processStrategicObject(obj)
-            if obj.Name == "tesla_trap" then
-                processTeslaObject(obj)
+    if not runtime.strategicTracker then
+        runtime.strategicTracker=featureFactories.StrategicTracker(runtime.featureHost.ctx,strategicBlockEnabled,function(part,key)
+            if key=="tesla_trap" then
+                return createStrategicAdornment(part,TESLA_COLOR,part.Size+Vector3.new(0.3,0.3,0.3),nil,key)
             end
+            return createStrategicAdornment(part,STRATEGIC_TARGETS[key],nil,nil,key)
         end)
-    end)
-    strategicEspConnections[con] = true
+    end
+    runtime.strategicTracker:Refresh()
 end
 
 local function disableStrategicEsp()
     runtime.markerQueue=nil
-    strategicGeneration = strategicGeneration + 1
+    if runtime.strategicTracker then
+        runtime.strategicTracker:Stop()
+        runtime.strategicTracker=nil
+    end
     for c in pairs(strategicEspConnections) do
         c:Disconnect()
     end
@@ -12004,36 +12126,8 @@ local function createVisualWindow()
         drop.BackgroundTransparency = 1
         local _ll = Instance.new("UIListLayout", drop); _ll.Padding = UDim.new(0,4)
 
-        -- Функція для оновлення видимості адорнмента без disable/enable (без фризу)
-        local function strategicRefreshOne(name)
-            if not isStrategicEspEnabled then return end
-            local enabled = strategicBlockEnabled[name] ~= false
-            if name == "tesla_trap" then
-                -- tesla: оновлюємо існуючі кубики або скануємо нові
-                for obj, adorn in pairs(activeStrategicAdornments) do
-                    if adorn and adorn.Parent and adorn.Name == "ESP_TeslaBox" then
-                        applyStrategicTransparency(adorn, strategicBoxTransparency)
-                    end
-                end
-                if enabled then
-                    for _, v in ipairs(workspace:GetDescendants()) do
-                        if v.Name == "tesla_trap" then
-                            processTeslaObject(v)
-                        end
-                    end
-                end
-            else
-                for obj, adorn in pairs(activeStrategicAdornments) do
-                    if adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment") and (adorn:GetAttribute("StrategicKey") or obj.Name) == name then
-                        applyStrategicTransparency(adorn, strategicBoxTransparency)
-                    end
-                end
-                if enabled then
-                    for _, v in ipairs(workspace:GetDescendants()) do
-                        if v.Name == name then processStrategicObject(v) end
-                    end
-                end
-            end
+        local function strategicRefreshOne()
+            if isStrategicEspEnabled and runtime.strategicTracker then runtime.strategicTracker:Refresh() end
         end
 
         -- Уніфікована функція створення підфункції-кнопки
