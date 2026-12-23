@@ -37,6 +37,7 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
+    tabListEnabled={type="boolean",default=false},
     tabGear={type="boolean",default=false},
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
     tabEvents={type="boolean",default=false}, tabEventsAlways={type="boolean",default=false},
@@ -933,6 +934,60 @@ return function(ctx: any)
         return self.sourceView
     end
     function bridge:Field(key) return self:Source()[key] or self.modules[key] end
+    local function clientStore(export)
+        if type(export)~="table" then return nil end
+        if type(export.getState)=="function" then return export end
+        local value=export.ClientStore or export.default
+        if type(value)=="table" then
+            value=value.ClientStore or value
+            if type(value.getState)=="function" then return value end
+        end
+    end
+    -- Match timers need the player UI store even while general discovery is busy.
+    function bridge:LoadStore()
+        local now=os.clock()
+        if now<(self.storeRetry or 0) then return end
+        self.storeRetry=now+1
+        local node=ctx.player:FindFirstChild("PlayerScripts")
+        for _,name in ipairs({"TS","ui","store"}) do
+            node=node and node:FindFirstChild(name)
+        end
+        if not node or not node:IsA("ModuleScript") then return end
+        if self.storeRequest then
+            if now-self.storeRequest.started<5 then return end
+            self:CancelJob(self.storeRequest.thread)
+        end
+        local request={started=now}
+        self.storeRequest=request
+        request.thread=ctx.runtime:Spawn(function()
+            local ok,value=pcall(require,node)
+            if self.storeRequest~=request then return end
+            self.storeRequest=nil
+            if not ctx.runtime.active or not node.Parent then return end
+            local store=ok and clientStore(value)
+            if store then
+                self.modules.Store=store
+                self.moduleErrors.Store=nil
+            else
+                self.moduleErrors.Store=ok and "ClientStore unavailable" or tostring(value)
+            end
+        end)
+    end
+    function bridge:MatchGame()
+        local function read(store)
+            if not store then return nil end
+            local ok,state=pcall(store.getState,store)
+            if ok and type(state)=="table" and type(state.Game)=="table" then return state.Game end
+        end
+        local native=clientStore(self.modules.Store)
+        local gameState=read(native)
+        if gameState and type(gameState.matchEvents)=="table" then return gameState end
+        local supplied=clientStore(self:Source().Store) or clientStore(self:Source().ClientStore)
+        local alternative=supplied~=native and read(supplied)
+        if alternative and type(alternative.matchEvents)=="table" then return alternative end
+        self:LoadStore()
+        return gameState or alternative or {}
+    end
     function bridge:Discover()
         if self.scanning or os.clock()<(self.nextDiscovery or 0) then return end
         self.scanning=true
@@ -963,7 +1018,7 @@ return function(ctx: any)
                 StatusEffectMeta={"shared","status-effect","status-effect-type"},
                 Remotes={"shared","remotes"},
             }
-            if self.wantTools or self.wantMatchState or self.wantInventory then known.Store={"client","ui","store"} end
+            if (self.wantTools or self.wantMatchState or self.wantInventory) and not self.modules.Store then self:LoadStore() end
             if self.wantTools then known.Knit={"client","knit"} end
             if self.wantDamage then
                 known.ZapNetworking={"client","lib","network"}
@@ -1002,7 +1057,6 @@ return function(ctx: any)
                             if key=="ItemMeta" then self.modules.ItemMeta=value.items or value.ItemMeta or (not value.getItemMeta and value);self.modules.GetItemMeta=value.getItemMeta end
                             if key=="StatusEffectMeta" then self.modules[key]=value.StatusEffectType or value.StatusEffectMeta end
                             if key=="BlockController" then self.modules[key]=value.BlockEngine or value.default end
-                            if key=="Store" then self.modules[key]=value.ClientStore or value.default end
                             if key=="Knit" and type(value.setup)=="function" then
                                 self.modules.Knit=nil
                                 local debugApi: any=debug
@@ -1668,6 +1722,10 @@ return function(ctx: any)
         return connection
     end
     function bridge:Dispose()
+        if self.storeRequest then
+            self:CancelJob(self.storeRequest.thread)
+            self.storeRequest=nil
+        end
         for _,request in pairs(self.inventoryPending) do self:CancelJob(request.thread) end
         table.clear(self.ranks);table.clear(self.rankPending);table.clear(self.inventoryCache);table.clear(self.inventoryPending)
         for _,request in pairs(self.equipmentPending) do self:CancelJob(request.thread) end
@@ -1881,7 +1939,7 @@ return function(ctx)
         entry.billboard=billboard;entry.container=container
     end
     function feature:Start()
-        if ctx.host.features.CustomTab and ctx.host.features.CustomTab.settings.tabChests then return end
+        if ctx.host.features.CustomTab and ctx.host.features.CustomTab:Uses("tabChests") then return end
         if self.scope then return end
         self.scope=ctx.host:Scope();self.records={};bridge:Discover()
         self.folder=self.scope:Own(Instance.new("Folder",ctx.gui));self.folder.Name="Abaddon_StorageESP"
@@ -3140,7 +3198,7 @@ return function(ctx)
         end
     end
     function feature:Start()
-        if ctx.host.features.CustomTab and ctx.host.features.CustomTab.settings.tabBeds then return end
+        if ctx.host.features.CustomTab and ctx.host.features.CustomTab:Uses("tabBeds") then return end
         if self.scope then return end
         self.scope=ctx.host:Scope();self.records={};self.bindings={}
         bridge.wantBlocks=true;bridge.nextDiscovery=0;bridge:Discover()
@@ -3868,8 +3926,8 @@ end
 -- Extend the game-owned scoreboard using its team and player layouts.
 return function(ctx)
     local host,bridge=ctx.host,ctx.bridge
-    local options={{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabGear","Player equipment"}}
-    local tab={title="Tab List",options=options,settings={},rows={},hidden={},cards={},gear={},gearLabels={}}
+    local options={{"tabListEnabled","Enabled"},{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabGear","Player equipment"}}
+    local tab={title="Tab List",enabledKey="tabListEnabled",options=options,settings={},rows={},hidden={},cards={},gear={},gearLabels={}}
     local function box(parent,name)
         local f=Instance.new("Frame",parent)
         f.Name=name;f.BorderSizePixel=0
@@ -3879,8 +3937,13 @@ return function(ctx)
     function tab:Mount(ui)
         self.scope=host:Scope()
         self.events={title="Match Events",enabledKey="tabEvents",options={{"tabEvents","Enabled"}}}
-        function self.events:Start() tab:Changed() end
-        function self.events:Stop() if tab.scope and host.active then tab:Changed() end end
+        function self.events:Start()
+            bridge.wantMatchState=true
+            tab:Tick()
+        end
+        function self.events:Stop()
+            if tab.scope and host.active then tab:Tick() end
+        end
         host:Register("MatchEvents",self.events)
         local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
         screen.Name="Abaddon_MatchEvents";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true
@@ -3891,7 +3954,6 @@ return function(ctx)
         local list=Instance.new("UIListLayout",stack);list.Padding=UDim.new(0,6)
         list.FillDirection=Enum.FillDirection.Vertical;list.SortOrder=Enum.SortOrder.LayoutOrder
         self:Theme()
-        self:WatchGui()
     end
     function tab:WatchGui()
         local gui=ctx.player:FindFirstChild("PlayerGui")
@@ -3907,24 +3969,43 @@ return function(ctx)
         self.guiScope:Connect(gui.ChildRemoved,changed)
     end
     function tab:Theme()
-        if not self.scope then return end
-        local style=ctx.style()
         self.nextScan=nil
     end
+    function tab:Uses(key)
+        return self.settings.tabListEnabled and self.settings[key]
+    end
+    function tab:Start()
+        self:Changed()
+    end
+    function tab:Stop()
+        if self.scope and host.active then self:Changed() end
+    end
     function tab:Changed()
+        if not self.scope then return end
+        if not self:Uses("tabGear") then self:ClearGear() end
+        if not self.settings.tabListEnabled or not (self.settings.tabBeds or self.settings.tabChests or self.settings.tabGear) then
+            self:Clear()
+            self:Unwatch()
+        end
         for name,key in pairs({StorageESP="tabChests",BedPlates="tabBeds"}) do
             local feature=host.features[name]
-            if self.settings[key] then feature:Stop()
+            if self:Uses(key) then feature:Stop()
             elseif feature.settings[feature.enabledKey] then feature:Start() end
         end
-        bridge.wantMatchState=true
-        if self.settings.tabBeds then bridge.wantBlocks=true else self.index=nil end
-        if not self.settings.tabGear then self:ClearGear() end
-        if not (self.settings.tabBeds or self.settings.tabChests or self.events.settings.tabEvents or self.settings.tabGear) and self.screenScope then
-            self.screenScope:Close();self.screenScope=nil;self.screen=nil
+        if self:Uses("tabBeds") then bridge.wantBlocks=true else self.index=nil end
+        if self.settings.tabListEnabled then
+            bridge.wantMatchState=true
+            bridge.nextDiscovery=0
+            bridge:Discover()
         end
-        bridge.nextDiscovery=0;bridge:Discover()
-        self.nextScan=nil;self:Tick()
+        self.nextScan=nil
+        self:Tick()
+    end
+    function tab:Unwatch()
+        if self.guiScope then self.guiScope:Close();self.guiScope=nil end
+        if self.screenScope then self.screenScope:Close();self.screenScope=nil end
+        self.screen=nil
+        self.gui=nil
     end
     local function teamKey(name)
         return (tostring(name):gsub("<.->",""):lower():gsub("%s+team%s*$",""):gsub("%s",""))
@@ -4235,7 +4316,7 @@ return function(ctx)
         local beds,chests,index
         if self.settings.tabBeds or self.settings.tabChests then beds,chests=self:Teams(state) end
         for _,node in ipairs(frame:GetDescendants()) do
-            if node.Name=="MatchEventCountdown" and self.events.settings.tabEvents and node:IsA("Frame") and node.Visible then
+            if node.Name=="MatchEventCountdown" and self.events.settings.tabEvents and self.liveEvents and node:IsA("Frame") and node.Visible then
                 self.hidden[node]=true;node.Visible=false
             end
             if not beds or node.Name~="TeamName" or not node:IsA("TextLabel") then continue end
@@ -4263,7 +4344,7 @@ return function(ctx)
     end
     function tab:Events(events)
         local entries={}
-        for id,event in pairs(events or {}) do
+        for id,event in pairs(type(events)=="table" and events or {}) do
             if type(event)=="table" then
                 table.insert(entries,{name=tostring(event.name or id),time=tonumber(event.time),image=event.image})
             end
@@ -4273,7 +4354,8 @@ return function(ctx)
             return (a.time or math.huge)<(b.time or math.huge)
         end)
         local now=0
-        if #entries>0 then now=ctx.workspace:GetServerTimeNow()
+        self.liveEvents=#entries>0
+        if self.liveEvents then now=ctx.workspace:GetServerTimeNow()
         elseif self.editing then entries={{name="Guardians",time=94},{name="Bed plating",time=300},{name="Titan boss",time=480}} end
         local style=ctx.style()
         for i,event in ipairs(entries) do
@@ -4311,12 +4393,11 @@ return function(ctx)
         table.clear(self.rows);table.clear(self.hidden)
         self.frame=nil;self.nextScan=nil;self.index=nil
     end
-    function tab:Tick()
-        if not self.scope then return end
+    function tab:UpdateList(state)
         local s=self.settings
         local frame
         if s.tabGear then self:TrackGear() end
-        if s.tabBeds or s.tabChests or self.events.settings.tabEvents or s.tabGear then
+        if s.tabBeds or s.tabChests or s.tabGear then
             self:WatchGui()
             local screen=self.gui and self.gui:FindFirstChild("TabListScreenGui")
             if screen~=self.screen then
@@ -4335,28 +4416,38 @@ return function(ctx)
             frame=screen and screen.Enabled and screen:FindFirstChild("TabListFrame") or nil
             if frame and not frame.Visible then frame=nil end
         end
-        if frame~=self.frame or (not self.events.settings.tabEvents and next(self.hidden)) then self:Clear();self.frame=frame end
-        local show=self.editing or self.events.settings.tabEvents
-        if not frame and not show and #self.cards==0 then return end
-        local store=bridge:Field("Store")
-        local state={}
-        if store and type(store.getState)=="function" then
-            local ok,value=pcall(store.getState,store)
-            if ok and type(value)=="table" then state=value.Game or {} end
-        elseif frame or show then bridge:Discover() end
+        if frame~=self.frame or (next(self.hidden) and (not self.events.settings.tabEvents or not self.liveEvents)) then
+            self:Clear()
+            self.frame=frame
+        end
         if frame and os.clock()>=(self.nextScan or 0) then
             self.nextScan=os.clock()+0.65
             self:Scan(frame,state)
         end
-        self:Events(show and state.matchEvents or nil)
     end
-    function tab:Stop()
+    function tab:Tick()
+        if not self.scope then return end
+        local show=self.editing or self.events.settings.tabEvents
+        local enabled=self.settings.tabListEnabled
+        if not show and not enabled and #self.cards==0 then return end
+        local state=(show or enabled) and bridge:MatchGame() or {}
+        local previous=#self.cards
+        local live=self.liveEvents
+        if show or previous>0 then self:Events(show and state.matchEvents or nil) end
+        if previous~=#self.cards or live~=self.liveEvents then self.nextScan=nil end
+        if enabled then
+            local ok,err=pcall(self.UpdateList,self,state)
+            if not ok and self.lastListError~=err then warn("[AbaddonHub Tab List] "..tostring(err)) end
+            self.lastListError=not ok and err or nil
+        end
+    end
+    function tab:Dispose()
         self:ClearGear()
         self:Clear()
+        self:Unwatch()
         if self.scope then self.scope:Close();self.scope=nil end
-        if self.guiScope then self.guiScope:Close();self.guiScope=nil end
-        if self.screenScope then self.screenScope:Close();self.screenScope=nil end
-        self.screen=nil;self.gui=nil;self.index=nil;table.clear(self.cards)
+        self.index=nil
+        table.clear(self.cards)
     end
     return tab
 end
@@ -4689,7 +4780,7 @@ return function(ctx)
         if self.pages then self.pages:Theme() end
     end
     function ui:Stop()
-        self:EndOriginals();self.custom:Stop();self.stats:Stop()
+        self:EndOriginals();self.custom:Dispose();self.stats:Stop()
         self.friends:Stop();ctx.friends=nil
         if self.main then self.main:Stop();ctx.runtime.mainMenu=nil end
         if self.pages then self.pages:Stop() end
@@ -12153,6 +12244,9 @@ local function validateState(input)
         -- Unknown named fields are ignored for compatibility with older configs.
     end
     if next(result) == nil then return nil, "Config has no recognized settings" end
+    if result.tabListEnabled == nil and (result.tabBeds ~= nil or result.tabChests ~= nil or result.tabGear ~= nil) then
+        result.tabListEnabled = result.tabBeds == true or result.tabChests == true or result.tabGear == true
+    end
     if result.teamHpEnabled == nil then
         local oldVisible=result.friendHpVisible
         if oldVisible==nil then oldVisible=result.friendHp end
