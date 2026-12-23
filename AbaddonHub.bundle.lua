@@ -37,6 +37,8 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
+    tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
+    tabEvents={type="boolean",default=false}, tabEventsAlways={type="boolean",default=false},
     fisher={type="boolean",default=false},
     fishGame={type="boolean",default=true},
     fishCast={type="boolean",default=false},
@@ -1847,6 +1849,7 @@ return function(ctx)
         entry.billboard=billboard;entry.container=container
     end
     function feature:Start()
+        if ctx.host.features.CustomTab and ctx.host.features.CustomTab.settings.tabChests then return end
         if self.scope then return end
         self.scope=ctx.host:Scope();self.records={};bridge:Discover()
         self.folder=self.scope:Own(Instance.new("Folder",ctx.gui));self.folder.Name="Abaddon_StorageESP"
@@ -3105,6 +3108,7 @@ return function(ctx)
         end
     end
     function feature:Start()
+        if ctx.host.features.CustomTab and ctx.host.features.CustomTab.settings.tabBeds then return end
         if self.scope then return end
         self.scope=ctx.host:Scope();self.records={};self.bindings={}
         bridge.wantBlocks=true;bridge.nextDiscovery=0;bridge:Discover()
@@ -3828,6 +3832,300 @@ return function(ctx)
     return stats
 end
     end)()
+    factories.CustomTab = (function()
+-- The game owns the scoreboard. Only attach rows to its vertical team lists.
+return function(ctx)
+    local host,bridge=ctx.host,ctx.bridge
+    local options={{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabEvents","Match events"},{"tabEventsAlways","Also show events outside Tab"}}
+    local tab={settings={},rows={},hidden={},cards={}}
+    for _,entry in ipairs(options) do tab.settings[entry[1]]=host.factories.Schema[entry[1]].default end
+    local function box(parent,name)
+        local f=Instance.new("Frame",parent)
+        f.Name=name;f.BorderSizePixel=0
+        Instance.new("UICorner",f).CornerRadius=UDim.new(0,10)
+        return f
+    end
+    function tab:Layout()
+        self.panel.Position=ctx.menuCenter(self.panel)
+        -- Keep an event stack dropped at screen center reachable on the next edit.
+        local point,extent=self.stack.AbsolutePosition,self.stack.AbsoluteSize
+        local center=self.panel.Position
+        local origin=self.panel.Parent.AbsolutePosition
+        if self.editing and point and extent and origin and self.panel.Parent.AbsoluteSize.X>610 then
+            local x=point.X-origin.X
+            if x<center.X.Offset+185 and x+extent.X>center.X.Offset-185 then
+                self.panel.Position=UDim2.new(0,x+extent.X/2<center.X.Offset and self.panel.Parent.AbsoluteSize.X-190 or 190,0,center.Y.Offset)
+            end
+        end
+        local size=self.panel.Parent.AbsoluteSize
+        self.panel.Size=UDim2.new(0,math.clamp(size and size.X-24 or 354,250,354),0,276)
+    end
+    function tab:Mount(ui)
+        self.scope=host:Scope()
+        local panel=box(ui.root,"CustomTab");self.panel=panel;panel.Visible=false
+        panel.AnchorPoint=Vector2.new(0.5,0.5)
+        self.title=host:Text(panel,"Heading","Custom Tab",UDim2.new(1,-36,0,32),UDim2.new(0,18,0,10),19)
+        self.title.TextXAlignment=Enum.TextXAlignment.Left
+        for i,entry in ipairs(options) do
+            local key=entry[1]
+            local button=Instance.new("TextButton",panel);button.Name=key;button.Text=entry[2]
+            button.Position=UDim2.new(0,14,0,48+(i-1)*43);button.Size=UDim2.new(1,-28,0,39)
+            button:SetAttribute("ControlRowHeight",39);button:SetAttribute("ControlTextSize",14)
+            host.controls:Choice(button,"check",function() return self.settings[key] end)
+            self.scope:Connect(button.MouseButton1Click,function() host:Set(self,key,not self.settings[key]) end)
+        end
+        self.help=host:Text(panel,"Hint","Bed and chest rows replace world labels. Drag the event preview here to position the stack.",UDim2.new(1,-36,0,48),UDim2.new(0,18,0,221),12)
+        self.help.TextWrapped=true;self.help.TextXAlignment=Enum.TextXAlignment.Left
+        local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
+        screen.Name="Abaddon_MatchEvents";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true
+        screen.DisplayOrder=ui.screen.DisplayOrder-2
+        local stack=Instance.new("Frame",screen);self.stack=stack
+        stack.Name="MatchEventsHUD";stack.BackgroundTransparency=1;stack.Visible=false
+        stack.Position=ctx.widgetPosition and ctx.widgetPosition(stack.Name) or UDim2.new(1,-226,0,80)
+        local list=Instance.new("UIListLayout",stack);list.Padding=UDim.new(0,6)
+        list.FillDirection=Enum.FillDirection.Vertical;list.SortOrder=Enum.SortOrder.LayoutOrder
+        self:Theme()
+        self:WatchGui()
+    end
+    function tab:WatchGui()
+        local gui=ctx.player:FindFirstChild("PlayerGui")
+        if gui==self.gui then return end
+        if self.guiScope then self.guiScope:Close();self.guiScope=nil end
+        self.gui=gui
+        if not gui then return end
+        self.guiScope=host:Scope()
+        local function changed(child)
+            if child.Name=="TabListScreenGui" then self:Tick() end
+        end
+        self.guiScope:Connect(gui.ChildAdded,changed)
+        self.guiScope:Connect(gui.ChildRemoved,changed)
+    end
+    function tab:Theme()
+        if not self.scope then return end
+        local style=ctx.style()
+        self.panel.BackgroundColor3=style.background;self.panel.BackgroundTransparency=math.min(style.transparency,0.08)
+        self.title.TextColor3=host:Contrast(style.background);self.help.TextColor3=self.title.TextColor3
+        self.nextScan=nil
+    end
+    function tab:Changed()
+        for name,key in pairs({StorageESP="tabChests",BedPlates="tabBeds"}) do
+            local feature=host.features[name]
+            if self.settings[key] then feature:Stop()
+            elseif feature.settings[feature.enabledKey] then feature:Start() end
+        end
+        bridge.wantMatchState=true
+        if self.settings.tabBeds then bridge.wantBlocks=true else self.index=nil end
+        if not (self.settings.tabBeds or self.settings.tabChests or self.settings.tabEvents) and self.screenScope then
+            self.screenScope:Close();self.screenScope=nil;self.screen=nil
+        end
+        bridge.nextDiscovery=0;bridge:Discover()
+        self.nextScan=nil;self:Tick()
+    end
+    local function teamKey(name)
+        return (tostring(name):gsub("<.->",""):lower():gsub("%s+team%s*$",""):gsub("%s",""))
+    end
+    local function owner(object)
+        return object:GetAttribute("TeamId") or object:GetAttribute("Team") or object:GetAttribute("teamId")
+    end
+    local function describe(items,bed)
+        if not items then return "Unavailable" end
+        local parts={}
+        for _,item in ipairs(items) do
+            local name=tostring(item.itemType):gsub("_"," ")
+            table.insert(parts,name..(not bed and item.amount and " ×"..item.amount or ""))
+        end
+        return #parts>0 and table.concat(parts,"   ·   ") or (bed and "No blocks detected" or "Empty")
+    end
+    function tab:Teams(gameState)
+        local aliases,beds,chests={},{},{}
+        for id,team in pairs(gameState.teams or {}) do
+            if type(team)=="table" and team.name then aliases[teamKey(team.id or id)]=teamKey(team.name) end
+        end
+        for _,player in ipairs(ctx.Players:GetPlayers()) do
+            local id=bridge:Team(player)
+            if id and player.Team and teamKey(player.Team.Name)~=teamKey(id) then aliases[teamKey(id)]=teamKey(player.Team.Name) end
+        end
+        local function keyOf(object)
+            local part=bridge:Part(object)
+            local id=owner(object) or (part and owner(part))
+            if id~=nil then return aliases[teamKey(id)] or teamKey(id) end
+        end
+        for _,bed in ipairs(ctx.CollectionService:GetTagged("bed")) do
+            local key=keyOf(bed)
+            if key and bed.Parent and bridge:Position(bed) then beds[key]=bed end
+        end
+        if self.settings.tabChests then
+            for _,tag in ipairs({"team-chest","chest"}) do
+                for _,chest in ipairs(ctx.CollectionService:GetTagged(tag)) do
+                    if not chest.Parent or bridge:PersonalChest(chest) then continue end
+                    local part=bridge:Part(chest)
+                    local key=keyOf(chest)
+                    local estimated=not key
+                    if not key and part then
+                        local first,second=math.huge,math.huge
+                        for name,bed in pairs(beds) do
+                            local distance=(part.Position-bridge:Position(bed)).Magnitude
+                            if distance<first then second=first;first=distance;key=name
+                            elseif distance<second then second=distance end
+                        end
+                        if first>45 or second-first<9 then key=nil end
+                    end
+                    if key and (not chests[key] or (chests[key].estimated and not estimated)) then
+                        local items=bridge:ChestItems(chest) or (part and bridge:ChestItems(part))
+                        if items then chests[key]={items=items,estimated=estimated} end
+                    end
+                end
+            end
+        end
+        return beds,chests
+    end
+    function tab:Scan(frame,state)
+        for node in pairs(self.hidden) do if not node.Parent then self.hidden[node]=nil end end
+        local seen={}
+        local style=ctx.style()
+        local beds,chests,index
+        if self.settings.tabBeds or self.settings.tabChests then beds,chests=self:Teams(state) end
+        for _,node in ipairs(frame:GetDescendants()) do
+            if node.Name=="MatchEventCountdown" and self.settings.tabEvents and node:IsA("Frame") and node.Visible then
+                self.hidden[node]=true;node.Visible=false
+            end
+            if not beds or node.Name~="TeamName" or not node:IsA("TextLabel") then continue end
+            local block=node.Parent.Parent.Parent
+            if not block or not block:FindFirstChildOfClass("UIListLayout") then continue end
+            local key=teamKey(node.Text)
+            local lines={}
+            if self.settings.tabBeds then
+                local bed=beds[key]
+                local items
+                if bed then
+                    if not bridge:Field("BlockController") and not bridge:Field("GetPlacedBlock") and not getgenv().getPlacedBlock then
+                        if not self.index or os.clock()>=self.indexExpires then
+                            self.index=bridge:BlockIndex();self.indexExpires=os.clock()+3
+                        end
+                        index=self.index
+                    end
+                    items=host.features.BedPlates:Scan(bed,index)
+                end
+                table.insert(lines,"Bed    "..describe(items,true))
+            end
+            if self.settings.tabChests then
+                local chest=chests[key]
+                table.insert(lines,(chest and chest.estimated and "Nearby chest    " or "Chest    ")..describe(chest and chest.items,false))
+            end
+            local row=self.rows[block]
+            if not row or not row.Parent then
+                row=host:Text(block,"AbaddonTeamDetails","",UDim2.new(1,0,0,0),nil,13)
+                row.BorderSizePixel=0;row.TextWrapped=true;row.TextXAlignment=Enum.TextXAlignment.Left
+                row.AutomaticSize=Enum.AutomaticSize.Y;row.LayoutOrder=10000
+                local pad=Instance.new("UIPadding",row)
+                pad.PaddingLeft=UDim.new(0,10);pad.PaddingRight=UDim.new(0,10)
+                pad.PaddingTop=UDim.new(0,5);pad.PaddingBottom=UDim.new(0,5)
+                Instance.new("UICorner",row).CornerRadius=UDim.new(0,6)
+                self.rows[block]=row
+            end
+            row.Text=table.concat(lines,"\n");row.BackgroundColor3=style.background
+            row.BackgroundTransparency=math.min(style.transparency,0.16);row.TextColor3=host:Contrast(style.background)
+            seen[block]=true
+        end
+        for block,row in pairs(self.rows) do if not seen[block] then row:Destroy();self.rows[block]=nil end end
+    end
+    function tab:Events(events)
+        local entries={}
+        for id,event in pairs(events or {}) do
+            if type(event)=="table" then
+                table.insert(entries,{name=tostring(event.name or id),time=tonumber(event.time),image=event.image})
+            end
+        end
+        table.sort(entries,function(a,b)
+            if a.time==b.time then return a.name<b.name end
+            return (a.time or math.huge)<(b.time or math.huge)
+        end)
+        local now=0
+        if #entries>0 then now=ctx.workspace:GetServerTimeNow()
+        elseif self.editing then entries={{name="Guardians",time=94},{name="Bed plating",time=300},{name="Titan boss",time=480}} end
+        local style=ctx.style()
+        for i,event in ipairs(entries) do
+            local card=self.cards[i]
+            if not card then
+                local frame=box(self.stack,"Event");frame.LayoutOrder=i;frame.Size=UDim2.new(1,0,0,46)
+                local stripe=box(frame,"Accent");stripe.Position=UDim2.new(0,5,0,9);stripe.Size=UDim2.new(0,3,0,28)
+                local icon=host:Icon(frame,"Icon","",UDim2.new(0,30,0,30),UDim2.new(0,13,0,8))
+                local title=host:Text(frame,"Title","",UDim2.new(1,-110,1,0),UDim2.new(0,48,0,0),13)
+                title.TextXAlignment=Enum.TextXAlignment.Left;title.TextWrapped=true
+                local timer=host:Text(frame,"Time","",UDim2.new(0,56,0,28),UDim2.new(1,-63,0,9),15)
+                timer.BackgroundTransparency=0;timer.BorderSizePixel=0
+                Instance.new("UICorner",timer).CornerRadius=UDim.new(0,7)
+                card={frame=frame,icon=icon,title=title,timer=timer,stripe=stripe};self.cards[i]=card
+            end
+            card.frame.BackgroundColor3=style.background;card.frame.BackgroundTransparency=style.transparency
+            card.stripe.BackgroundColor3=style.accent
+            card.title.Text=event.name;card.title.TextColor3=host:Contrast(style.background)
+            card.icon.Image=type(event.image)=="string" and event.image or ""
+            card.icon.Visible=card.icon.Image~=""
+            local x=card.icon.Visible and 48 or 16
+            card.title.Position=UDim2.new(0,x,0,0);card.title.Size=UDim2.new(1,-x-65,1,0)
+            card.timer.BackgroundColor3=style.accent;card.timer.TextColor3=host:Contrast(style.accent)
+            local left=math.max(0,math.ceil((event.time or now)-now))
+            card.timer.Text=event.time and string.format("%02d:%02d",math.floor(left/60),left%60) or "LIVE"
+        end
+        for i=#self.cards,#entries+1,-1 do self.cards[i].frame:Destroy();self.cards[i]=nil end
+        self.stack.Size=UDim2.new(0,210,0,math.max(0,#entries*52-6))
+        self.stack.Visible=#entries>0
+    end
+    function tab:Clear()
+        for _,row in pairs(self.rows) do row:Destroy() end
+        for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
+        table.clear(self.rows);table.clear(self.hidden)
+        self.frame=nil;self.nextScan=nil;self.index=nil
+    end
+    function tab:Tick()
+        if not self.scope then return end
+        local s=self.settings
+        local frame
+        if s.tabBeds or s.tabChests or s.tabEvents then
+            self:WatchGui()
+            local screen=self.gui and self.gui:FindFirstChild("TabListScreenGui")
+            if screen~=self.screen then
+                if self.screenScope then self.screenScope:Close();self.screenScope=nil end
+                self.screen=screen
+                if screen then
+                    self.screenScope=host:Scope()
+                    self.screenScope:Connect(screen:GetPropertyChangedSignal("Enabled"),function() self:Tick() end)
+                    self.screenScope:Connect(screen.DescendantAdded,function(child)
+                        if child.Name=="TabListFrame" or child.Name=="TeamName" or child.Name=="MatchEventCountdown" then
+                            self.nextScan=nil
+                        end
+                    end)
+                end
+            end
+            frame=screen and screen.Enabled and screen:FindFirstChild("TabListFrame") or nil
+            if frame and not frame.Visible then frame=nil end
+        end
+        if frame~=self.frame or (not s.tabEvents and next(self.hidden)) then self:Clear();self.frame=frame end
+        local show=self.editing or (s.tabEvents and (frame or s.tabEventsAlways))
+        if not frame and not show and #self.cards==0 then return end
+        local store=bridge:Field("Store")
+        local state={}
+        if store and type(store.getState)=="function" then
+            local ok,value=pcall(store.getState,store)
+            if ok and type(value)=="table" then state=value.Game or {} end
+        elseif frame or show then bridge:Discover() end
+        if frame and os.clock()>=(self.nextScan or 0) then
+            self.nextScan=os.clock()+0.65
+            self:Scan(frame,state)
+        end
+        self:Events(show and state.matchEvents or nil)
+    end
+    function tab:Stop()
+        self:Clear()
+        if self.scope then self.scope:Close();self.scope=nil end
+        if self.guiScope then self.guiScope:Close();self.guiScope=nil end
+        if self.screenScope then self.screenScope:Close();self.screenScope=nil end
+        self.screen=nil;self.gui=nil;self.index=nil;table.clear(self.cards)
+    end
+    return tab
+end
+    end)()
     factories.WorkspaceUI = (function()
 -- Arrange original widget instances in place; only their renderer input changes in edit mode.
 return function(ctx)
@@ -3845,11 +4143,12 @@ return function(ctx)
         if self.friends then self.friends:Layout() end
         if self.stats then self.stats:Center() end
         local size=self.root and self.root.AbsoluteSize
+        if self.custom then self.custom:Layout() end
         if self.general then
             self.general.Position=ctx.menuCenter(self.general)
             self.general.Size=UDim2.new(0,math.clamp(size and size.X-32 or 460,260,460),0,190)
         end
-        if self.tabs then self.tabs.Size=UDim2.new(0,size and math.min(798,math.max(280,size.X-16)) or 798,0,40) end
+        if self.tabs then self.tabs.Size=UDim2.new(0,size and math.min(900,math.max(280,size.X-16)) or 900,0,40) end
     end
     function ui:Start()
         self.scope=host:Scope()
@@ -3882,8 +4181,8 @@ return function(ctx)
         Instance.new("UICorner",tabs).CornerRadius=UDim.new(0,12);self.tabs=tabs
         self.tabButtons={};self.lines={}
         self.tabEdge=Instance.new("UIStroke",tabs);self.tabEdge.Transparency=0.8
-        local widths={0.11,0.14,0.18,0.14,0.14,0.14,0.15};local left=0
-        for index,name in ipairs({"Main","Widgets","Player Stats","Friends","Configs","Themes","General"}) do
+        local widths={0.09,0.12,0.15,0.15,0.12,0.12,0.12,0.13};local left=0
+        for index,name in ipairs({"Main","Widgets","Custom Tab","Player Stats","Friends","Configs","Themes","General"}) do
             local button=Instance.new("TextButton",tabs);button.Text=name
             button.Size=UDim2.new(widths[index],-6,0,30);button.Position=UDim2.new(left,3,0,5);left=left+widths[index]
             button.Font=Enum.Font.GothamBold;button.TextSize=13;button.BorderSizePixel=0;button.AutoButtonColor=false;button.ZIndex=21
@@ -3910,6 +4209,9 @@ return function(ctx)
         end)
         self.badgeHelp=host:Text(general,"BadgeHelp","Automatic badge sharing sends hashed player and server IDs to Cloudflare. Your badge can remain visible for 90s after leaving.",UDim2.new(1,-42,0,72),UDim2.new(0,21,0,110),12)
         self.badgeHelp.TextWrapped=true;self.badgeHelp.TextXAlignment=Enum.TextXAlignment.Left
+        self.custom=host.factories.CustomTab(ctx)
+        host.features.CustomTab=self.custom
+        self.custom:Mount(self)
         self.guides={}
         for _,axis in ipairs({"X","Y"}) do
             local guide=Instance.new("Frame",editor);guide.Name="Guide"..axis;guide.BorderSizePixel=0;guide.ZIndex=15;guide.Visible=false
@@ -3947,7 +4249,15 @@ return function(ctx)
     end
     function ui:BeginOriginals()
         if self.editing then return end
-        self.editing=true;ctx.runtime.widgetEditing=true
+        self.editing=true
+        self.custom.editing=self.tab=="Custom Tab"
+        if self.custom.editing then
+            self.editorRoot.Visible=true
+            self.custom:Tick()
+            self:RefreshWidgets()
+            return
+        end
+        ctx.runtime.widgetEditing=true
         self.editorRoot.Visible=true
         self.stats:SyncSpectateControls()
         if ctx.beginWidgets then ctx.beginWidgets() end
@@ -3964,19 +4274,22 @@ return function(ctx)
             if proxy.frame.Parent then proxy.frame.Visible=proxy.wasVisible end
         end
         table.clear(self.proxies)
-        if ctx.endWidgets then ctx.endWidgets() end
+        if self.custom.editing then
+            self.custom.editing=false
+            self.custom:Tick()
+        elseif ctx.endWidgets then ctx.endWidgets() end
         self.stats:SyncSpectateControls()
     end
     function ui:SetTab(tab)
         if not self.tabButtons[tab] or (self.tabReady and self.tab==tab) then return end
         self.tabReady=true
         if ctx.runtime.controls then ctx.runtime.controls:CancelCapture() end
-        self:EndOriginals();self.tab=tab;self.general.Visible=tab=="General"
+        self:EndOriginals();self.tab=tab;self.general.Visible=tab=="General";self.custom.panel.Visible=tab=="Custom Tab"
         self:LayoutMain()
-        ctx.showMain(self.menuOpen and tab=="Main",self.menuOpen and tab~="Widgets",self.menuOpen and tab=="Configs",self.menuOpen and tab=="Themes")
+        ctx.showMain(self.menuOpen and tab=="Main",self.menuOpen and tab~="Widgets" and tab~="Custom Tab",self.menuOpen and tab=="Configs",self.menuOpen and tab=="Themes")
         self.stats:SetOpen(self.menuOpen and tab=="Player Stats")
         self.friends:SetOpen(self.menuOpen and tab=="Friends")
-        if self.menuOpen and tab=="Widgets" then ctx.bridge:Discover();self:BeginOriginals() end
+        if self.menuOpen and (tab=="Widgets" or tab=="Custom Tab") then ctx.bridge:Discover();self:BeginOriginals() end
         if self.menuOpen then
             local window
             if tab=="Main" then window=self.main and self.main.window
@@ -3993,15 +4306,19 @@ return function(ctx)
         if not open then self:EndOriginals() end
         self.menuOpen=open;self.screen.Enabled=open
         if open then self:LayoutMain() end
-        if open and self.tab=="Widgets" then self:BeginOriginals() end
+        if open and (self.tab=="Widgets" or self.tab=="Custom Tab") then self:BeginOriginals() end
         self.stats:SetOpen(open and self.tab=="Player Stats")
         self.friends:SetOpen(open and self.tab=="Friends")
     end
     function ui:RefreshWidgets()
         if not self.editing then return end
         local seen={}
-        local entries=ctx.widgets()
-        table.insert(entries,{key="SpectateHUD",frame=self.stats.spectateHUD})
+        local entries
+        if self.custom.editing then entries={{key="MatchEventsHUD",frame=self.custom.stack}}
+        else
+            entries=ctx.widgets()
+            table.insert(entries,{key="SpectateHUD",frame=self.stats.spectateHUD})
+        end
         local function drawOrder(frame)
             local node=frame
             while node do
@@ -4099,6 +4416,11 @@ return function(ctx)
         if gy then guideY.Position=UDim2.new(0,0,0,gy-origin.Y);guideY.Size=UDim2.new(1,0,0,1) end
     end
     function ui:Update()
+        self.custom:Tick()
+        if self.custom.editing then
+            if not self.drag then self.custom:Layout() end
+            self:RefreshWidgets()
+        end
         if self.stats.open or self.stats.spectating then self.stats:Update() end
         if self.menuOpen and self.tab=="Widgets" then
             if ctx.renderWidgets then ctx.renderWidgets() end
@@ -4109,6 +4431,7 @@ return function(ctx)
             if not origin or not size or size.X<=0 or size.Y<=0 then return end
             local entries=ctx.widgets()
             table.insert(entries,{frame=self.stats.spectateHUD})
+            table.insert(entries,{frame=self.custom.stack})
             for _,entry in ipairs(entries) do
                 local frame=entry.frame
                 if frame and frame.Parent and frame.Visible then
@@ -4145,7 +4468,7 @@ return function(ctx)
         if self.pages then self.pages:Theme() end
     end
     function ui:Stop()
-        self:EndOriginals();self.stats:Stop()
+        self:EndOriginals();self.custom:Stop();self.stats:Stop()
         self.friends:Stop();ctx.friends=nil
         if self.main then self.main:Stop();ctx.runtime.mainMenu=nil end
         if self.pages then self.pages:Stop() end
@@ -11586,7 +11909,7 @@ local function validateState(input)
             local positions = {}
             local supported={StaffStats_Main=true,TargetInfoFrame_Center=true,TargetInfoFrame=true,
                 TaliyahPredictor_Main=true,HudFrame=true,RadarBg=true,CrosshairHP_Label=true,AlertFrame=true,
-                InventoryESP_Window=true,TeamHp_HUD=true,FriendHp_HUD=true,SpectateHUD=true,
+                InventoryESP_Window=true,TeamHp_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
                 Visuals_Main=true,Autokit_Main=true}
             local count = 0
             for name, position in pairs(value) do
@@ -11799,6 +12122,7 @@ pcall(function()
                             or (radarGui and radarGui:FindFirstChild(name, true))
                             or (crosshairHpGui and crosshairHpGui:FindFirstChild(name, true))
                             or (bedAlarmGui and bedAlarmGui:FindFirstChild(name, true))
+                            or (name=="MatchEventsHUD" and runtime.workspaceUI and runtime.workspaceUI.custom.stack)
                             or (name=="SpectateHUD" and runtime.workspaceUI and runtime.workspaceUI.stats.spectateHUD)
                         if frame and frame:IsA("GuiObject") then
                             local newPos = UDim2.new(p[1], p[2], p[3], p[4])
@@ -12117,7 +12441,7 @@ toggleMenuWithAnimation = function(state)
         {gui = targetInfoGui, enabled = function() return isTargetInfoEnabled and isTargetScannerEnabled and currentTarget~=nil and targetInfoGui:GetAttribute("InfoVisible")==true end},
     }
     if state then
-        toggleBlur(not runtime.workspaceUI or runtime.workspaceUI.tab~="Widgets")
+        toggleBlur(not runtime.workspaceUI or (runtime.workspaceUI.tab~="Widgets" and runtime.workspaceUI.tab~="Custom Tab"))
         for _, frame in pairs(windows) do
             if frame then
                 if not savedWindowPositions[frame] then savedWindowPositions[frame] = frame.Position end
