@@ -718,13 +718,9 @@ return function(ctx, factories)
                 self:Tween(section,{Size=UDim2.new(1,0,0,expanded and height+40 or 32)})
             end
             ctx.runtime:Connect(expand.MouseButton1Click,toggleOptions)
-            if not feature.enabledKey then
-                ctx.runtime:Connect(button.MouseButton1Click,toggleOptions)
-                table.insert(self.refreshers,function()
-                    button.BackgroundColor3=Color3.fromRGB(40,40,40)
-                    button.BackgroundTransparency=0.6
-                    button.TextColor3=Color3.new(1,1,1)
-                end)
+            -- The existing scanner header owns its click and its active colour.
+            if name=="TargetScanner" and ctx.runtime.syncScannerButton then
+                table.insert(self.refreshers,ctx.runtime.syncScannerButton)
             end
         end
         if feature.enabledKey then
@@ -4037,8 +4033,8 @@ return function(ctx)
             row.LayoutOrder=10000
             self.rows[block]=row
         end
-        row.BackgroundColor3=style.background
-        row.BackgroundTransparency=0.5
+        row.BackgroundColor3=Color3.new(style.background.R*0.65,style.background.G*0.65,style.background.B*0.65)
+        row.BackgroundTransparency=0.18
         local key=table.concat(signature,";")
         if row:GetAttribute("Items")~=key then
             row:SetAttribute("Items",key)
@@ -4271,8 +4267,9 @@ return function(ctx)
             end
             -- Continue the name cell across the space reserved for equipment.
             local background=container.BackgroundColor3 or style.background
+            background=Color3.new(background.R*0.68,background.G*0.68,background.B*0.68)
             entry.frame.BackgroundColor3=background
-            entry.frame.BackgroundTransparency=math.min(container.BackgroundTransparency or 0.4,0.28)
+            entry.frame.BackgroundTransparency=math.min(container.BackgroundTransparency or 0.4,0.16)
             local width=3*32+6
             for key,slot in pairs(entry.slots) do
                 local item=record[key]
@@ -7061,9 +7058,10 @@ return function(ctx)
         local generation=self.generation
         local token={}
         self.busy=token
-        ctx.runtime:Spawn(function()
+        token.thread=ctx.runtime:Spawn(function()
             local ok,err=xpcall(function()
                 for _,item in ipairs(inventory.items or {}) do
+                    if self.busy~=token or ctx.player.Character~=character then break end
                     -- UI snapshots can lag behind newly acquired protection or changed stacks.
                     local current,known=bridge:ReadInventory(ctx.player)
                     if self.generation~=generation or not known or not self:CanDrop(character,current) then break end
@@ -7075,6 +7073,7 @@ return function(ctx)
                         local sent=self.submitted[live.tool]
                         if sent and sent.amount==live.amount and sent.expires>os.clock() then continue end
                         local called,dropped=bridge:DropItem(live)
+                        if self.busy~=token or ctx.player.Character~=character then break end
                         if called and dropped~=false then
                             self.submitted[live.tool]={amount=live.amount,expires=os.clock()+2}
                             if typeof(dropped)=="Instance" then
@@ -7085,7 +7084,8 @@ return function(ctx)
                     end
                 end
             end,debug.traceback)
-            if self.busy==token then self.busy=nil end
+            if self.busy~=token then return end
+            self.busy=nil
             if not ok and not self.failed then warn("[AbaddonHub AutoVoidDrop] "..tostring(err)) end
             self.failed=not ok
             for tool,sent in pairs(self.submitted) do
@@ -7109,6 +7109,11 @@ return function(ctx)
     end
     function drop:Stop()
         self.enabled=false;self.generation+=1
+        local pending=self.busy
+        self.busy=nil
+        if pending and pending.thread and pending.thread~=coroutine.running() then
+            bridge:CancelJob(pending.thread)
+        end
         if self.scope then self.scope:Close();self.scope=nil end
         table.clear(self.submitted)
     end
@@ -7819,7 +7824,7 @@ local mainHudPing = 0
 -- [SCANNER]
 local isMenuOpen = true 
 local isTargetScannerEnabled = false
-local isTargetInfoEnabled = false 
+
 local scannerGui = nil 
 local targetInfoGui = nil 
 local currentTarget = nil
@@ -7867,7 +7872,7 @@ local primeModeSky            = nil
 local primeModeSound          = nil
 local primeModeBillboards     = {}
 local primeModeCharConns      = {}
-local primeModePlayerAddedConn = nil
+local primeModePlayerAddedConn,primeModePlayerRemovingConn
 -- Taliyah Predictor
 local isTaliyahEnabled   = false
 local taliyahGui         = nil
@@ -8007,11 +8012,12 @@ end
 
 -- === SERVER HITBOX ===
 local function destroyServerHitboxClone()
-    if serverHitboxClone then
-        serverHitboxClone:Destroy()
-        serverHitboxClone = nil
+    if runtime.serverHitboxClone then
+        runtime.serverHitboxClone:Destroy()
+        runtime.serverHitboxClone = nil
     end
-    serverPoseHistory = {}
+    runtime.serverPoseHistory = {}
+    runtime.hitboxCharacter=nil
 end
 
 local function createServerHitboxClone()
@@ -8034,7 +8040,8 @@ local function createServerHitboxClone()
     box.Transparency = 1
     box.CFrame=hrp.CFrame
     box.Parent = workspace
-    serverHitboxClone = box
+    runtime.serverHitboxClone = box
+    runtime.hitboxCharacter=char
 end
 
 local function serverHitboxRecord()
@@ -8042,17 +8049,17 @@ local function serverHitboxRecord()
     local hrp = char and char:FindFirstChild("HumanoidRootPart")
     if not char or not hrp then return end
     local now = tick()
-    table.insert(serverPoseHistory, {
+    table.insert(runtime.serverPoseHistory, {
         time  = now,
         pivot = hrp.CFrame,
     })
-    while #serverPoseHistory > 0 and (now - serverPoseHistory[1].time) > 2 do
-        table.remove(serverPoseHistory, 1)
+    while #runtime.serverPoseHistory > 0 and (now - runtime.serverPoseHistory[1].time) > 2 do
+        table.remove(runtime.serverPoseHistory, 1)
     end
 end
 
 local function serverHitboxApply()
-    if not serverHitboxClone then return end
+    if not runtime.serverHitboxClone then return end
 
     local pingDelay = 0
     pcall(function()
@@ -8066,48 +8073,48 @@ local function serverHitboxApply()
     local now = tick()
     local targetTime = now - pingDelay
     local pose = nil
-    for i = #serverPoseHistory, 1, -1 do
-        if serverPoseHistory[i].time <= targetTime then
-            pose = serverPoseHistory[i]; break
+    for i = #runtime.serverPoseHistory, 1, -1 do
+        if runtime.serverPoseHistory[i].time <= targetTime then
+            pose = runtime.serverPoseHistory[i]; break
         end
     end
 
     if pose then
-        serverHitboxClone.CFrame = pose.pivot
+        runtime.serverHitboxClone.CFrame = pose.pivot
     end
 
     -- Синхронізація кольору теми
-    serverHitboxClone.Color = currentThemeColor
-    serverHitboxClone.Transparency = pose and 0.6 or 1
+    runtime.serverHitboxClone.Color = currentThemeColor
+    runtime.serverHitboxClone.Transparency = pose and 0.6 or 1
 end
 
 local function updateServerHitbox()
     if not isServerHitboxEnabled then
         destroyServerHitboxClone()
-        if serverHitboxRenderBound then
+        if runtime.serverHitboxRenderBound then
             pcall(function() RS:UnbindFromRenderStep("AbaddonServerHitbox") end)
-            serverHitboxRenderBound = false
+            runtime.serverHitboxRenderBound = false
         end
         return
     end
 
-    if not serverHitboxRenderBound then
+    if not runtime.serverHitboxRenderBound then
         RS:BindToRenderStep("AbaddonServerHitbox", 1, function()
             if not isServerHitboxEnabled then
                 RS:UnbindFromRenderStep("AbaddonServerHitbox")
-                serverHitboxRenderBound = false
+                runtime.serverHitboxRenderBound = false
                 return
             end
             local char=player.Character
             if not char or not char:FindFirstChild("HumanoidRootPart") then
-                if serverHitboxClone then destroyServerHitboxClone() end
+                if runtime.serverHitboxClone then destroyServerHitboxClone() end
                 return
             end
-            if not serverHitboxClone or not serverHitboxClone.Parent then createServerHitboxClone() end
+            if runtime.hitboxCharacter~=char or not runtime.serverHitboxClone or not runtime.serverHitboxClone.Parent then createServerHitboxClone() end
             serverHitboxRecord()
             serverHitboxApply()
         end)
-        serverHitboxRenderBound = true
+        runtime.serverHitboxRenderBound = true
     end
 end
 
@@ -9748,7 +9755,7 @@ runtime.updateTargetHUD=function(tick)
                 fill=targetInfoGui:FindFirstChild("HPFill",true),text=targetInfoGui:FindFirstChild("HPText",true)}
             runtime.scannerNodes=nodes
         end
-        if isTargetScannerEnabled and currentTarget and isTargetInfoEnabled and currentTarget.Parent
+        if isTargetScannerEnabled and currentTarget and currentTarget.Parent
             and currentTarget.Parent:FindFirstChild("Humanoid") and currentTarget.Parent.Humanoid.Health>0 then
             local hum = currentTarget.Parent and currentTarget.Parent:FindFirstChild("Humanoid")
             if hum then
@@ -9820,10 +9827,16 @@ local function updateScanner(skipSearch)
         return
     end
 
-    -- Валідація цілі
+    local myTeam=player:GetAttribute("Team")
+    local function teammate(other)
+        return (player.Team and other.Team==player.Team)
+            or (myTeam~=nil and other:GetAttribute("Team")==myTeam)
+    end
+    -- A retained target can change teams without respawning.
     if currentTarget then
         local hum = currentTarget.Parent and currentTarget.Parent:FindFirstChild("Humanoid")
-        if not currentTarget.Parent or not hum or hum.Health <= 0 or not Players:GetPlayerFromCharacter(currentTarget.Parent) then
+        local owner=currentTarget.Parent and Players:GetPlayerFromCharacter(currentTarget.Parent)
+        if not owner or not hum or hum.Health<=0 or teammate(owner) then
             currentTarget = nil
             runtime.scannerLastSeen=nil;runtime.scannerShield=nil
             destroyLockVisuals()
@@ -9836,8 +9849,7 @@ local function updateScanner(skipSearch)
     -- Пошук цілі в конусі камери (до 30 студів)
     local myChar = player.Character
     local myRoot = myChar and myChar:FindFirstChild("HumanoidRootPart")
-    if myRoot and not skipSearch then
-        local myTeam=player:GetAttribute("Team")
+    if myRoot and camera and not skipSearch then
         local camLook = camera.CFrame.LookVector
         local camPos  = camera.CFrame.Position
         local SCAN_RANGE = 30
@@ -9849,9 +9861,7 @@ local function updateScanner(skipSearch)
             if p ~= player and p.Character then
                 local root = p.Character:FindFirstChild("HumanoidRootPart")
                 local hum  = p.Character:FindFirstChild("Humanoid")
-                local isTeammate = (player.Team and p.Team and player.Team == p.Team)
-                    or (myTeam~=nil and p:GetAttribute("Team")==myTeam)
-                if root and hum and hum.Health > 0 and not isTeammate then
+                if root and hum and hum.Health > 0 and not teammate(p) then
                     local dist = (root.Position - myRoot.Position).Magnitude
                     if dist <= SCAN_RANGE then
                         local toTarget = (root.Position - camPos).Unit
@@ -9881,7 +9891,7 @@ local function updateScanner(skipSearch)
             scannerLastHp=nil;scannerDisplayHp=nil;scannerIsSpinning=false;scannerRotation=0
             destroyLockVisuals()
         end
-    elseif not myRoot then
+    elseif not myRoot or not camera then
         runtime.scannerLastSeen=nil;runtime.scannerShield=nil
         currentTarget=nil
         scannerLastHp=nil;scannerDisplayHp=nil;scannerIsSpinning=false;scannerRotation=0
@@ -10303,6 +10313,10 @@ local function primeModeCleanup()
         pcall(function() primeModePlayerAddedConn:Disconnect() end)
         primeModePlayerAddedConn = nil
     end
+    if primeModePlayerRemovingConn then
+        primeModePlayerRemovingConn:Disconnect()
+        primeModePlayerRemovingConn=nil
+    end
     -- Remove billboards
     for _, b in pairs(primeModeBillboards) do pcall(function() b:Destroy() end) end
     table.clear(primeModeBillboards)
@@ -10329,7 +10343,7 @@ local function primeModeCleanup()
     pcall(runtime.syncPrimeEcho)
 end
 
-local function primeModeAddBillboard(character)
+local function primeModeAddBillboard(owner,character)
     if not isPrimeModeEnabled then return end
     if character == player.Character then return end
     local root = character:FindFirstChild("HumanoidRootPart")
@@ -10344,7 +10358,7 @@ local function primeModeAddBillboard(character)
     img.Image = "rbxthumb://type=Asset&id=12983135493&w=420&h=420"
     img.BackgroundTransparency = 1
     bb.Parent = root
-    table.insert(primeModeBillboards, bb)
+    primeModeBillboards[owner]=bb
 end
 
 local function togglePrimeMode(state)
@@ -10388,18 +10402,11 @@ local function togglePrimeMode(state)
     local dist2 = Instance.new("DistortionSoundEffect"); dist2.Level = 1; dist2.Parent = snd
     local eq2 = Instance.new("EqualizerSoundEffect"); eq2.LowGain=10; eq2.MidGain=10; eq2.HighGain=10; eq2.Parent = snd
     primeModeSound = snd
-    -- Wait for asset to load then play
-    runtime:Spawn(function()
-        local ok = pcall(function()
-            if not snd.IsLoaded then snd.Loaded:Wait() end
-        end)
-        if isPrimeModeEnabled and primeModeSound == snd then
-            pcall(function() snd:Play() end)
-        end
-    end)
+    -- Play queues playback while the asset loads. Destroying the sound cancels it.
+    pcall(function() snd:Play() end)
 
     -- Screen GUI (crosshair)
-    local pg = player:FindFirstChild("PlayerGui") or player:WaitForChild("PlayerGui")
+    local pg = gui.Parent
     primeModeScreenGui = Instance.new("ScreenGui")
     primeModeScreenGui.DisplayOrder = 999999
     primeModeScreenGui.ResetOnSpawn = false
@@ -10412,22 +10419,33 @@ local function togglePrimeMode(state)
     ch.BackgroundTransparency = 1
     ch.ZIndex = 999999
 
-    -- Billboards for existing players
-    for _, p2 in pairs(Players:GetPlayers()) do
-        if p2 ~= player and p2.Character then
-            primeModeAddBillboard(p2.Character)
+    local function forgetPlayer(other)
+        local connection=primeModeCharConns[other]
+        if connection then
+            connection:Disconnect()
+            runtime.connections[connection]=nil
+            primeModeCharConns[other]=nil
         end
-        local conn = runtime:Connect(p2.CharacterAdded, function(char)
-            task.wait(0.5); primeModeAddBillboard(char)
-        end)
-        table.insert(primeModeCharConns, conn)
+        local previous=primeModeBillboards[other]
+        if previous then previous:Destroy();primeModeBillboards[other]=nil end
     end
-    primeModePlayerAddedConn = runtime:Connect(Players.PlayerAdded, function(p2)
-        local conn = runtime:Connect(p2.CharacterAdded, function(char)
-            task.wait(0.5); primeModeAddBillboard(char)
+    local function watchPlayer(other)
+        if not isPrimeModeEnabled or other==player or primeModeCharConns[other] then return end
+        local connection
+        connection=runtime:Connect(other.CharacterAdded,function(character)
+            runtime:Delay(0.5,function()
+                if primeModeCharConns[other]~=connection or other.Character~=character then return end
+                local previous=primeModeBillboards[other]
+                if previous then previous:Destroy();primeModeBillboards[other]=nil end
+                primeModeAddBillboard(other,character)
+            end)
         end)
-        table.insert(primeModeCharConns, conn)
-    end)
+        primeModeCharConns[other]=connection
+        if other.Character then primeModeAddBillboard(other,other.Character) end
+    end
+    primeModePlayerAddedConn=runtime:Connect(Players.PlayerAdded,watchPlayer)
+    primeModePlayerRemovingConn=runtime:Connect(Players.PlayerRemoving,forgetPlayer)
+    for _,other in ipairs(Players:GetPlayers()) do watchPlayer(other) end
 
     -- Camera chaos loop
     local timePassed = 0
@@ -11894,7 +11912,12 @@ local function createVisualWindow()
             TS:Create(_sec, TweenInfo.new(runtime.disableAnimations and 0 or 0.25), {Size=UDim2.new(1,0,0,_exp and 36+_EXPANDED or 32)}):Play()
         end)
     end
-    runtime.targetScannerButton=createToggle("Target Scanner", function(st) isTargetScannerEnabled=st; isTargetInfoEnabled=st end, false, "targetScanner")
+    runtime.targetScannerButton=createToggle("Target Scanner", function(st)
+        isTargetScannerEnabled=st
+    end, isTargetScannerEnabled, "targetScanner")
+    runtime.syncScannerButton=function()
+        buttonSyncFns.targetScanner(isTargetScannerEnabled)
+    end
     createWorldColorSection()
     createPrimeModeSection()
     createToggle("Crosshair HP", function(st) toggleCrosshairHp(st) end, false, "crosshairHp")
@@ -12560,9 +12583,9 @@ pcall(function()
                 else disableStrategicEsp() end
             end
 
-            -- Ore ESP (default false if not in config)
-            do
-                local oreState = d.oreEsp == true
+            -- Partial updates must not disable an unrelated module.
+            if d.oreEsp ~= nil then
+                local oreState = d.oreEsp
                 isOreEspEnabled = oreState
                 if oreState then enableOreEsp() else disableOreEsp() end
             end
@@ -12612,14 +12635,13 @@ pcall(function()
                 else
                     pcall(destroyServerHitboxClone)
                     pcall(function() RS:UnbindFromRenderStep("AbaddonServerHitbox") end)
-                    serverHitboxRenderBound = false
+                    runtime.serverHitboxRenderBound = false
                 end
             end
 
             -- Target Scanner
             if d.targetScanner ~= nil then
                 isTargetScannerEnabled = d.targetScanner
-                isTargetInfoEnabled    = d.targetScanner
             end
 
             -- Keep the legacy button state in sync with the feature host.
@@ -12739,7 +12761,7 @@ toggleMenuWithAnimation = function(state)
         else windows={} end
     end
     local alwaysVisibleHuds = {
-        {gui = targetInfoGui, enabled = function() return isTargetInfoEnabled and isTargetScannerEnabled and currentTarget~=nil and targetInfoGui:GetAttribute("InfoVisible")==true end},
+        {gui = targetInfoGui, enabled = function() return isTargetScannerEnabled and currentTarget~=nil and targetInfoGui:GetAttribute("InfoVisible")==true end},
     }
     if state then
         toggleBlur(not runtime.workspaceUI or runtime.workspaceUI.tab~="Widgets")
@@ -12852,8 +12874,14 @@ mainLoopConnection = runtime:Connect(RS.RenderStepped, function(dt)
         local elapsed=(runtime.scanElapsed or interval)+dt
         local skip=elapsed<interval and runtime.scannerWasEnabled==true
         runtime.scanElapsed=skip and elapsed or elapsed%interval
-        local ok=pcall(updateScanner,skip)
-        if ok then runtime.scannerWasEnabled=isTargetScannerEnabled end
+        local ok,err=pcall(updateScanner,skip)
+        if ok then
+            runtime.scannerWasEnabled=isTargetScannerEnabled
+            runtime.scannerError=nil
+        elseif runtime.scannerError~=err then
+            runtime.scannerError=err
+            warn("[AbaddonHub Scanner] "..tostring(err))
+        end
         runtime:Measure("Scanner",start)
     end
     if isTargetEspEnabled and runtime.lastTargetColor~=currentThemeColor then
@@ -13072,7 +13100,7 @@ do
         style=function() return runtime:GetUIStyle() end,
         notify=function(title,message,color) showNotification(title,{{text=message,color=color or currentThemeColor}}) end,
         scannerTarget=function()
-            if not isTargetScannerEnabled or not isTargetInfoEnabled or not currentTarget then return nil end
+            if not isTargetScannerEnabled or not currentTarget then return nil end
             local character=currentTarget.Parent
             local hum=character and character:FindFirstChild("Humanoid")
             if hum and hum.Health>0 then return Players:GetPlayerFromCharacter(character) end
