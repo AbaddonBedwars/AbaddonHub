@@ -37,7 +37,8 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
-    kitEsp={type="boolean",default=false}, kitDesertPot={type="boolean",default=false},
+    kitPotDefaultsUpdated={type="boolean",default=false},
+    kitEsp={type="boolean",default=false}, kitDesertPot={type="boolean",default=true},
     tabListEnabled={type="boolean",default=false},
     tabGear={type="boolean",default=false},
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
@@ -749,10 +750,16 @@ return function(ctx, factories)
         if self.ui then self.ui:Refresh() end
     end
     function host:Collect(state)
+        state.kitPotDefaultsUpdated=true
         state.disableAnimations=ctx.runtime.disableAnimations==true
         for _,feature in pairs(self.features) do for key,value in pairs(feature.settings) do state[key]=self:Normalize(key,value) end end
     end
     function host:Apply(state)
+        -- Full legacy saves included false even when the pot option was never touched.
+        if state.kitPotDefaultsUpdated~=true and state.kitEsp~=nil and state.kitDesertPot==false then
+            state=table.clone(state)
+            state.kitDesertPot=true
+        end
         if type(state.disableAnimations)=="boolean" then self:SetAnimationsDisabled(state.disableAnimations) end
         local changes,errors={},{}
         -- Restore every setting before callbacks read other features' settings.
@@ -1721,7 +1728,53 @@ return function(ctx: any)
         scope.connections[connection]=true
         return connection
     end
+    -- Untagged world models share a single scan. Keep only matching objects between passes.
+    local worldNames={DesertPotEntity="desert_pot",desert_pot="desert_pot",tesla_trap="tesla_trap"}
+    local watches={}
+    local scanJob
+    local function scanWorld()
+        scanJob=nil
+        if not ctx.runtime.active or not next(watches) then return end
+        local found={}
+        for _,obj in ipairs(ctx.workspace:GetDescendants()) do
+            local key=worldNames[obj.Name]
+            if key and watches[key] and (obj:IsA("Model") or obj:IsA("BasePart")) then
+                local parent=obj.Parent
+                if not parent or worldNames[parent.Name]~=key then found[obj]=key end
+            end
+        end
+        for key,w in pairs(watches) do
+            for obj in pairs(w.live) do
+                if found[obj]~=key then
+                    w.live[obj]=nil
+                    ctx.runtime:Clean(function() w.remove(obj) end)
+                end
+            end
+        end
+        for obj,key in pairs(found) do
+            local w=watches[key]
+            if w and not w.live[obj] then
+                ctx.runtime:Clean(function() w.add(obj);w.live[obj]=true end)
+            end
+        end
+        if next(watches) then scanJob=ctx.runtime:Delay(10,scanWorld) end
+    end
+    function bridge:WatchWorldBlock(key,add,remove)
+        local watch={live={},add=add,remove=remove}
+        watches[key]=watch
+        if not scanJob then scanJob=ctx.runtime:Defer(scanWorld) end
+        return function()
+            if watches[key]~=watch then return end
+            watches[key]=nil
+            if not next(watches) then self:CancelJob(scanJob);scanJob=nil end
+            for obj in pairs(watch.live) do remove(obj) end
+            table.clear(watch.live)
+        end
+    end
     function bridge:Dispose()
+        self:CancelJob(scanJob)
+        scanJob=nil
+        table.clear(watches)
         if self.storeRequest then
             self:CancelJob(self.storeRequest.thread)
             self.storeRequest=nil
@@ -4651,14 +4704,25 @@ return function(ctx)
         resources:Connect(world.ChildRemoved,function(obj) if obj==folder then bind() end end)
         bind()
     end
+    local stopPots,lastNotice
+    local function updatePots()
+        if not session or not feature.settings.kitDesertPot then
+            if stopPots then stopPots();stopPots=nil end
+        elseif not stopPots then
+            local info={Tag="desert_pot",Label="Desert Pot",Icon="desert_pot"}
+            stopPots=bridge:WatchWorldBlock("desert_pot",
+                function(obj) add(obj,"world",info,"desert_pot") end,
+                function(obj) remove(obj,"desert_pot") end)
+        end
+    end
     local function clear()
         if resources then resources:Close();resources=nil end
-        for obj in pairs(records) do remove(obj) end
+        for obj,r in pairs(records) do if not r.sources.desert_pot then remove(obj) end end
         signature=nil
         active={}
     end
     local function apply(list,force)
-        local key=table.concat(list,",").."|"..tostring(feature.settings.kitDesertPot)
+        local key=table.concat(list,",")
         if not force and key==signature then return end
         clear()
         resources=host:Scope()
@@ -4666,8 +4730,8 @@ return function(ctx)
         local names,labels={},{}
         for _,id in ipairs(list) do
             local cfg=KIT_ESP_MAP[id]
-            table.insert(names,cfg and cfg.DisplayName or id)
             if cfg then
+                table.insert(names,cfg.DisplayName)
                 if cfg.WorkspaceFolder then sheep(id,cfg);table.insert(labels,cfg.FolderLabel) end
                 for _,info in ipairs(cfg.Tags or {}) do
                     watch(id,info)
@@ -4675,14 +4739,13 @@ return function(ctx)
                 end
             end
         end
-        if feature.settings.kitDesertPot then
-            watch("world",{Tag="block",FilterName="desert_pot",Label="Desert Pot",Icon="desert_pot"})
-            table.insert(labels,"Desert Pot")
-        end
         signature=key
-        if #names>0 or #labels>0 then
-            ctx.notify(#names>1 and "Kit Fusion" or "Kit Resources ESP",
-                table.concat(names," + ")..(#names>0 and " • " or "")..(#labels>0 and table.concat(labels,", ") or "No kit resources"))
+        local notice=table.concat(names," + ")
+        if notice~=lastNotice then
+            lastNotice=notice
+            if #names>0 then
+                ctx.notify(#list>1 and "Kit Fusion" or "Kit Resources ESP",notice.." • "..table.concat(labels,", "))
+            end
         end
     end
 
@@ -4728,10 +4791,11 @@ return function(ctx)
         end
         apply(kits(value),force)
     end
-    function feature:Changed() refresh(false) end
+    function feature:Changed() updatePots() end
     function feature:Start()
         if session then return end
         session=host:Scope()
+        updatePots()
         local owner=session
         session:Connect(ctx.player:GetAttributeChangedSignal("PlayingAsKits"),function() refresh(false) end)
         local env=getgenv()
@@ -4756,6 +4820,8 @@ return function(ctx)
     end
     function feature:Stop()
         if session then session:Close();session=nil end
+        updatePots()
+        lastNotice=nil
         detach()
         clear()
     end
@@ -4773,7 +4839,7 @@ local tags={
     HarvestableCrop={"pumpkin","melon","carrot","chicken_egg_block","soulvine_flower","crystalheart_flower","tearbloom_flower"},
     beehive={"beehive"},["piggy-bank"]={"pinata"},["satellite-dish"]={"satellite_dish"},
     spirit_gardener_energy={"soulvine_flower","crystalheart_flower","tearbloom_flower"},
-    block={"tesla_trap","soulvine_flower","crystalheart_flower","tearbloom_flower"},
+    block={"soulvine_flower","crystalheart_flower","tearbloom_flower"},
 }
 local function parse(value,set)
     if type(value)~="string" then return false end
@@ -4808,6 +4874,7 @@ return function(ctx,filters,draw)
     local root=host:Scope()
     local roster,groups,objects={},{},{}
     local tracker={}
+    local stopTesla
     local function drop(obj,tag)
         local rec=objects[obj]
         if not rec then return end
@@ -4849,7 +4916,7 @@ return function(ctx,filters,draw)
         local enabled={}
         local added=false
         for _,key in ipairs(keys) do
-            if filters[key]~=false and (key=="tesla_trap" or kits[owners[key]]) then
+            if filters[key]~=false and kits[owners[key]] then
                 enabled[key]=true
                 if not group or not group.enabled[key] then added=true end
             end
@@ -4920,6 +4987,13 @@ return function(ctx,filters,draw)
             retrying=true
             rt:Delay(2,function() retrying=false;schedule() end)
         end
+        if filters.tesla_trap==false then
+            if stopTesla then stopTesla();stopTesla=nil end
+        elseif not stopTesla then
+            stopTesla=ctx.bridge:WatchWorldBlock("tesla_trap",
+                function(obj) track(obj,"tesla_trap","tesla_trap") end,
+                function(obj) drop(obj,"tesla_trap") end)
+        end
         for tag,keys in pairs(tags) do updateGroup(tag,keys,kits) end
     end
     local function join(p)
@@ -4932,6 +5006,7 @@ return function(ctx,filters,draw)
     end
     function tracker:Stop()
         root:Close()
+        if stopTesla then stopTesla();stopTesla=nil end
         disconnect()
         for _,scope in pairs(roster) do scope:Close() end
         for _,g in pairs(groups) do g.scope:Close() end
