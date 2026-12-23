@@ -4171,9 +4171,10 @@ return function(ctx)
             local entry=self.gearLabels[label]
             if not entry or entry.container~=container or entry.frame.Parent~=row then
                 if entry then removeStrip(entry) end
-                local strip=box(row,"AbaddonPlayerEquipment")
+                local strip=Instance.new("Frame",row)
+                strip.Name="AbaddonPlayerEquipment"
+                strip.BorderSizePixel=0
                 strip.LayoutOrder=100
-                strip.BackgroundTransparency=1
                 local list=Instance.new("UIListLayout",strip)
                 list.FillDirection=Enum.FillDirection.Horizontal
                 list.SortOrder=Enum.SortOrder.LayoutOrder
@@ -4191,6 +4192,10 @@ return function(ctx)
                 container.ClipsDescendants=true
                 self.gearLabels[label]=entry
             end
+            -- Continue the name cell across the space reserved for equipment.
+            local background=container.BackgroundColor3 or style.background
+            entry.frame.BackgroundColor3=background
+            entry.frame.BackgroundTransparency=math.min(container.BackgroundTransparency or 0.4,0.4)
             local width=0
             for key,slot in pairs(entry.slots) do
                 local item=record[key]
@@ -4202,7 +4207,7 @@ return function(ctx)
                             or itemType:gsub("_",""):find("headhunter",1,true) and "HH" or "Bow"
                     end
                     host:Item(slot,{itemType=item.itemType,image=item.image,label=labelText},false)
-                    slot.Text.TextColor3=host:Contrast(style.background)
+                    slot.Text.TextColor3=host:Contrast(background)
                     local slotWidth=slot.Icon.Image~="" and 32 or 36
                     slot.Frame.Size=UDim2.new(0,slotWidth,0,32)
                     slot.Icon.ScaleType=Enum.ScaleType.Fit
