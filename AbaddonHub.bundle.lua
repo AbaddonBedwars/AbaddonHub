@@ -4256,16 +4256,12 @@ return function(ctx)
                 strip.Name="AbaddonPlayerEquipment"
                 strip.BorderSizePixel=0
                 strip.LayoutOrder=100
-                local list=Instance.new("UIListLayout",strip)
-                list.FillDirection=Enum.FillDirection.Horizontal
-                list.SortOrder=Enum.SortOrder.LayoutOrder
-                list.VerticalAlignment=Enum.VerticalAlignment.Center
                 local slots={}
-                for index,key in ipairs({"armor","sword","ranged"}) do
+                for index,key in ipairs({"sword","armor","ranged"}) do
                     local slot=host:Slot(strip,32)
                     slot.Frame.Name=key
-                    slot.Frame.LayoutOrder=index
-                    slot.Frame.Size=UDim2.new(0,20,0,20)
+                    slot.Frame.Position=UDim2.new(0,3+(index-1)*32,0.5,-16)
+                    slot.Icon.ImageTransparency=0.12
                     slots[key]=slot
                 end
                 entry={frame=strip,slots=slots,container=container,
@@ -4276,8 +4272,8 @@ return function(ctx)
             -- Continue the name cell across the space reserved for equipment.
             local background=container.BackgroundColor3 or style.background
             entry.frame.BackgroundColor3=background
-            entry.frame.BackgroundTransparency=math.min(container.BackgroundTransparency or 0.4,0.4)
-            local width=0
+            entry.frame.BackgroundTransparency=math.min(container.BackgroundTransparency or 0.4,0.28)
+            local width=3*32+6
             for key,slot in pairs(entry.slots) do
                 local item=record[key]
                 if item then
@@ -4289,19 +4285,16 @@ return function(ctx)
                     end
                     host:Item(slot,{itemType=item.itemType,image=item.image,label=labelText},false)
                     slot.Text.TextColor3=host:Contrast(background)
-                    local slotWidth=slot.Icon.Image~="" and 32 or 36
-                    slot.Frame.Size=UDim2.new(0,slotWidth,0,32)
                     slot.Icon.ScaleType=Enum.ScaleType.Fit
                     slot.Text.TextWrapped=false
                     slot.Text.TextTruncate=Enum.TextTruncate.AtEnd
                     slot.Frame.BackgroundTransparency=1
-                    width+=slotWidth
                 end
                 slot.Frame.Visible=item~=nil
             end
             local size=entry.originalSize
-            container.Size=UDim2.new(size.X.Scale,size.X.Offset-width-6,size.Y.Scale,size.Y.Offset)
-            entry.frame.Size=UDim2.new(0,width+6,1,0)
+            container.Size=UDim2.new(size.X.Scale,size.X.Offset-width,size.Y.Scale,size.Y.Offset)
+            entry.frame.Size=UDim2.new(0,width,1,0)
             seen[label]=true
         end
         for label,entry in pairs(self.gearLabels) do
@@ -4469,10 +4462,6 @@ return function(ctx)
         if self.friends then self.friends:Layout() end
         if self.stats then self.stats:Center() end
         local size=self.root and self.root.AbsoluteSize
-        if self.general then
-            self.general.Position=ctx.menuCenter(self.general)
-            self.general.Size=UDim2.new(0,math.clamp(size and size.X-32 or 460,260,460),0,190)
-        end
         if self.tabs then self.tabs.Size=UDim2.new(0,size and math.min(798,math.max(280,size.X-16)) or 798,0,40) end
     end
     function ui:Start()
@@ -4500,8 +4489,22 @@ return function(ctx)
         self.custom=host.factories.CustomTab(ctx)
         host:Register("CustomTab",self.custom)
         self.custom:Mount(self)
+        local settings=Instance.new("Frame",root)
+        settings.Name="SettingsSource"
+        settings.Visible=false
+        local toggle=Instance.new("TextButton",settings)
+        toggle.Name="DisableAnimations"
+        toggle.Text="Disable UI animations"
+        toggle.Size=UDim2.new(1,0,0,32)
+        toggle:SetAttribute("ControlRowHeight",32)
+        toggle:SetAttribute("ControlTextSize",13)
+        host.controls:Choice(toggle,"check",function() return ctx.runtime.disableAnimations==true end)
+        self.scope:Connect(toggle.MouseButton1Click,function()
+            host:SetAnimationsDisabled(not ctx.runtime.disableAnimations)
+            host.controls:Paint(host.controls.records[toggle])
+        end)
         if ctx.menuSections then
-            self.main=host.factories.MainMenu(ctx);ctx.runtime.mainMenu=self.main;self.main:Start()
+            self.main=host.factories.MainMenu(ctx);ctx.runtime.mainMenu=self.main;self.main:Start(settings)
         end
         if ctx.configEditor and ctx.themeEditor then self.pages=host.factories.SettingsPages(ctx);self.pages:Start() end
         local tabs=Instance.new("Frame",root);tabs.Name="Tabs";tabs.AnchorPoint=Vector2.new(0.5,0);tabs.Position=UDim2.new(0.5,0,0,8)
@@ -4509,8 +4512,8 @@ return function(ctx)
         Instance.new("UICorner",tabs).CornerRadius=UDim.new(0,12);self.tabs=tabs
         self.tabButtons={};self.lines={}
         self.tabEdge=Instance.new("UIStroke",tabs);self.tabEdge.Transparency=0.8
-        local widths={0.11,0.14,0.18,0.14,0.14,0.14,0.15};local left=0
-        for index,name in ipairs({"Main","Widgets","Player Stats","Friends","Configs","Themes","General"}) do
+        local widths={0.13,0.17,0.21,0.16,0.17,0.16};local left=0
+        for index,name in ipairs({"Main","Widgets","Player Stats","Friends","Configs","Themes"}) do
             local button=Instance.new("TextButton",tabs);button.Text=name
             button.Size=UDim2.new(widths[index],-6,0,30);button.Position=UDim2.new(left,3,0,5);left=left+widths[index]
             button.Font=Enum.Font.GothamBold;button.TextSize=13;button.BorderSizePixel=0;button.AutoButtonColor=false;button.ZIndex=21
@@ -4521,22 +4524,6 @@ return function(ctx)
             line.Position=UDim2.new(0.18,0,1,2);line.Size=UDim2.new(0.64,0,0,3)
             Instance.new("UICorner",line).CornerRadius=UDim.new(1,0);self.lines[name]=line
         end
-        local general=Instance.new("Frame",root);general.Name="General";general.BorderSizePixel=0
-        general.AnchorPoint=Vector2.new(0.5,0.5);general.Visible=false
-        Instance.new("UICorner",general).CornerRadius=UDim.new(0,12)
-        self.general=general
-        self.heading=host:Text(general,"Heading","General",UDim2.new(1,-40,0,32),UDim2.new(0,20,0,12),19)
-        self.heading.TextXAlignment=Enum.TextXAlignment.Left
-        local button=Instance.new("TextButton",general);button.Name="DisableAnimations";button.Text="Disable UI animations"
-        button.Position=UDim2.new(0,18,0,60);button.Size=UDim2.new(1,-36,0,46)
-        button:SetAttribute("ControlRowHeight",46);button:SetAttribute("ControlTextSize",15)
-        host.controls:Choice(button,"check",function() return ctx.runtime.disableAnimations==true end)
-        self.scope:Connect(button.MouseButton1Click,function()
-            host:SetAnimationsDisabled(not ctx.runtime.disableAnimations)
-            host.controls:Paint(host.controls.records[button])
-        end)
-        self.badgeHelp=host:Text(general,"BadgeHelp","Automatic badge sharing sends hashed player and server IDs to Cloudflare. Your badge can remain visible for 90s after leaving.",UDim2.new(1,-42,0,72),UDim2.new(0,21,0,110),12)
-        self.badgeHelp.TextWrapped=true;self.badgeHelp.TextXAlignment=Enum.TextXAlignment.Left
         self.guides={}
         for _,axis in ipairs({"X","Y"}) do
             local guide=Instance.new("Frame",editor);guide.Name="Guide"..axis;guide.BorderSizePixel=0;guide.ZIndex=15;guide.Visible=false
@@ -4603,7 +4590,7 @@ return function(ctx)
         if not self.tabButtons[tab] or (self.tabReady and self.tab==tab) then return end
         self.tabReady=true
         if ctx.runtime.controls then ctx.runtime.controls:CancelCapture() end
-        self:EndOriginals();self.tab=tab;self.general.Visible=tab=="General"
+        self:EndOriginals();self.tab=tab
         self:LayoutMain()
         ctx.showMain(self.menuOpen and tab=="Main",self.menuOpen and tab~="Widgets",self.menuOpen and tab=="Configs",self.menuOpen and tab=="Themes")
         self.stats:SetOpen(self.menuOpen and tab=="Player Stats")
@@ -4762,8 +4749,6 @@ return function(ctx)
     end
     function ui:Theme()
         local style=ctx.style();local color=host:Contrast(style.background)
-        self.general.BackgroundColor3=style.background;self.general.BackgroundTransparency=math.min(0.08,style.transparency or 0)
-        self.heading.TextColor3=color;self.badgeHelp.TextColor3=color
         self.tabs.BackgroundColor3=style.background;self.tabs.BackgroundTransparency=style.transparency*0.45
         self.tabEdge.Color=color
         for _,proxy in pairs(self.proxies) do proxy.edge.Color=style.accent end
@@ -5156,11 +5141,11 @@ return function(ctx)
     function menu:Layout()
         self.window:Layout()
         self.width=self.window.width;self.height=self.window.height;self.sidebar=self.window.sidebarWidth
-        local buttonHeight=math.min(48,math.floor((self.height-104)/3))
+        local buttonHeight=math.min(48,math.floor((self.height-116)/4))
         if self.footer then
             self.footer.Position=UDim2.new(0,14,1,-14-buttonHeight);self.footer.Size=UDim2.new(0,self.sidebar-28,0,buttonHeight)
         end
-        for index,name in ipairs({"Visuals","Autokit"}) do
+        for index,name in ipairs({"Visuals","Autokit","Settings"}) do
             local item=self.views[name]
             item.button.Position=UDim2.new(0,14,0,66+(index-1)*(buttonHeight+12))
             item.button.Size=UDim2.new(0,self.sidebar-28,0,buttonHeight)
@@ -5190,7 +5175,7 @@ return function(ctx)
             view.scroll.ScrollBarImageColor3=style.accent
         end
     end
-    function menu:Start()
+    function menu:Start(settings)
         self.scope=host:Scope()
         self.window=host.factories.MenuWindow(ctx,{name="Main_Menu",title="Main",subtitle="Visuals"});self.window:Start()
         local frame=self.window.frame;self.frame=frame;self.title=self.window.title
@@ -5201,7 +5186,8 @@ return function(ctx)
             footer.Parent=frame;footer.Visible=true;footer.TextSize=16
         end
         local sources=ctx.menuSections()
-        for _,name in ipairs({"Visuals","Autokit"}) do
+        sources.Settings=settings or sources.Settings
+        for _,name in ipairs({"Visuals","Autokit","Settings"}) do
             local button=Instance.new("TextButton",frame);button.Name=name.."Category";button.Text="   "..name;button.TextXAlignment=Enum.TextXAlignment.Left
             button.Font=Enum.Font.GothamBold;button.TextSize=16;button.AutoButtonColor=false;button.BorderSizePixel=0
             Instance.new("UICorner",button).CornerRadius=UDim.new(0,8)
