@@ -2801,7 +2801,8 @@ return function(ctx,spec)
             slot.Amount.TextScaled=false;slot.Amount.TextSize=10
             slot.Frame.Size=UDim2.new(0,36,0,46)
             billboard.Size=UDim2.new(0,36,0,46)
-            self.records[object]={billboard=billboard,slot=slot}
+            self.serial=(self.serial or 0)+1
+            self.records[object]={billboard=billboard,slot=slot,order=self.serial}
             return
         end
         local label=Instance.new("TextLabel")
@@ -2831,34 +2832,19 @@ return function(ctx,spec)
         local style=ctx.style()
         local textSize=14
         local color=ctx.host:Contrast(style.background)
+        if spec.updateItems then return spec.updateItems(self,style,color) end
         for object,record in pairs(self.records) do
             if not object.Parent then self:Remove(object);continue end
             local part=bridge:Part(object)
             local position=part and part.Position
             local name=spec.kind=="crop" and self:Name(object) or ""
             local visible=part~=nil and position~=nil
-            if spec.kind=="item" and position and position.Y<=-200 then visible=false end
             local billboard=record.billboard
             if not visible then
                 if billboard.Enabled then billboard.Enabled=false end
                 continue
             end
             if billboard.Adornee~=part then billboard.Adornee=part end
-            if spec.kind=="item" then
-                local itemType=object:GetAttribute("ItemType") or object:GetAttribute("itemType") or object.Name
-                local image=bridge:ItemImage(itemType)
-                local amount=object:GetAttribute("Amount") or object:GetAttribute("amount") or 1
-                amount=finite(amount) and math.max(0,math.floor(amount)) or 1
-                local enabled=amount>0 and type(image)=="string" and image~=""
-                if billboard.Enabled~=enabled then billboard.Enabled=enabled end
-                if record.amount==amount and record.image==image and record.background==style.background then continue end
-                record.amount,record.image,record.background=amount,image,style.background
-                record.slot.Icon.Image=image or ""
-                record.slot.Amount.Text=tostring(amount);record.slot.Amount.TextColor3=color
-                record.slot.Amount.TextSize=#record.slot.Amount.Text>5 and 8 or 10
-                record.slot.Frame.BackgroundColor3=style.background;record.slot.Frame.BackgroundTransparency=0.5
-                continue
-            end
             local text=name
             if spec.kind=="hive" then
                 local level=object:GetAttribute("Level")
@@ -2897,8 +2883,89 @@ return function(ctx)
 end
     end)()
     factories.ItemESP = (function()
+-- Nearby drops share an anchor and a centered row. Keep each slot owned by its original billboard.
 return function(ctx)
-    return ctx.host.factories.TaggedESP(ctx,{name="ItemESP",prefix="item",kind="item",tag="ItemDrop"})
+    local radius,step=3,40
+    local function groupFor(grid,pos,part)
+        local x,z=math.floor(pos.X/radius),math.floor(pos.Z/radius)
+        local best,distance=nil,radius*radius
+        for i=x-1,x+1 do
+            local column=grid[i]
+            if column then
+                for j=z-1,z+1 do
+                    local bucket=column[j]
+                    if bucket then
+                        for _,group in ipairs(bucket) do
+                            local d=pos-group.position
+                            local squared=d.X*d.X+d.Y*d.Y+d.Z*d.Z
+                            if squared<=distance and math.abs(d.Y)<=1.5 then
+                                best,distance=group,squared
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if best then return best end
+        local group={position=pos,anchor=part,types={},slots={}}
+        grid[x]=grid[x] or {}
+        grid[x][z]=grid[x][z] or {}
+        table.insert(grid[x][z],group)
+        return group
+    end
+
+    local function updateItems(feature,style,color)
+        local drops,grid,groups={},{},{}
+        for obj,r in pairs(feature.records) do
+            if not obj.Parent then feature:Remove(obj);continue end
+            local part=ctx.bridge:Part(obj)
+            local pos=part and part.Position
+            local amount=obj:GetAttribute("Amount") or obj:GetAttribute("amount") or 1
+            if type(amount)~="number" or amount~=amount or math.abs(amount)==math.huge then amount=1 end
+            local key=obj:GetAttribute("ItemType") or obj:GetAttribute("itemType") or obj.Name
+            local image=pos and pos.Y>-200 and amount>=1 and type(key)=="string" and ctx.bridge:ItemImage(key)
+            if type(image)~="string" or image=="" then
+                if r.billboard.Enabled then r.billboard.Enabled=false end
+                continue
+            end
+            table.insert(drops,{record=r,part=part,pos=pos,key=key,image=image,total=math.floor(amount)})
+        end
+        -- Stable order avoids moving a row between anchors as the records table changes.
+        table.sort(drops,function(a,b) return a.record.order<b.record.order end)
+        for _,drop in ipairs(drops) do
+            local group=groupFor(grid,drop.pos,drop.part)
+            local first=group.types[drop.key]
+            if first then
+                first.total+=drop.total
+                if drop.record.billboard.Enabled then drop.record.billboard.Enabled=false end
+            else
+                if #group.slots==0 then table.insert(groups,group) end
+                group.types[drop.key]=drop
+                table.insert(group.slots,drop)
+            end
+        end
+        for _,group in ipairs(groups) do
+            local count=#group.slots
+            for index,drop in ipairs(group.slots) do
+                local r=drop.record
+                local gui,slot=r.billboard,r.slot
+                if gui.Adornee~=group.anchor then gui.Adornee=group.anchor end
+                if r.count~=count or r.index~=index then
+                    gui.Size=UDim2.new(0,36+(count-1)*step,0,46)
+                    slot.Frame.Position=UDim2.new(0,(index-1)*step,0,0)
+                    r.count,r.index=count,index
+                end
+                if not gui.Enabled then gui.Enabled=true end
+                if r.amount==drop.total and r.image==drop.image and r.background==style.background then continue end
+                r.amount,r.image,r.background=drop.total,drop.image,style.background
+                slot.Icon.Image=drop.image
+                slot.Amount.Text=tostring(drop.total);slot.Amount.TextColor3=color
+                slot.Amount.TextSize=#slot.Amount.Text>5 and 8 or 10
+                slot.Frame.BackgroundColor3=style.background;slot.Frame.BackgroundTransparency=0.5
+            end
+        end
+    end
+    return ctx.host.factories.TaggedESP(ctx,{name="ItemESP",prefix="item",kind="item",tag="ItemDrop",updateItems=updateItems})
 end
     end)()
     factories.ProjectileTracers = (function()
