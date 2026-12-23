@@ -72,6 +72,8 @@ return {
     hiveEnabled={type="boolean",default=false},
     cropEnabled={type="boolean",default=false},
     itemEnabled={type="boolean",default=false},
+    itemPots={type="boolean",default=false},itemTraps={type="boolean",default=false},
+    itemTesla={type="boolean",default=true},itemYourTraps={type="boolean",default=true},
     espInfoName={type="boolean",default=true}, espInfoHand={type="boolean",default=true},
     espInfoArmor={type="boolean",default=true}, espInfoKit={type="boolean",default=true},
     espInfoRank={type="boolean",default=true}, espInfoEnchant={type="boolean",default=true},
@@ -1728,60 +1730,58 @@ return function(ctx: any)
         scope.connections[connection]=true
         return connection
     end
-    -- Untagged world models share a single scan. Keep only matching objects between passes.
-    local worldNames={melon="melon",DesertPotEntity="desert_pot",desert_pot="desert_pot",tesla_trap="tesla_trap"}
-    local watches={}
-    local scanJob
-    local function scanWorld()
-        scanJob=nil
-        if not ctx.runtime.active or not next(watches) then return end
-        local found={}
-        for _,obj in ipairs(ctx.workspace:GetDescendants()) do
-            local key=worldNames[obj.Name]
-            if key and watches[key] and (obj:IsA("Model") or obj:IsA("BasePart")) then
-                local parent=obj.Parent
-                local nested=parent and worldNames[parent.Name]==key
-                if key=="melon" then
-                    while parent and parent~=ctx.workspace and not nested do
-                        nested=parent.Name=="melon" or parent.Name:lower():match("^stage_?%d+")
-                        parent=parent.Parent
-                    end
-                end
-                if not nested then found[obj]=key end
-            end
-        end
-        for key,w in pairs(watches) do
-            for obj in pairs(w.live) do
-                if found[obj]~=key then
-                    w.live[obj]=nil
-                    ctx.runtime:Clean(function() w.remove(obj) end)
-                end
-            end
-        end
-        for obj,key in pairs(found) do
-            local w=watches[key]
-            if w and not w.live[obj] then
-                ctx.runtime:Clean(function() w.add(obj);w.live[obj]=true end)
-            end
-        end
-        if next(watches) then scanJob=ctx.runtime:Delay(10,scanWorld) end
+    -- One block index for the native overlays and optional Item ESP slots.
+    local legacy,itemSlots,active,tracked={},{},{},{}
+    local blockScope
+    local function placed(part)
+        if tracked[part] then return end
+        local watch=active[part.Name]
+        if not watch then return end
+        if not part:IsA("BasePart") and not (watch.crop and part:IsA("Model")) then return end
+        tracked[part]=watch
+        watch.add(part)
     end
-    function bridge:WatchWorldBlock(key,add,remove)
-        local watch={live={},add=add,remove=remove}
-        watches[key]=watch
-        if not scanJob then scanJob=ctx.runtime:Defer(scanWorld) end
+    local function removed(part)
+        local watch=tracked[part]
+        if watch then tracked[part]=nil;watch.remove(part) end
+    end
+    local function rebuild(key)
+        local previous=active[key]
+        active[key]=itemSlots[key] or legacy[key]
+        if previous==active[key] then return end
+        local needed=active.desert_pot or active.tesla_trap
+        if not needed and blockScope then blockScope:Close();blockScope=nil end
+        for part,watch in pairs(tracked) do
+            if not needed or watch==previous then removed(part) end
+        end
+        if not needed then return end
+        local initial=not blockScope
+        if initial then
+            blockScope=ctx.host:Scope()
+            blockScope:Connect(ctx.CollectionService:GetInstanceAddedSignal("block"),placed)
+            blockScope:Connect(ctx.CollectionService:GetInstanceRemovedSignal("block"),removed)
+        end
+        if initial or active[key] then
+            for _,part in ipairs(ctx.CollectionService:GetTagged("block")) do
+                if initial or part.Name==key then placed(part) end
+            end
+        end
+    end
+    function bridge:WatchWorldBlock(key,add,remove,useItemSlot)
+        local registry=useItemSlot and itemSlots or legacy
+        local watch={add=add,remove=remove,crop=key~="desert_pot" and key~="tesla_trap"}
+        registry[key]=watch
+        rebuild(key)
         return function()
-            if watches[key]~=watch then return end
-            watches[key]=nil
-            if not next(watches) then self:CancelJob(scanJob);scanJob=nil end
-            for obj in pairs(watch.live) do remove(obj) end
-            table.clear(watch.live)
+            if registry[key]~=watch then return end
+            registry[key]=nil
+            rebuild(key)
         end
     end
     function bridge:Dispose()
-        self:CancelJob(scanJob)
-        scanJob=nil
-        table.clear(watches)
+        if blockScope then blockScope:Close();blockScope=nil end
+        for part in pairs(tracked) do removed(part) end
+        table.clear(active);table.clear(legacy);table.clear(itemSlots)
         if self.storeRequest then
             self:CancelJob(self.storeRequest.thread)
             self.storeRequest=nil
@@ -2789,6 +2789,13 @@ return function(ctx,spec)
     end
     function feature:Add(object)
         if self.records[object] then return end
+        if spec.kind=="item" and self.pool and #self.pool>0 then
+            local r=table.remove(self.pool)
+            self.serial+=1
+            r.order=self.serial
+            self.records[object]=r
+            return
+        end
         local billboard=Instance.new("BillboardGui",self.folder)
         billboard.Name=spec.name;billboard.AlwaysOnTop=true;billboard.Enabled=false
         billboard.StudsOffsetWorldSpace=Vector3.new(0,1,0)
@@ -2814,11 +2821,17 @@ return function(ctx,spec)
     end
     function feature:Remove(object)
         local record=self.records[object]
-        if record then record.billboard:Destroy();self.records[object]=nil end
+        if not record then return end
+        self.records[object]=nil
+        if self.pool and #self.pool<32 then
+            record.billboard.Enabled=false;record.billboard.Adornee=nil
+            table.insert(self.pool,record)
+        else record.billboard:Destroy() end
     end
     function feature:Start()
         if self.scope then return end
         self.scope=ctx.host:Scope();self.records={}
+        if spec.kind=="item" then self.pool={} end
         self.folder=self.scope:Own(Instance.new("Folder",ctx.gui));self.folder.Name="Abaddon_"..spec.name
         bridge:Discover()
         for _,object in ipairs(ctx.CollectionService:GetTagged(spec.tag)) do self:Add(object) end
@@ -2828,7 +2841,7 @@ return function(ctx,spec)
     end
     function feature:Theme() if self.scope then self:Update() end end
     function feature:Update()
-        if not self.scope then return end
+        if not self.scope or (spec.kind=="item" and not next(self.records)) then return end
         local style=ctx.style()
         local textSize=14
         local color=ctx.host:Contrast(style.background)
@@ -2867,7 +2880,7 @@ return function(ctx,spec)
     end
     function feature:Stop()
         if self.scope then self.scope:Close();self.scope=nil end
-        self.records={};self.folder=nil
+        self.records={};self.folder=nil;self.pool=nil
     end
     return feature
 end
@@ -2958,14 +2971,161 @@ return function(ctx)
                 if not gui.Enabled then gui.Enabled=true end
                 if r.amount==drop.total and r.image==drop.image and r.background==style.background then continue end
                 r.amount,r.image,r.background=drop.total,drop.image,style.background
-                slot.Icon.Image=drop.image
-                slot.Amount.Text=tostring(drop.total);slot.Amount.TextColor3=color
-                slot.Amount.TextSize=#slot.Amount.Text>5 and 8 or 10
-                slot.Frame.BackgroundColor3=style.background;slot.Frame.BackgroundTransparency=0.5
+                if slot.Icon.Image~=drop.image then slot.Icon.Image=drop.image end
+                local amount=tostring(drop.total)
+                if slot.Amount.Text~=amount then
+                    slot.Amount.Text=amount
+                    local size=#amount>5 and 8 or 10
+                    if slot.Amount.TextSize~=size then slot.Amount.TextSize=size end
+                end
+                if slot.Amount.TextColor3~=color then slot.Amount.TextColor3=color end
+                if slot.Frame.BackgroundColor3~=style.background then slot.Frame.BackgroundColor3=style.background end
+                if slot.Frame.BackgroundTransparency~=0.5 then slot.Frame.BackgroundTransparency=0.5 end
             end
         end
     end
-    return ctx.host.factories.TaggedESP(ctx,{name="ItemESP",prefix="item",kind="item",tag="ItemDrop",updateItems=updateItems})
+    local feature=ctx.host.factories.TaggedESP(ctx,{name="ItemESP",prefix="item",kind="item",tag="ItemDrop",updateItems=updateItems})
+    feature.options={{"itemEnabled","Enabled"},{"itemPots","Pots"},{"itemTraps","Traps"},
+        {"itemTesla","Tesla Trap"},{"itemYourTraps","Your traps"}}
+    function feature:VisibleSetting(key)
+        if key=="itemTesla" or key=="itemYourTraps" then return self.settings.itemTraps end
+        return true
+    end
+    local start,stop=feature.Start,feature.Stop
+    local records,subscriptions,free={},{},{Pot={},Tesla={}}
+    local names={desert_pot="Pot",tesla_trap="Tesla"}
+    local version,lastVersion=0,-1
+    local lastFrame,lastViewport,lastFov
+    local renderScope
+    local function release(r)
+        if not r.gui then return end
+        local pool=free[r.label]
+        r.gui.Enabled=false;r.gui.Adornee=nil
+        if #pool<16 then table.insert(pool,r.gui) else r.gui:Destroy() end
+        r.gui=nil
+    end
+    local function acquire(r)
+        local gui=table.remove(free[r.label])
+        if not gui then
+            gui=Instance.new("BillboardGui",feature.folder)
+            gui.Name=r.label;gui.AlwaysOnTop=true;gui.Enabled=false
+            local image=r.label=="Pot" and (ctx.kitIcons or {}).desert_pot
+            gui.Size=UDim2.new(0,image and 36 or 52,0,image and 36 or 24)
+            local label=Instance.new(image and "ImageLabel" or "TextLabel",gui)
+            label.Size=UDim2.new(1,0,1,0);label.BorderSizePixel=0
+            label.BackgroundColor3=Color3.fromRGB(20,20,20);label.BackgroundTransparency=0.45
+            if image then label.Image=image else
+                label.Text=r.label;label.TextColor3=Color3.new(1,1,1);label.TextSize=13
+                label.Font=Enum.Font.GothamBold
+            end
+            Instance.new("UICorner",label).CornerRadius=UDim.new(0,5)
+        end
+        gui.StudsOffsetWorldSpace=r.offset
+        gui.Adornee=r.part;gui.Enabled=true
+        r.gui=gui
+    end
+    local function render()
+        if not next(records) then return end
+        local camera=ctx.camera()
+        if not camera then
+            if lastFrame then
+                for _,r in pairs(records) do release(r) end
+                lastFrame=nil
+            end
+            return
+        end
+        local frame,viewport,fov=camera.CFrame,camera.ViewportSize,camera.FieldOfView
+        local moved=frame~=lastFrame or viewport~=lastViewport or fov~=lastFov
+        if not moved and version==lastVersion then return end
+        lastFrame,lastViewport,lastFov,lastVersion=frame,viewport,fov,version
+        for _,r in pairs(records) do
+            -- Native billboards handle distance scaling. No distance-dependent text or size.
+            if not moved and not r.dirty then continue end
+            r.dirty=false
+            local visible=r.inWorld and r.pos.Y>-200 and (not r.mine or feature.settings.itemYourTraps)
+            if visible and viewport then
+                local p=camera:WorldToViewportPoint(r.point)
+                visible=p.Z>0.1 and p.X>=-64 and p.Y>=-64 and p.X<=viewport.X+64 and p.Y<=viewport.Y+64
+            end
+            if visible then
+                if not r.gui then acquire(r) end
+            elseif r.gui then release(r) end
+        end
+    end
+    local function dirty(r)
+        r.dirty=true;version+=1
+    end
+    local function owner(r)
+        local id=tonumber(r.part:GetAttribute("PlacedByUserId") or r.part:GetAttribute("OwnerUserId"))
+        local player=id and ctx.Players:GetPlayerByUserId(id)
+        r.mine=id==ctx.player.UserId or (player and ctx.bridge:SameTeam(player,ctx.player)) or false
+        dirty(r)
+    end
+    local function placed(part)
+        if records[part] then return end
+        local scope=ctx.host:Scope()
+        local offset=Vector3.new(0,part.Size.Y*0.5+1,0)
+        local r={scope=scope,part=part,label=names[part.Name],pos=part.Position,offset=offset}
+        r.point=r.pos+offset
+        records[part]=r
+        local function ancestry()
+            local map=ctx.workspace:FindFirstChild("Map")
+            local blocks=map and map:FindFirstChild("Blocks")
+            r.inWorld=part:IsDescendantOf(ctx.workspace) and (not blocks or part.Parent==blocks)
+            dirty(r)
+            if not r.inWorld then release(r) end
+        end
+        scope:Connect(part.AncestryChanged,ancestry)
+        ancestry()
+        if r.label=="Tesla" then
+            owner(r)
+            for _,key in ipairs({"PlacedByUserId","OwnerUserId"}) do
+                scope:Connect(part:GetAttributeChangedSignal(key),function() owner(r) end)
+            end
+        end
+    end
+    local function removed(part)
+        local r=records[part]
+        if not r then return end
+        r.scope:Close();release(r);records[part]=nil
+    end
+    function feature:Changed()
+        if not self.scope then return end
+        local enabled={desert_pot=self.settings.itemPots,tesla_trap=self.settings.itemTraps and self.settings.itemTesla}
+        for key,on in pairs(enabled) do
+            if on and not subscriptions[key] then
+                subscriptions[key]=ctx.bridge:WatchWorldBlock(key,placed,removed,true)
+            elseif not on and subscriptions[key] then
+                subscriptions[key]();subscriptions[key]=nil
+            end
+        end
+        if not next(subscriptions) then
+            if renderScope then renderScope:Close();renderScope=nil end
+            return
+        end
+        if not renderScope then
+            renderScope=ctx.host:Scope()
+            renderScope:Connect(ctx.RunService.PreRender or ctx.RunService.RenderStepped,render)
+            renderScope:Connect(ctx.player:GetAttributeChangedSignal("Team"),function()
+                for _,r in pairs(records) do if r.label=="Tesla" then owner(r) end end
+            end)
+        end
+        for _,r in pairs(records) do dirty(r) end
+        render()
+    end
+    function feature:Start()
+        if self.scope then return end
+        start(self);self:Changed()
+    end
+    function feature:Stop()
+        if renderScope then renderScope:Close();renderScope=nil end
+        for _,off in pairs(subscriptions) do off() end
+        table.clear(subscriptions)
+        table.clear(free.Pot);table.clear(free.Tesla)
+        lastFrame,lastViewport,lastFov=nil,nil,nil
+        stop(self)
+    end
+    return feature
 end
     end)()
     factories.ProjectileTracers = (function()
@@ -4961,7 +5121,7 @@ local tags={
     HarvestableCrop={"pumpkin","melon","carrot","chicken_egg_block","soulvine_flower","crystalheart_flower","tearbloom_flower"},
     beehive={"beehive"},["piggy-bank"]={"pinata"},["satellite-dish"]={"satellite_dish"},
     spirit_gardener_energy={"soulvine_flower","crystalheart_flower","tearbloom_flower"},
-    block={"soulvine_flower","crystalheart_flower","tearbloom_flower"},
+
 }
 local function parse(value,set)
     if type(value)~="string" then return false end
@@ -4996,7 +5156,7 @@ return function(ctx,filters,draw)
     local root=host:Scope()
     local roster,groups,objects={},{},{}
     local tracker={}
-    local stopTesla,stopMelons
+    local blockStops={}
     local function drop(obj,tag)
         local rec=objects[obj]
         if not rec then return end
@@ -5124,19 +5284,15 @@ return function(ctx,filters,draw)
             retrying=true
             rt:Delay(2,function() retrying=false;schedule() end)
         end
-        if not kits.farmer_cletus or filters.melon==false then
-            if stopMelons then stopMelons();stopMelons=nil end
-        elseif not stopMelons then
-            stopMelons=ctx.bridge:WatchWorldBlock("melon",
-                function(obj) track(obj,"worldMelon","melon") end,
-                function(obj) drop(obj,"worldMelon") end)
-        end
-        if filters.tesla_trap==false then
-            if stopTesla then stopTesla();stopTesla=nil end
-        elseif not stopTesla then
-            stopTesla=ctx.bridge:WatchWorldBlock("tesla_trap",
-                function(obj) track(obj,"tesla_trap","tesla_trap") end,
-                function(obj) drop(obj,"tesla_trap") end)
+        for _,key in ipairs({"tesla_trap","melon","soulvine_flower","crystalheart_flower","tearbloom_flower"}) do
+            local enabled=filters[key]~=false and (key=="tesla_trap" or kits[owners[key]])
+            if enabled and not blockStops[key] then
+                blockStops[key]=ctx.bridge:WatchWorldBlock(key,
+                    function(obj) track(obj,"block",key) end,
+                    function(obj) drop(obj,"block") end)
+            elseif not enabled and blockStops[key] then
+                blockStops[key]();blockStops[key]=nil
+            end
         end
         for tag,keys in pairs(tags) do updateGroup(tag,keys,kits) end
     end
@@ -5150,8 +5306,8 @@ return function(ctx,filters,draw)
     end
     function tracker:Stop()
         root:Close()
-        if stopMelons then stopMelons();stopMelons=nil end
-        if stopTesla then stopTesla();stopTesla=nil end
+        for _,stop in pairs(blockStops) do stop() end
+        table.clear(blockStops)
         disconnect()
         for _,scope in pairs(roster) do scope:Close() end
         for _,g in pairs(groups) do g.scope:Close() end
