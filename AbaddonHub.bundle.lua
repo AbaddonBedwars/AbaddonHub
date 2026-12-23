@@ -37,6 +37,7 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
+    kitEsp={type="boolean",default=false}, kitDesertPot={type="boolean",default=false},
     tabListEnabled={type="boolean",default=false},
     tabGear={type="boolean",default=false},
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
@@ -806,7 +807,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish"}) do
         host:Register(name,factories[name](ctx))
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
@@ -968,6 +969,9 @@ return function(ctx: any)
                 self.moduleErrors.Store=ok and "ClientStore unavailable" or tostring(value)
             end
         end)
+    end
+    function bridge:KitStore()
+        return clientStore(self.modules.Store) or clientStore(self:Source().Store) or clientStore(self:Source().ClientStore)
     end
     function bridge:MatchGame()
         local function read(store)
@@ -4442,6 +4446,322 @@ return function(ctx)
     return tab
 end
     end)()
+    factories.KitResources = (function()
+local KIT_ESP_MAP = {
+	alchemist = {
+		DisplayName = "Alchemist",
+		Tags = {
+			{ Tag = "alchemist_ingedients", Label = "Alchemist Ingredient", Icon = "wild_flower" },
+		},
+	},
+	beekeeper = {
+		DisplayName = "Beekeeper Beatrix",
+		Tags = {
+			{ Tag = "bee", Label = "Bee", Icon = "bee" },
+			{ Tag = "beehive", Label = "Beehive", Icon = "beehive" },
+		},
+	},
+	bigman = {
+		DisplayName = "Eldertree",
+		Tags = {
+			{ Tag = "treeOrb", Label = "Tree Orb", Icon = "natures_essence_1" },
+		},
+	},
+	star_collector = {
+		DisplayName = "Star Collector",
+		Tags = {
+			{ Tag = "stars", Label = "Star", Icon = "crit_star" },
+		},
+	},
+	spirit_gardener = {
+		DisplayName = "Spirit Gardener (Grove)",
+		Tags = {
+			{ Tag = "spirit_gardener_energy", Label = "Spirit Energy", Icon = "rbxassetid://77085257111781" },
+		},
+	},
+	-- Bonus kits supported by CatVape b73ce6f KitESP:
+	black_market_trader = {
+		DisplayName = "Black Market Trader",
+		Tags = {
+			{ Tag = "shadow_coin", Label = "Shadow Coin", Icon = "shadow_coin" },
+		},
+	},
+	gargoyle = {
+		DisplayName = "Gargoyle",
+		Tags = {
+			{ Tag = "gargoyle_statue", Label = "Gargoyle Statue", Icon = "gargoyle_statue" },
+			{ Tag = "GargoyleStatueFigure", Label = "Gargoyle Statue", Icon = "gargoyle_statue" },
+		},
+	},
+	ghost_catcher = {
+		DisplayName = "Ghost Catcher",
+		Tags = {
+			{ Tag = "ghost", Label = "Ghost", Icon = "ghost_orb" },
+		},
+	},
+	jailor = {
+		DisplayName = "Jailor",
+		Tags = {
+			{ Tag = "jailor_soul", Label = "Jailor Soul", Icon = "rbxassetid://76365388768662" },
+		},
+	},
+	metal_detector = {
+		DisplayName = "Metal Detector",
+		Tags = {
+			{ Tag = "hidden-metal", Label = "Hidden Metal", Icon = "iron" },
+		},
+	},
+	santa = {
+		DisplayName = "Santa",
+		Tags = {
+			{ Tag = "SantaChimney", Label = "Santa Chimney", Icon = "silver_present" },
+		},
+	},
+	sheep_herder = {
+		DisplayName = "Sheep Herder",
+		WorkspaceFolder = "SheepModel",
+		FolderLabel = "Sheep",
+		FolderIcon = "purple_hay_bale",
+	},
+	sorcerer = {
+		DisplayName = "Sorcerer",
+		Tags = {
+			{ Tag = "alchemy_crystal", Label = "Alchemy Crystal", Icon = "wild_flower" },
+		},
+	},
+	taliyah = {
+		DisplayName = "Taliyah",
+		Tags = {
+			{ Tag = "HarvestableCrop", FilterName = "chicken_egg_block", Label = "Taliyah Egg", Icon = "chicken_egg_block" },
+		},
+	},
+}
+
+local variants={
+    Thorns="thorns", Mushrooms="mushrooms", Flower="wild_flower",
+    CritStar="crit_star", VitalityStar="vitality_star",
+}
+local function kits(value)
+    local list,seen={},{}
+    if type(value)=="string" then
+        for token in value:gmatch("[^,]+") do
+            local id=token:lower():match("^%s*(.-)%s*$")
+            if id~="" and id~="none" and id~="random" and not seen[id] then
+                seen[id]=true
+                table.insert(list,id)
+            end
+        end
+    end
+    table.sort(list)
+    return list
+end
+
+return function(ctx)
+    local host,bridge,world,collection=ctx.host,ctx.bridge,ctx.workspace,ctx.CollectionService
+    local feature={title="Kit Resources ESP",enabledKey="kitEsp",
+        options={{"kitEsp","Enabled"},{"kitDesertPot","Desert Pot"}}}
+    local session,resources,signature,store,storeConnection
+    local records,active={},{}
+    local function draw(part,meta)
+        local icon=meta.Icon
+        local asset=(ctx.kitIcons or {})[icon] or (icon:match("^rbxassetid://") and icon) or bridge:ItemImage(icon)
+        local gui=Instance.new("BillboardGui")
+        gui.Name="KitResource"
+        gui.Adornee=part
+        gui.Size=UDim2.new(0,32,0,32)
+        gui.StudsOffsetWorldSpace=Vector3.new(0,3,1.5)
+        gui.AlwaysOnTop=true
+        local label=Instance.new(asset and "ImageLabel" or "TextLabel",gui)
+        label.Size=UDim2.new(1,0,1,0)
+        label.BackgroundColor3=Color3.fromRGB(20,20,20)
+        label.BackgroundTransparency=0.5
+        if asset then label.Image=asset else
+            gui.Size=UDim2.new(0,96,0,26)
+            label.Text=meta.Label
+            label.TextColor3=Color3.new(1,1,1)
+            label.TextScaled=true
+        end
+        Instance.new("UICorner",label).CornerRadius=UDim.new(0,12)
+        gui.Parent=ctx.kitFolder or ctx.gui
+        return gui
+    end
+    local function remove(obj,source)
+        local r=records[obj]
+        if not r then return end
+        if source then
+            r.sources[source]=nil
+            if next(r.sources) then
+                if r.meta.Tag==source then r.meta.Tag=next(r.sources) end
+                return
+            end
+        end
+        records[obj]=nil
+        r.scope:Close()
+        if r.gui then r.gui:Destroy() end
+    end
+    local function add(obj,id,info,source)
+        if info.FilterName and obj.Name~=info.FilterName then return end
+        if records[obj] then records[obj].sources[source]=true;return end
+        local scope=host:Scope()
+        local r={scope=scope,sources={[source]=true},
+            meta={KitId=id,Tag=info.Tag,Label=info.Label,Icon=variants[obj.Name] or info.Icon}}
+        records[obj]=r
+        local function sync()
+            local part=obj:IsDescendantOf(world) and bridge:Part(obj) or nil
+            if part==r.part then return end
+            if r.gui then r.gui:Destroy();r.gui=nil end
+            r.part=part
+            if part then r.gui=draw(part,r.meta) end
+        end
+        scope:Connect(obj.AncestryChanged,sync)
+        if obj:IsA("Model") then
+            scope:Connect(obj:GetPropertyChangedSignal("PrimaryPart"),sync)
+            scope:Connect(obj.ChildAdded,sync)
+            scope:Connect(obj.ChildRemoved,sync)
+        end
+        sync()
+    end
+    local function watch(id,info)
+        local tag=info.Tag
+        local function insert(obj) add(obj,id,info,tag) end
+        resources:Connect(collection:GetInstanceAddedSignal(tag),insert)
+        resources:Connect(collection:GetInstanceRemovedSignal(tag),function(obj) remove(obj,tag) end)
+        for _,obj in ipairs(collection:GetTagged(tag)) do insert(obj) end
+    end
+    local function sheep(id,cfg)
+        local folder,scope
+        local info={Tag=cfg.WorkspaceFolder,Label=cfg.FolderLabel,Icon=cfg.FolderIcon}
+        local function bind()
+            local current=world:FindFirstChild(info.Tag)
+            if current==folder then return end
+            if scope then
+                scope:Close()
+                for obj,r in pairs(records) do if r.sources[folder] then remove(obj,folder) end end
+            end
+            folder=current
+            if not folder then return end
+            scope=host:Scope()
+            local function insert(obj) add(obj,id,info,folder) end
+            scope:Connect(folder.ChildAdded,insert)
+            scope:Connect(folder.ChildRemoved,function(obj) remove(obj,folder) end)
+            for _,obj in ipairs(folder:GetChildren()) do insert(obj) end
+        end
+        resources:Own({Destroy=function() if scope then scope:Close() end end})
+        resources:Connect(world.ChildAdded,function(obj) if obj.Name==info.Tag then bind() end end)
+        resources:Connect(world.ChildRemoved,function(obj) if obj==folder then bind() end end)
+        bind()
+    end
+    local function clear()
+        if resources then resources:Close();resources=nil end
+        for obj in pairs(records) do remove(obj) end
+        signature=nil
+        active={}
+    end
+    local function apply(list,force)
+        local key=table.concat(list,",").."|"..tostring(feature.settings.kitDesertPot)
+        if not force and key==signature then return end
+        clear()
+        resources=host:Scope()
+        active=list
+        local names,labels={},{}
+        for _,id in ipairs(list) do
+            local cfg=KIT_ESP_MAP[id]
+            table.insert(names,cfg and cfg.DisplayName or id)
+            if cfg then
+                if cfg.WorkspaceFolder then sheep(id,cfg);table.insert(labels,cfg.FolderLabel) end
+                for _,info in ipairs(cfg.Tags or {}) do
+                    watch(id,info)
+                    if not table.find(labels,info.Label) then table.insert(labels,info.Label) end
+                end
+            end
+        end
+        if feature.settings.kitDesertPot then
+            watch("world",{Tag="block",FilterName="desert_pot",Label="Desert Pot",Icon="desert_pot"})
+            table.insert(labels,"Desert Pot")
+        end
+        signature=key
+        if #names>0 or #labels>0 then
+            ctx.notify(#names>1 and "Kit Fusion" or "Kit Resources ESP",
+                table.concat(names," + ")..(#names>0 and " • " or "")..(#labels>0 and table.concat(labels,", ") or "No kit resources"))
+        end
+    end
+
+    local function detach()
+        local c=storeConnection
+        storeConnection,store=nil,nil
+        if c then pcall(function() (c.Disconnect or c.disconnect)(c) end) end
+    end
+    local function refresh(force)
+        local owner=session
+        if not owner then return end
+        local raw=ctx.player:GetAttribute("PlayingAsKits")
+        if type(raw)=="string" and raw:find("%S") then
+            detach()
+            apply(kits(raw),force)
+            return
+        end
+        local nextStore=bridge:KitStore()
+        if nextStore~=store then
+            detach()
+            store=nextStore
+            if store and store.changed then
+                local signal=store.changed
+                local connect=signal.Connect or signal.connect
+                if connect then
+                    storeConnection=connect(signal,function()
+                        if owner.active and store==nextStore then refresh(false) end
+                    end)
+                end
+            end
+        end
+        local value
+        if store then
+            local ok,state=pcall(store.getState,store)
+            if ok and type(state)=="table" and type(state.Bedwars)=="table" then value=state.Bedwars.kit end
+        elseif not owner.pending then
+            bridge:LoadStore()
+            owner.pending=true
+            ctx.runtime:Delay(1.5,function()
+                owner.pending=false
+                if owner.active then refresh(false) end
+            end)
+        end
+        apply(kits(value),force)
+    end
+    function feature:Changed() refresh(false) end
+    function feature:Start()
+        if session then return end
+        session=host:Scope()
+        local owner=session
+        session:Connect(ctx.player:GetAttributeChangedSignal("PlayingAsKits"),function() refresh(false) end)
+        local env=getgenv()
+        local api={
+            GetActiveKits=function() return owner.active and table.clone(active) or {} end,
+            GetTracked=function()
+                local result={}
+                if owner.active then
+                    for obj,r in pairs(records) do if r.gui then result[obj]=table.clone(r.meta) end end
+                end
+                return result
+            end,
+            Refresh=function() if owner.active then refresh(true) end end,
+        }
+        local function stop() if owner.active then host:Set(feature,"kitEsp",false) end end
+        env.KitEspController,env.StopKitEspController=api,stop
+        session:Own({Destroy=function()
+            if env.KitEspController==api then env.KitEspController=nil end
+            if env.StopKitEspController==stop then env.StopKitEspController=nil end
+        end})
+        refresh(false)
+    end
+    function feature:Stop()
+        if session then session:Close();session=nil end
+        detach()
+        clear()
+    end
+    return feature
+end
+    end)()
     factories.WorkspaceUI = (function()
 -- Arrange original widget instances in place; only their renderer input changes in edit mode.
 return function(ctx)
@@ -7742,10 +8062,7 @@ local targetEspBox = nil
 local espFolder = nil
 
 -- [KIT RESOURCES ESP]
-local isKitEspEnabled = false
 local kitEspFolder = nil
-local kitEspConnections = {}
-local kitEspObjs = {}
 local KitIcons = {
     ["iron"] = "rbxassetid://6850537969",
     ["bee"] = "rbxassetid://7343272839",
@@ -8258,99 +8575,6 @@ local function styleStatusCard(frame)
             label.Font=Enum.Font.GothamBold;label.TextSize=14
         end
     end
-end
-
--- === KIT ESP FUNCTIONS ===
-local function addKitEspBillboard(part, icon)
-    if not isKitEspEnabled or not runtime.active or not part or not part.Parent or kitEspObjs[part] then return end
-    local billboard = Instance.new("BillboardGui")
-    billboard.Parent = kitEspFolder
-    billboard.StudsOffsetWorldSpace = Vector3.new(0, 3, 1.5)
-    billboard.Size = UDim2.new(0, 32, 0, 32)
-    billboard.AlwaysOnTop = true
-    billboard.Adornee = part
-    local image = Instance.new("ImageLabel")
-    image.BackgroundTransparency = 0.5
-    image.BorderSizePixel = 0
-    image.Image = KitIcons[icon] or ""
-    image.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-    image.Size = UDim2.new(1, 0, 1, 0)
-    image.AnchorPoint = Vector2.new(0.5, 0.5)
-    image.Position = UDim2.new(0.5, 0, 0.5, 0)
-    image.Parent = billboard
-    local uicorner = Instance.new("UICorner")
-    uicorner.CornerRadius = UDim.new(0, 12)
-    uicorner.Parent = image
-    kitEspObjs[part] = billboard
-end
-
-local function resetKitEsp()
-    runtime.kitSession=nil
-    for _, c in pairs(kitEspConnections) do
-        pcall(function() c:Disconnect() end)
-        runtime.connections[c]=nil
-    end
-    table.clear(kitEspConnections)
-    kitEspFolder:ClearAllChildren()
-    table.clear(kitEspObjs)
-end
-
-local function addKit(tag,icon)
-    local tracked={}
-    local function update(object,removed)
-        local part
-        if not removed and object.Parent then
-            if object:IsA("BasePart") then part=object
-            elseif object:IsA("Model") then part=object.PrimaryPart end
-        end
-        local previous=tracked[object]
-        if previous and previous~=part and kitEspObjs[previous] then
-            kitEspObjs[previous]:Destroy();kitEspObjs[previous]=nil
-        end
-        if removed then tracked[object]=nil else tracked[object]=part or false end
-        if part then addKitEspBillboard(part,icon) end
-    end
-    table.insert(kitEspConnections,runtime:Connect(CollectionService:GetInstanceAddedSignal(tag),function(object) update(object) end))
-    table.insert(kitEspConnections,runtime:Connect(CollectionService:GetInstanceRemovedSignal(tag),function(object) update(object,true) end))
-    for _,object in ipairs(CollectionService:GetTagged(tag)) do update(object) end
-    local elapsed=0
-    table.insert(kitEspConnections,runtime:Connect(RS.Heartbeat,function(dt)
-        elapsed=elapsed+dt
-        if elapsed<0.25 then return end
-        elapsed=0
-        for object in pairs(tracked) do update(object,not CollectionService:HasTag(object,tag)) end
-    end))
-end
-
-local function enableKitEsp()
-    if runtime.kitSession then return end
-    resetKitEsp()
-    local icons={Thorns="thorns",Mushrooms="mushrooms",Flower="wild_flower",CritStar="crit_star",
-        VitalityStar="vitality_star",SpiritGardenerEnergy="spirit_energy",DesertPotEntity="desert_pot"}
-    runtime.kitSession=icons
-    addKit("bee","bee")
-    addKit("treeOrb","natures_essence_1")
-    local function check(v)
-        local icon=icons[v.Name]
-        if not icon or not v:IsA("Model") or not v:IsDescendantOf(game.Workspace) then return end
-        local part=v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")
-        if part then addKitEspBillboard(part,icon) end
-    end
-    table.insert(kitEspConnections,runtime:Connect(game.Workspace.DescendantAdded,function(v)
-        if not icons[v.Name] or not v:IsA("Model") then return end
-        runtime:Delay(0.5,function()
-            if runtime.kitSession==icons and isKitEspEnabled then check(v) end
-        end)
-    end))
-    table.insert(kitEspConnections,runtime:Connect(game.Workspace.DescendantRemoving,function(v)
-        if not icons[v.Name] or not v:IsA("Model") then return end
-        local part=v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")
-        if part and kitEspObjs[part] then
-            kitEspObjs[part]:Destroy()
-            kitEspObjs[part]=nil
-        end
-    end))
-    for _,v in ipairs(game.Workspace:GetDescendants()) do check(v) end
 end
 
 -- === STRATEGIC BLOCK ESP FUNCTIONS ===
@@ -8867,7 +9091,6 @@ local function updateAllVisuals()
         {"bedAlarm",     function() return isBedAlarmEnabled end},
         {"hitSound",     function() return isHitSoundEnabled end},
         {"serverHitbox", function() return isServerHitboxEnabled end},
-        {"kitEsp",       function() return isKitEspEnabled end},
         {"oreEsp",       function() return isOreEspEnabled end},
         {"strategicEsp", function() return isStrategicEspEnabled end},
         {"targetScanner",function() return isTargetScannerEnabled end},
@@ -11728,10 +11951,6 @@ local function createVisualWindow()
     createPlayerEspSection()
     createHitChamsSection()
     createHitSoundSection()
-    createToggle("Kit Resources ESP", function(state)
-        isKitEspEnabled = state
-        if state then enableKitEsp() else resetKitEsp() end
-    end, false, "kitEsp")
     createMiloEspSection()
     createToggle("Ore ESP", function(state)
         isOreEspEnabled = state
@@ -12284,7 +12503,6 @@ pcall(function()
     -- Sync all button visuals to current state vars (call after config load)
     getgenv()._hubSyncButtons = function()
         local stateMap = {
-            kitEsp       = isKitEspEnabled,
             serverHitbox = isServerHitboxEnabled,
             strategicEsp = isStrategicEspEnabled,
             strategic_pumpkin = strategicBlockEnabled["pumpkin"] ~= false,
@@ -12339,7 +12557,6 @@ pcall(function()
             espMode      = currentEspMode,
             espHp        = isEspHpEnabled,
             espBind      = playerEspKeybind.Name,
-            kitEsp       = isKitEspEnabled,
             strategicEsp = isStrategicEspEnabled,
             strategic_pumpkin = strategicBlockEnabled["pumpkin"] ~= false,
             strategic_melon = strategicBlockEnabled["melon"] ~= false,
@@ -12555,13 +12772,6 @@ pcall(function()
                 end
             end
 
-            -- Kit ESP
-            if d.kitEsp ~= nil then
-                isKitEspEnabled = d.kitEsp
-                if d.kitEsp then enableKitEsp()
-                else resetKitEsp() end
-            end
-
             -- Restore filters before scanning or refreshing Strategic ESP.
             for key in pairs(STRATEGIC_TARGETS) do
                 local value = d["strategic_" .. key]
@@ -12663,7 +12873,6 @@ pcall(function()
         -- Sync button highlights to reflect loaded state
         do
             local stateMap = {
-                kitEsp       = isKitEspEnabled,
                 serverHitbox = isServerHitboxEnabled,
                 strategicEsp = isStrategicEspEnabled,
                 oreEsp       = isOreEspEnabled,
@@ -12710,7 +12919,6 @@ runtime.cleanup = function()
     runtime:Clean(stopAlarm)
     runtime:Clean(staffUntrackAll)
     runtime:Clean(disableStrategicEsp)
-    runtime:Clean(resetKitEsp)
     runtime:Clean(disableOreEsp)
     runtime:Clean(function() toggleTaliyah(false) end)
     runtime:Clean(destroyCrosshairHp)
@@ -12951,6 +13159,7 @@ end
 -- Install the standalone feature modules after all existing UI/helpers exist.
 do
     runtime.featureHost=featureFactories.FeatureHost({
+        kitIcons=KitIcons,kitFolder=kitEspFolder,
         runtime=runtime,gui=gui,player=player,Players=Players,CollectionService=CollectionService,
         ReplicatedStorage=ReplicatedStorage,RunService=RS,TweenService=TS,UIS=UIS,workspace=workspace,
         visualList=visualWin:FindFirstChild("List"),makeDraggable=makeDraggable,applyLayoutPos=applyLayoutPos,
