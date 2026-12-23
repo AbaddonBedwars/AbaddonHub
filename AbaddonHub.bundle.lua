@@ -1729,7 +1729,7 @@ return function(ctx: any)
         return connection
     end
     -- Untagged world models share a single scan. Keep only matching objects between passes.
-    local worldNames={DesertPotEntity="desert_pot",desert_pot="desert_pot",tesla_trap="tesla_trap"}
+    local worldNames={melon="melon",DesertPotEntity="desert_pot",desert_pot="desert_pot",tesla_trap="tesla_trap"}
     local watches={}
     local scanJob
     local function scanWorld()
@@ -1740,7 +1740,14 @@ return function(ctx: any)
             local key=worldNames[obj.Name]
             if key and watches[key] and (obj:IsA("Model") or obj:IsA("BasePart")) then
                 local parent=obj.Parent
-                if not parent or worldNames[parent.Name]~=key then found[obj]=key end
+                local nested=parent and worldNames[parent.Name]==key
+                if key=="melon" then
+                    while parent and parent~=ctx.workspace and not nested do
+                        nested=parent.Name=="melon" or parent.Name:lower():match("^stage_?%d+")
+                        parent=parent.Parent
+                    end
+                end
+                if not nested then found[obj]=key end
             end
         end
         for key,w in pairs(watches) do
@@ -4874,7 +4881,7 @@ return function(ctx,filters,draw)
     local root=host:Scope()
     local roster,groups,objects={},{},{}
     local tracker={}
-    local stopTesla
+    local stopTesla,stopMelons
     local function drop(obj,tag)
         local rec=objects[obj]
         if not rec then return end
@@ -4905,9 +4912,24 @@ return function(ctx,filters,draw)
         end
         scope:Connect(obj.AncestryChanged,sync)
         if obj:IsA("Model") then
-            scope:Connect(obj:GetPropertyChangedSignal("PrimaryPart"),sync)
-            scope:Connect(obj.ChildAdded,sync)
-            scope:Connect(obj.ChildRemoved,sync)
+            -- Growth can replace a part inside an existing stage. DescendantRemoving
+            -- fires before detachment, so resolve the final part after the event burst.
+            local pending=false
+            local function resync()
+                if pending then return end
+                pending=true
+                rt:Defer(function()
+                    pending=false
+                    if scope.active then sync() end
+                end)
+            end
+            scope:Connect(obj:GetPropertyChangedSignal("PrimaryPart"),resync)
+            scope:Connect(obj.DescendantAdded,function(child)
+                if child:IsA("BasePart") and not rec.part then resync() end
+            end)
+            scope:Connect(obj.DescendantRemoving,function(child)
+                if child==rec.part or (rec.part and rec.part:IsDescendantOf(child)) then resync() end
+            end)
         end
         sync()
     end
@@ -4987,6 +5009,13 @@ return function(ctx,filters,draw)
             retrying=true
             rt:Delay(2,function() retrying=false;schedule() end)
         end
+        if not kits.farmer_cletus or filters.melon==false then
+            if stopMelons then stopMelons();stopMelons=nil end
+        elseif not stopMelons then
+            stopMelons=ctx.bridge:WatchWorldBlock("melon",
+                function(obj) track(obj,"worldMelon","melon") end,
+                function(obj) drop(obj,"worldMelon") end)
+        end
         if filters.tesla_trap==false then
             if stopTesla then stopTesla();stopTesla=nil end
         elseif not stopTesla then
@@ -5006,6 +5035,7 @@ return function(ctx,filters,draw)
     end
     function tracker:Stop()
         root:Close()
+        if stopMelons then stopMelons();stopMelons=nil end
         if stopTesla then stopTesla();stopTesla=nil end
         disconnect()
         for _,scope in pairs(roster) do scope:Close() end
