@@ -37,6 +37,7 @@ local featureFactories = (function()
     factories.Schema = (function()
 -- Flat keys preserve compatibility with the existing JSON config manager.
 return {
+    tabGear={type="boolean",default=false},
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
     tabEvents={type="boolean",default=false}, tabEventsAlways={type="boolean",default=false},
     fisher={type="boolean",default=false},
@@ -1242,6 +1243,30 @@ return function(ctx: any)
         end
         return armor
     end
+    function bridge:ReplicatedEquipment(character)
+        local armor={}
+        if not character then return armor end
+        local function item(object)
+            if object then
+                return self:DisplayItem({
+                    itemType=object:GetAttribute("itemType") or object:GetAttribute("ItemType") or object.Name,
+                    tool=object, amount=1,
+                })
+            end
+        end
+        local function equipped(name)
+            local holder=character:FindFirstChild(name)
+            if not holder then return nil end
+            if holder:IsA("ObjectValue") then return item(holder.Value) end
+            if holder:IsA("Folder") then return item(holder) end
+            if holder:IsA("StringValue") then
+                local inventories=ctx.ReplicatedStorage:FindFirstChild("Inventories")
+                return inventories and item(inventories:FindFirstChild(holder.Value))
+            end
+        end
+        for slot=1,3 do armor[slot]=equipped("ArmorInvItem_"..(slot-1)) end
+        return armor,equipped("HandInvItem") or item(character:FindFirstChildOfClass("Tool"))
+    end
     function bridge:ReadInventory(player,compact)
         if not self.wantInventory then self.wantInventory=true;self.nextDiscovery=0 end
         self:Discover()
@@ -1358,11 +1383,9 @@ return function(ctx: any)
             folder("Player.InventoryFolder",reference(player,"InventoryFolder"))
             folder("ReplicatedStorage.Inventories",inventories and (inventories:FindFirstChild(player.Name) or inventories:FindFirstChild(tostring(player.UserId))))
         end
-        local function equipment(object)
-            return object and self:DisplayItem({itemType=object:GetAttribute("itemType") or object:GetAttribute("ItemType") or object.Name,amount=1,tool=object})
-        end
-        for slot=1,3 do if not armor[slot] then armor[slot]=equipment(reference(character,"ArmorInvItem_"..(slot-1))) end end
-        if not hand then hand=equipment(reference(character,"HandInvItem") or character and character:FindFirstChildOfClass("Tool")) end
+        local replicatedArmor,replicatedHand=self:ReplicatedEquipment(character)
+        for slot=1,3 do armor[slot]=armor[slot] or replicatedArmor[slot] end
+        hand=hand or replicatedHand
         local hasEquipment=next(armor)~=nil or hand~=nil
         if compact then return {armor=armor,hand=hand},hasEquipment end
         local fullData=items~=nil or referencedFolder or (player==ctx.player and reportedEmpty)
@@ -3833,11 +3856,11 @@ return function(ctx)
 end
     end)()
     factories.CustomTab = (function()
--- The game owns the scoreboard. Only attach rows to its vertical team lists.
+-- Extend the game-owned scoreboard using its team and player layouts.
 return function(ctx)
     local host,bridge=ctx.host,ctx.bridge
-    local options={{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabEvents","Match events"},{"tabEventsAlways","Also show events outside Tab"}}
-    local tab={settings={},rows={},hidden={},cards={}}
+    local options={{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabGear","Player equipment"},{"tabEvents","Match events"},{"tabEventsAlways","Also show events outside Tab"}}
+    local tab={settings={},rows={},hidden={},cards={},gear={},gearLabels={}}
     for _,entry in ipairs(options) do tab.settings[entry[1]]=host.factories.Schema[entry[1]].default end
     local function box(parent,name)
         local f=Instance.new("Frame",parent)
@@ -3858,7 +3881,7 @@ return function(ctx)
             end
         end
         local size=self.panel.Parent.AbsoluteSize
-        self.panel.Size=UDim2.new(0,math.clamp(size and size.X-24 or 354,250,354),0,276)
+        self.panel.Size=UDim2.new(0,math.clamp(size and size.X-24 or 354,250,354),0,319)
     end
     function tab:Mount(ui)
         self.scope=host:Scope()
@@ -3874,7 +3897,7 @@ return function(ctx)
             host.controls:Choice(button,"check",function() return self.settings[key] end)
             self.scope:Connect(button.MouseButton1Click,function() host:Set(self,key,not self.settings[key]) end)
         end
-        self.help=host:Text(panel,"Hint","Bed and chest rows replace world labels. Drag the event preview here to position the stack.",UDim2.new(1,-36,0,48),UDim2.new(0,18,0,221),12)
+        self.help=host:Text(panel,"Hint","Bed and chest rows replace world labels. Drag the event preview here to position the stack.",UDim2.new(1,-36,0,48),UDim2.new(0,18,0,264),12)
         self.help.TextWrapped=true;self.help.TextXAlignment=Enum.TextXAlignment.Left
         local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
         screen.Name="Abaddon_MatchEvents";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true
@@ -3915,7 +3938,8 @@ return function(ctx)
         end
         bridge.wantMatchState=true
         if self.settings.tabBeds then bridge.wantBlocks=true else self.index=nil end
-        if not (self.settings.tabBeds or self.settings.tabChests or self.settings.tabEvents) and self.screenScope then
+        if not self.settings.tabGear then self:ClearGear() end
+        if not (self.settings.tabBeds or self.settings.tabChests or self.settings.tabEvents or self.settings.tabGear) and self.screenScope then
             self.screenScope:Close();self.screenScope=nil;self.screen=nil
         end
         bridge.nextDiscovery=0;bridge:Discover()
@@ -3979,8 +4003,146 @@ return function(ctx)
         end
         return beds,chests
     end
+    local function weaponSlot(item,meta)
+        local name=item.itemType:lower()
+        local compact=name:gsub("[%s_%-]","")
+        if compact:find("headhunter",1,true) or name=="bow" or name=="crossbow"
+            or name:match("_bow$") or name:match("_crossbow$") then
+            return "ranged"
+        end
+        if name=="sword" or name:match("_sword$") or (meta and meta.sword) then
+            return "sword"
+        end
+    end
+    function tab:ReadGear(record)
+        local armor,hand=bridge:ReplicatedEquipment(record.character)
+        record.armor=armor[2] or armor[1] or armor[3]
+        if hand then
+            local slot=weaponSlot(hand,bridge:ItemMetadata(hand.itemType))
+            if slot then record[slot]=hand end
+        end
+    end
+    function tab:TrackGear()
+        local seen={}
+        for _,player in ipairs(ctx.Players:GetPlayers()) do
+            local character=player.Character
+            local record=self.gear[player]
+            if record and record.character~=character then
+                if record.handScope then record.handScope:Close() end
+                self.gear[player]=nil
+                record=nil
+            end
+            if not character then continue end
+            seen[player]=true
+            if not record then
+                record={character=character}
+                self.gear[player]=record
+            end
+            local holder=character:FindFirstChild("HandInvItem")
+            if record.holder~=holder then
+                if record.handScope then record.handScope:Close();record.handScope=nil end
+                record.holder=holder
+                if holder and holder:IsA("ObjectValue") then
+                    record.handScope=host:Scope()
+                    record.handScope:Connect(holder:GetPropertyChangedSignal("Value"),function()
+                        if player.Character==record.character then self:ReadGear(record) end
+                    end)
+                end
+            end
+            self:ReadGear(record)
+        end
+        for player,record in pairs(self.gear) do
+            if not seen[player] then
+                if record.handScope then record.handScope:Close() end
+                self.gear[player]=nil
+            end
+        end
+    end
+    function tab:ClearGearLabels()
+        for _,entry in pairs(self.gearLabels) do entry.frame:Destroy() end
+        table.clear(self.gearLabels)
+    end
+    function tab:ClearGear()
+        self:ClearGearLabels()
+        for _,record in pairs(self.gear) do
+            if record.handScope then record.handScope:Close() end
+        end
+        table.clear(self.gear)
+    end
+    local function cleanName(name)
+        return (name:gsub("<[^>]*>",""):match("^%s*(.-)%s*$")):lower()
+    end
+    function tab:GearRows(frame)
+        if not self.settings.tabGear then return end
+        local users,displayNames={},{}
+        for player,record in pairs(self.gear) do
+            users[cleanName(player.Name)]=record
+            local name=cleanName(player.DisplayName)
+            if displayNames[name]==nil then displayNames[name]=record else displayNames[name]=false end
+        end
+        local seen={}
+        local style=ctx.style()
+        for _,label in ipairs(frame:GetDescendants()) do
+            if label.Name~="PlayerName" or not label:IsA("TextLabel") then continue end
+            local row=label.Parent
+            local layout=row and row:FindFirstChildOfClass("UIListLayout")
+            local name=cleanName(label.Text)
+            local record=users[name] or displayNames[name]
+            if not layout or not record or not (record.armor or record.sword or record.ranged) then continue end
+            local entry=self.gearLabels[label]
+            if not entry or entry.frame.Parent~=row then
+                if entry then entry.frame:Destroy() end
+                local strip=box(row,"AbaddonPlayerEquipment")
+                strip.LayoutOrder=4
+                local list=Instance.new("UIListLayout",strip)
+                list.FillDirection=Enum.FillDirection.Horizontal
+                list.SortOrder=Enum.SortOrder.LayoutOrder
+                list.VerticalAlignment=Enum.VerticalAlignment.Center
+                local slots={}
+                for index,key in ipairs({"armor","sword","ranged"}) do
+                    local slot=host:Slot(strip,19)
+                    slot.Frame.Name=key
+                    slot.Frame.LayoutOrder=index
+                    slot.Frame.Size=UDim2.new(0,20,0,20)
+                    slots[key]=slot
+                end
+                entry={frame=strip,slots=slots}
+                self.gearLabels[label]=entry
+            end
+            local width=0
+            for key,slot in pairs(entry.slots) do
+                local item=record[key]
+                if item then
+                    local itemType=item.itemType:lower()
+                    local labelText=itemType:match("^([^_]+)_") or itemType
+                    if key=="ranged" then
+                        labelText=itemType:find("crossbow",1,true) and "Xbow"
+                            or itemType:gsub("_",""):find("headhunter",1,true) and "HH" or "Bow"
+                    end
+                    host:Item(slot,{itemType=item.itemType,image=item.image,label=labelText},false)
+                    slot.Text.TextColor3=host:Contrast(style.background)
+                    local slotWidth=slot.Icon.Image~="" and 20 or 30
+                    slot.Frame.Size=UDim2.new(0,slotWidth,0,20)
+                    slot.Icon.ScaleType=Enum.ScaleType.Fit
+                    slot.Text.TextWrapped=false
+                    slot.Text.TextTruncate=Enum.TextTruncate.AtEnd
+                    slot.Frame.BackgroundTransparency=1
+                    width+=slotWidth
+                end
+                slot.Frame.Visible=item~=nil
+            end
+            entry.frame.Size=UDim2.new(0,width,0,20)
+            entry.frame.BackgroundColor3=style.background
+            entry.frame.BackgroundTransparency=math.min(style.transparency,0.2)
+            seen[label]=true
+        end
+        for label,entry in pairs(self.gearLabels) do
+            if not seen[label] then entry.frame:Destroy();self.gearLabels[label]=nil end
+        end
+    end
     function tab:Scan(frame,state)
         for node in pairs(self.hidden) do if not node.Parent then self.hidden[node]=nil end end
+        self:GearRows(frame)
         local seen={}
         local style=ctx.style()
         local beds,chests,index
@@ -4073,6 +4235,7 @@ return function(ctx)
         self.stack.Visible=#entries>0
     end
     function tab:Clear()
+        self:ClearGearLabels()
         for _,row in pairs(self.rows) do row:Destroy() end
         for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
         table.clear(self.rows);table.clear(self.hidden)
@@ -4082,7 +4245,8 @@ return function(ctx)
         if not self.scope then return end
         local s=self.settings
         local frame
-        if s.tabBeds or s.tabChests or s.tabEvents then
+        if s.tabGear then self:TrackGear() end
+        if s.tabBeds or s.tabChests or s.tabEvents or s.tabGear then
             self:WatchGui()
             local screen=self.gui and self.gui:FindFirstChild("TabListScreenGui")
             if screen~=self.screen then
@@ -4092,7 +4256,7 @@ return function(ctx)
                     self.screenScope=host:Scope()
                     self.screenScope:Connect(screen:GetPropertyChangedSignal("Enabled"),function() self:Tick() end)
                     self.screenScope:Connect(screen.DescendantAdded,function(child)
-                        if child.Name=="TabListFrame" or child.Name=="TeamName" or child.Name=="MatchEventCountdown" then
+                        if child.Name=="TabListFrame" or child.Name=="TeamName" or child.Name=="PlayerName" or child.Name=="MatchEventCountdown" then
                             self.nextScan=nil
                         end
                     end)
@@ -4117,6 +4281,7 @@ return function(ctx)
         self:Events(show and state.matchEvents or nil)
     end
     function tab:Stop()
+        self:ClearGear()
         self:Clear()
         if self.scope then self.scope:Close();self.scope=nil end
         if self.guiScope then self.guiScope:Close();self.guiScope=nil end
