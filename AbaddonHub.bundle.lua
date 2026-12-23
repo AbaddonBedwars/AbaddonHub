@@ -40,7 +40,7 @@ return {
     kitPotDefaultsUpdated={type="boolean",default=false},
     kitEsp={type="boolean",default=false}, kitDesertPot={type="boolean",default=true},
     tabListEnabled={type="boolean",default=false},
-    tabGear={type="boolean",default=false},
+    tabGear={type="boolean",default=false}, tabMaxHP={type="boolean",default=true},
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
     tabEvents={type="boolean",default=false}, tabEventsAlways={type="boolean",default=false},
     fisher={type="boolean",default=false},
@@ -4053,7 +4053,7 @@ end
 -- Extend the game-owned scoreboard using its team and player layouts.
 return function(ctx)
     local host,bridge=ctx.host,ctx.bridge
-    local options={{"tabListEnabled","Enabled"},{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabGear","Player equipment"}}
+    local options={{"tabListEnabled","Enabled"},{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabGear","Player equipment"},{"tabMaxHP","Max HP"}}
     local tab={title="Tab List",enabledKey="tabListEnabled",options=options,settings={},rows={},hidden={},cards={},gear={},gearLabels={}}
     local function box(parent,name)
         local f=Instance.new("Frame",parent)
@@ -4107,10 +4107,12 @@ return function(ctx)
     function tab:Stop()
         if self.scope and host.active then self:Changed() end
     end
+    local maxima=setmetatable({},{__mode="k"})
     function tab:Changed()
         if not self.scope then return end
         if not self:Uses("tabGear") then self:ClearGear() end
-        if not self.settings.tabListEnabled or not (self.settings.tabBeds or self.settings.tabChests or self.settings.tabGear) then
+        if not self:Uses("tabMaxHP") then table.clear(maxima) end
+        if not self.settings.tabListEnabled or not (self.settings.tabBeds or self.settings.tabChests or self.settings.tabGear or self.settings.tabMaxHP) then
             self:Clear()
             self:Unwatch()
         end
@@ -4354,14 +4356,36 @@ return function(ctx)
     local function cleanName(name)
         return (name:gsub("<[^>]*>",""):match("^%s*(.-)%s*$")):lower()
     end
-    function tab:GearRows(frame)
-        if not self.settings.tabGear then return end
-        local users,displayNames={},{}
-        for player,record in pairs(self.gear) do
-            users[cleanName(player.Name)]=record
-            local name=cleanName(player.DisplayName)
-            if displayNames[name]==nil then displayNames[name]=record else displayNames[name]=false end
+
+    local function validMax(n)
+        return type(n)=="number" and n>0 and n<math.huge
+    end
+    local function maxText(player,now)
+        local character=player.Character
+        if not character then maxima[player]=nil;return "—" end
+        local cached=maxima[player]
+        if cached and cached.character==character and now<cached.expires then return cached.text end
+        local value=character:GetAttribute("MaxHealth")
+        if not validMax(value) then
+            local humanoid=character:FindFirstChildOfClass("Humanoid")
+            value=humanoid and humanoid.MaxHealth
         end
+        if not validMax(value) then maxima[player]=nil;return "—" end
+        local text=tostring(math.floor(value+0.5))
+        maxima[player]={character=character,expires=now+15,text=text}
+        return text
+    end
+    function tab:GearRows(frame)
+        local hp=self.settings.tabMaxHP
+        if not self.settings.tabGear and not hp then return end
+        local now=hp and ctx.workspace:GetServerTimeNow() or 0
+        local users,displayNames={},{}
+        for _,player in ipairs(ctx.Players:GetPlayers()) do
+            users[cleanName(player.Name)]=player
+            local name=cleanName(player.DisplayName)
+            if displayNames[name]==nil then displayNames[name]=player else displayNames[name]=false end
+        end
+        for p in pairs(maxima) do if users[cleanName(p.Name)]~=p then maxima[p]=nil end end
         local seen={}
         local style=ctx.style()
         for _,label in ipairs(frame:GetDescendants()) do
@@ -4374,8 +4398,10 @@ return function(ctx)
             local row=container.Parent
             local layout=row and row:FindFirstChildOfClass("UIListLayout")
             local name=cleanName(label.Text):gsub("^%b[]%s*",""):gsub("^@","")
-            local record=users[name] or displayNames[name]
-            if not layout or not record or not (record.armor or record.sword or record.ranged) then continue end
+            local player=users[name] or displayNames[name]
+            if not layout or not player then continue end
+            local record=self.settings.tabGear and self.gear[player]
+            if not hp and not (record and (record.armor or record.sword or record.ranged)) then continue end
             local entry=self.gearLabels[label]
             if not entry or entry.container~=container or entry.frame.Parent~=row then
                 if entry then removeStrip(entry) end
@@ -4384,14 +4410,16 @@ return function(ctx)
                 strip.BorderSizePixel=0
                 strip.LayoutOrder=100
                 local slots={}
-                for index,key in ipairs({"sword","armor","ranged"}) do
+                for _,key in ipairs({"sword","armor","ranged"}) do
                     local slot=host:Slot(strip,32)
                     slot.Frame.Name=key
-                    slot.Frame.Position=UDim2.new(0,3+(index-1)*32,0.5,-16)
                     slot.Icon.ImageTransparency=0.12
                     slots[key]=slot
                 end
-                entry={frame=strip,slots=slots,container=container,
+                local maximum=host:Text(strip,"MaxHP","",UDim2.new(0,38,1,0),nil,13)
+                maximum.TextXAlignment=Enum.TextXAlignment.Center
+                maximum.BackgroundTransparency=0.5
+                entry={frame=strip,slots=slots,maximum=maximum,container=container,
                     originalSize=container.Size,originalClip=container.ClipsDescendants}
                 container.ClipsDescendants=true
                 self.gearLabels[label]=entry
@@ -4401,9 +4429,19 @@ return function(ctx)
             background=Color3.new(background.R*0.68,background.G*0.68,background.B*0.68)
             entry.frame.BackgroundColor3=background
             entry.frame.BackgroundTransparency=math.min(container.BackgroundTransparency or 0.4,0.16)
-            local width=3*32+6
-            for key,slot in pairs(entry.slots) do
-                local item=record[key]
+            local offset=hp and 38 or 0
+            local width=offset+(self.settings.tabGear and 102 or 0)
+            entry.maximum.Visible=hp
+            if hp then
+                entry.maximum.Text=maxText(player,now)
+                entry.maximum.TextSize=#entry.maximum.Text>4 and 10 or 13
+                entry.maximum.BackgroundColor3=background
+                entry.maximum.TextColor3=host:Contrast(background)
+            end
+            for index,key in ipairs({"sword","armor","ranged"}) do
+                local slot=entry.slots[key]
+                slot.Frame.Position=UDim2.new(0,offset+3+(index-1)*32,0.5,-16)
+                local item=record and record[key] or nil
                 if item then
                     local itemType=item.itemType:lower()
                     local labelText=itemType:match("^([^_]+)_") or itemType
@@ -4527,7 +4565,7 @@ return function(ctx)
         local s=self.settings
         local frame
         if s.tabGear then self:TrackGear() end
-        if s.tabBeds or s.tabChests or s.tabGear then
+        if s.tabBeds or s.tabChests or s.tabGear or s.tabMaxHP then
             self:WatchGui()
             local screen=self.gui and self.gui:FindFirstChild("TabListScreenGui")
             if screen~=self.screen then
@@ -4572,6 +4610,7 @@ return function(ctx)
         end
     end
     function tab:Dispose()
+        table.clear(maxima)
         self:ClearGear()
         self:Clear()
         self:Unwatch()
