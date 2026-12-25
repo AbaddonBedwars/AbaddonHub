@@ -4247,6 +4247,34 @@ return function(ctx)
         list.FillDirection=Enum.FillDirection.Vertical;list.SortOrder=Enum.SortOrder.LayoutOrder
         self:Theme()
     end
+    -- Coalesce native tree construction into one lightweight mount, without waiting for the HUD poll.
+    function tab:QueueMount()
+        if not self.guiScope or self.mountPending==self.guiScope then return end
+        local scope=self.guiScope
+        self.mountPending=scope
+        ctx.runtime:Defer(function()
+            if self.mountPending~=scope then return end
+            self.mountPending=nil
+            if not scope.active or not self.settings.tabListEnabled then return end
+            local started=os.clock()
+            self:UpdateList(nil,true)
+            ctx.runtime:Measure("TabMount",started)
+            local frame=self.frame
+            if not frame or self.nextScan then return end
+            -- Give the native list its first frame before reading beds or chests.
+            local request={}
+            self.teamRequest=request
+            ctx.runtime:Delay(0,function()
+                if self.teamRequest~=request or not scope.active or self.frame~=frame or self.nextScan then return end
+                self.teamRequest=nil
+                if not self.screen or frame.Parent~=self.screen or self.screen.Parent~=self.gui then return end
+                local t=os.clock()
+                self.nextScan=t+0.65
+                self:Scan(frame,bridge:MatchGame(),true)
+                ctx.runtime:Measure("TabTeams",t)
+            end)
+        end)
+    end
     function tab:WatchGui()
         local gui=ctx.player:FindFirstChild("PlayerGui")
         if gui==self.gui then return end
@@ -4255,13 +4283,7 @@ return function(ctx)
         if not gui then return end
         self.guiScope=host:Scope()
         local function changed(child)
-            if child.Name~="TabListScreenGui" or self.pendingGui==self.guiScope then return end
-            local scope=self.guiScope
-            self.pendingGui=scope
-            ctx.runtime:Defer(function()
-                if self.pendingGui==scope then self.pendingGui=nil end
-                if scope.active then self:Tick() end
-            end)
+            if child.Name=="TabListScreenGui" then self:QueueMount() end
         end
         self.guiScope:Connect(gui.ChildAdded,changed)
         self.guiScope:Connect(gui.ChildRemoved,changed)
@@ -4302,6 +4324,7 @@ return function(ctx)
         self:Tick()
     end
     function tab:Unwatch()
+        self.mountPending=nil
         if self.guiScope then self.guiScope:Close();self.guiScope=nil end
         if self.screenScope then self.screenScope:Close();self.screenScope=nil end
         self.screen=nil
@@ -4333,7 +4356,7 @@ return function(ctx)
             return
         end
         if not row or not row.Parent then
-            row=box(block,"AbaddonTeamDetails")
+            row=box(nil,"AbaddonTeamDetails")
             row.LayoutOrder=10000
             self.rows[block]=row
         end
@@ -4387,6 +4410,7 @@ return function(ctx)
         local factor=available>0 and math.min(1,available/width) or 1
         row.Fit.Scale=factor
         row.Size=UDim2.new(1/factor,0,0,amounts and 48 or 36)
+        if row.Parent~=block then row.Parent=block end
     end
     function tab:Teams(gameState)
         local aliases,beds,chests={},{},{}
@@ -4506,6 +4530,42 @@ return function(ctx)
             end
         end
     end
+    local prepared={}
+    local columns={"sword","armor","ranged"}
+    local function newStrip()
+        local strip=Instance.new("Frame")
+        strip.Name="AbaddonPlayerEquipment"
+        strip.BorderSizePixel=0
+        strip.LayoutOrder=100
+        local maximum=host:Text(strip,"MaxHP","",UDim2.new(0,38,1,0),nil,13)
+        maximum.TextXAlignment=Enum.TextXAlignment.Center
+        maximum.BackgroundTransparency=0.5
+        local entry={frame=strip,maximum=maximum,slots={}}
+        return entry
+    end
+    local function newSlot(entry,key)
+        -- No amount, corner or extra text label for an equipment icon.
+        local frame=Instance.new("Frame",entry.frame)
+        frame.Name=key;frame.Size=UDim2.new(0,32,0,32)
+        frame.BackgroundTransparency=1;frame.BorderSizePixel=0;frame.Visible=false
+        local icon=host:Icon(frame,"Icon","",UDim2.new(1,-4,1,-4),UDim2.new(0,2,0,2))
+        icon.ImageTransparency=0.12;icon.ScaleType=Enum.ScaleType.Fit
+        local slot={Frame=frame,Icon=icon}
+        entry.slots[key]=slot
+        return slot
+    end
+    function tab:PrepareStrips()
+        local gear=self.settings.tabGear
+        if not gear and not self.settings.tabMaxHP then return end
+        local target=math.min(64,#ctx.Players:GetPlayers())
+        local started=os.clock()
+        for i=#prepared+1,math.min(target,#prepared+4) do
+            local entry=newStrip()
+            if gear then for _,key in ipairs(columns) do newSlot(entry,key) end end
+            prepared[i]=entry
+            if os.clock()-started>=0.0006 then break end
+        end
+    end
     local function removeStrip(entry)
         entry.frame:Destroy()
         if entry.container.Parent then
@@ -4518,6 +4578,8 @@ return function(ctx)
         table.clear(self.gearLabels)
     end
     function tab:ClearGear()
+        for _,entry in ipairs(prepared) do entry.frame:Destroy() end
+        table.clear(prepared)
         self:ClearGearLabels()
         for _,record in pairs(self.gear) do
             if record.handScope then record.handScope:Close() end
@@ -4590,16 +4652,9 @@ return function(ctx)
             local entry=self.gearLabels[label]
             if not entry or entry.container~=container or entry.frame.Parent~=row then
                 if entry then removeStrip(entry) end
-                local strip=Instance.new("Frame",row)
-                strip.Name="AbaddonPlayerEquipment"
-                strip.BorderSizePixel=0
-                strip.LayoutOrder=100
-                local slots={}
-                local maximum=host:Text(strip,"MaxHP","",UDim2.new(0,38,1,0),nil,13)
-                maximum.TextXAlignment=Enum.TextXAlignment.Center
-                maximum.BackgroundTransparency=0.5
-                entry={frame=strip,slots=slots,maximum=maximum,container=container,
-                    originalSize=container.Size,originalClip=container.ClipsDescendants}
+                entry=table.remove(prepared) or newStrip()
+                entry.container=container
+                entry.originalSize,entry.originalClip=container.Size,container.ClipsDescendants
                 container.ClipsDescendants=true
                 self.gearLabels[label]=entry
             end
@@ -4617,16 +4672,11 @@ return function(ctx)
                 entry.maximum.BackgroundColor3=background
                 entry.maximum.TextColor3=host:Contrast(background)
             end
-            for index,key in ipairs({"sword","armor","ranged"}) do
+            for index,key in ipairs(columns) do
                 local slot=entry.slots[key]
                 local item=record and record[key] or nil
                 if not slot and not self.settings.tabGear then continue end
-                if not slot then
-                    slot=host:Slot(entry.frame,32)
-                    slot.Frame.Name=key
-                    slot.Icon.ImageTransparency=0.12
-                    entry.slots[key]=slot
-                end
+                if not slot then slot=newSlot(entry,key) end
                 if slot.offset~=offset then
                     slot.offset=offset
                     slot.Frame.Position=UDim2.new(0,offset+3+(index-1)*32,0.5,-16)
@@ -4641,18 +4691,24 @@ return function(ctx)
                         labelText=itemType:find("crossbow",1,true) and "Xbow"
                             or itemType:gsub("_",""):find("headhunter",1,true) and "HH" or "Bow"
                     end
-                    host:Item(slot,{itemType=item.itemType,image=image,label=labelText},false)
-                    slot.Text.TextColor3=host:Contrast(background)
-                    slot.Icon.ScaleType=Enum.ScaleType.Fit
-                    slot.Text.TextWrapped=false
-                    slot.Text.TextTruncate=Enum.TextTruncate.AtEnd
-                    slot.Frame.BackgroundTransparency=1
+                    slot.Icon.Image=image
+                    slot.Icon.Visible=image~=""
+                    if image=="" then
+                        if not slot.Text then
+                            slot.Text=host:Text(slot.Frame,"ItemName","",UDim2.new(1,-2,1,-2),UDim2.new(0,1,0,1),9)
+                            slot.Text.TextTruncate=Enum.TextTruncate.AtEnd
+                        end
+                        slot.Text.Text=labelText
+                        slot.Text.TextColor3=host:Contrast(background)
+                    end
+                    if slot.Text then slot.Text.Visible=image=="" end
                 end
                 slot.Frame.Visible=item~=nil
             end
             local size=entry.originalSize
             container.Size=UDim2.new(size.X.Scale,size.X.Offset-width,size.Y.Scale,size.Y.Offset)
             entry.frame.Size=UDim2.new(0,width,1,0)
+            if entry.frame.Parent~=row then entry.frame.Parent=row end
             seen[label]=true
         end
         for label,entry in pairs(self.gearLabels) do
@@ -4683,9 +4739,9 @@ return function(ctx)
         end
         return self.index
     end
-    function tab:Scan(frame,state)
+    function tab:Scan(frame,state,alreadyMounted)
         for node in pairs(self.hidden) do if not node.Parent then self.hidden[node]=nil end end
-        self:GearRows(frame)
+        if not alreadyMounted then self:GearRows(frame) end
         local seen={}
         local style=ctx.style()
         local beds,chests,index
@@ -4695,7 +4751,8 @@ return function(ctx)
                 self.hidden[node]=true;node.Visible=false
             end
             if not beds or node.Name~="TeamName" or not node:IsA("TextLabel") then continue end
-            local block=node.Parent.Parent.Parent
+            local parent=node.Parent
+            local block=parent and parent.Parent and parent.Parent.Parent
             if not block or not block:FindFirstChildOfClass("UIListLayout") then continue end
             local key=teamKey(node.Text)
             local items
@@ -4772,13 +4829,17 @@ return function(ctx)
         for _,row in pairs(self.rows) do row:Destroy() end
         for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
         table.clear(self.rows);table.clear(self.hidden)
-        self.nodes=nil;self.nodesFrame=nil
+        self.nodes=nil;self.nodesFrame=nil;self.teamRequest=nil
         self.frame=nil;self.nextScan=nil;self:ResetIndex()
     end
-    function tab:UpdateList(state)
+    function tab:UpdateList(state,mountOnly)
         local s=self.settings
         local frame
-        if s.tabGear then self:TrackGear() end
+        if s.tabGear and not mountOnly then
+            local started=os.clock()
+            self:TrackGear()
+            ctx.runtime:Measure("TabEquipment",started)
+        end
         if s.tabBeds or s.tabChests or s.tabGear or s.tabMaxHP then
             self:WatchGui()
             local screen=self.gui and self.gui:FindFirstChild("TabListScreenGui")
@@ -4791,6 +4852,7 @@ return function(ctx)
                         if relevant(child) or child.Name=="TabListFrame" then
                             self.nodes=nil
                             self.nextScan=nil
+                            self:QueueMount()
                         end
                     end
                     self.screenScope:Connect(screen.DescendantAdded,invalidate)
@@ -4803,17 +4865,32 @@ return function(ctx)
             self:Clear()
             self.frame=frame
         end
-        if not frame then return end
+        if not frame then
+            if not mountOnly then self:PrepareStrips() end
+            return
+        end
         if next(self.hidden) and (not self.events.settings.tabEvents or not self.liveEvents) then
             for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
             table.clear(self.hidden)
         end
-        -- Build once even if hidden. The native screen toggles instantly with its children.
-        -- Subsequent data refreshes run on the HUD tick, never in the input handler.
+        -- Reuse the hidden native tree, or attach prepared strips to a replacement.
         local visible=self.screen.Enabled and frame.Visible
+        if mountOnly then
+            if not self.nextScan then
+                self:GearRows(frame)
+                if not s.tabBeds and not s.tabChests and not self.events.settings.tabEvents then
+                    self.nextScan=os.clock()+0.65
+                end
+            end
+            return
+        end
+        if not visible or not next(self.gearLabels) then self:PrepareStrips() end
         if not self.nextScan or (visible and os.clock()>=self.nextScan) then
+            self.teamRequest=nil
+            local started=os.clock()
             self.nextScan=os.clock()+0.65
             self:Scan(frame,state)
+            ctx.runtime:Measure("TabRefresh",started)
         end
     end
     function tab:Tick()
