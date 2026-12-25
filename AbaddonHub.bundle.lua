@@ -1155,9 +1155,14 @@ return function(ctx: any)
         if store and type(store.dispatch)=="function" then return pcall(store.dispatch,store,{type="InventorySelectHotbarSlot",slot=slot}) end
         return false
     end
-    function bridge:BlockIndex()
+    function bridge:BlockIndex(budget)
         local index={}
-        for _,block in ipairs(ctx.CollectionService:GetTagged("block")) do
+        local started=budget and os.clock()
+        for i,block in ipairs(ctx.CollectionService:GetTagged("block")) do
+            if budget and i%64==0 and os.clock()-started>=budget then
+                task.wait()
+                started=os.clock()
+            end
             local position=self:Position(block)
             if block:IsDescendantOf(ctx.workspace) and position then index[math.round(position.X/3)..","..math.round(position.Y/3)..","..math.round(position.Z/3)]=block end
         end
@@ -4250,7 +4255,13 @@ return function(ctx)
         if not gui then return end
         self.guiScope=host:Scope()
         local function changed(child)
-            if child.Name=="TabListScreenGui" then self:Tick() end
+            if child.Name~="TabListScreenGui" or self.pendingGui==self.guiScope then return end
+            local scope=self.guiScope
+            self.pendingGui=scope
+            ctx.runtime:Defer(function()
+                if self.pendingGui==scope then self.pendingGui=nil end
+                if scope.active then self:Tick() end
+            end)
         end
         self.guiScope:Connect(gui.ChildAdded,changed)
         self.guiScope:Connect(gui.ChildRemoved,changed)
@@ -4281,7 +4292,7 @@ return function(ctx)
             if self:Uses(key) then feature:Stop()
             elseif feature.settings[feature.enabledKey] then feature:Start() end
         end
-        if self:Uses("tabBeds") then bridge.wantBlocks=true else self.index=nil end
+        if self:Uses("tabBeds") then bridge.wantBlocks=true else self:ResetIndex() end
         if self.settings.tabListEnabled then
             bridge.wantMatchState=true
             bridge.nextDiscovery=0
@@ -4535,6 +4546,20 @@ return function(ctx)
         maxima[player]={character=character,expires=now+15,text=text}
         return text
     end
+    -- Cache only native labels. Inserting our own slots must not invalidate this list.
+    local function relevant(node)
+        return node.Name=="PlayerName" or node.Name=="TeamName" or node.Name=="MatchEventCountdown"
+    end
+    function tab:Nodes(frame)
+        if not self.nodes or self.nodesFrame~=frame then
+            local nodes={}
+            for _,node in ipairs(frame:GetDescendants()) do
+                if relevant(node) then table.insert(nodes,node) end
+            end
+            self.nodes,self.nodesFrame=nodes,frame
+        end
+        return self.nodes
+    end
     function tab:GearRows(frame)
         local hp=self.settings.tabMaxHP
         if not self.settings.tabGear and not hp then return end
@@ -4548,7 +4573,7 @@ return function(ctx)
         for p in pairs(maxima) do if users[cleanName(p.Name)]~=p then maxima[p]=nil end end
         local seen={}
         local style=ctx.style()
-        for _,label in ipairs(frame:GetDescendants()) do
+        for _,label in ipairs(self:Nodes(frame)) do
             if label.Name~="PlayerName" or not label:IsA("TextLabel") then continue end
             local container=label.Parent
             while container and container~=frame and container.Name~="PlayerNameContainer" do
@@ -4570,12 +4595,6 @@ return function(ctx)
                 strip.BorderSizePixel=0
                 strip.LayoutOrder=100
                 local slots={}
-                for _,key in ipairs({"sword","armor","ranged"}) do
-                    local slot=host:Slot(strip,32)
-                    slot.Frame.Name=key
-                    slot.Icon.ImageTransparency=0.12
-                    slots[key]=slot
-                end
                 local maximum=host:Text(strip,"MaxHP","",UDim2.new(0,38,1,0),nil,13)
                 maximum.TextXAlignment=Enum.TextXAlignment.Center
                 maximum.BackgroundTransparency=0.5
@@ -4600,16 +4619,29 @@ return function(ctx)
             end
             for index,key in ipairs({"sword","armor","ranged"}) do
                 local slot=entry.slots[key]
-                slot.Frame.Position=UDim2.new(0,offset+3+(index-1)*32,0.5,-16)
                 local item=record and record[key] or nil
+                if not slot and not self.settings.tabGear then continue end
+                if not slot then
+                    slot=host:Slot(entry.frame,32)
+                    slot.Frame.Name=key
+                    slot.Icon.ImageTransparency=0.12
+                    entry.slots[key]=slot
+                end
+                if slot.offset~=offset then
+                    slot.offset=offset
+                    slot.Frame.Position=UDim2.new(0,offset+3+(index-1)*32,0.5,-16)
+                end
                 if item then
                     local itemType=item.itemType:lower()
+                    local image=item.image or bridge:ItemImage(itemType) or ""
+                    if slot.itemType==itemType and slot.image==image and slot.bg==background and slot.Frame.Visible then continue end
+                    slot.itemType,slot.image,slot.bg=itemType,image,background
                     local labelText=itemType:match("^([^_]+)_") or itemType
                     if key=="ranged" then
                         labelText=itemType:find("crossbow",1,true) and "Xbow"
                             or itemType:gsub("_",""):find("headhunter",1,true) and "HH" or "Bow"
                     end
-                    host:Item(slot,{itemType=item.itemType,image=item.image,label=labelText},false)
+                    host:Item(slot,{itemType=item.itemType,image=image,label=labelText},false)
                     slot.Text.TextColor3=host:Contrast(background)
                     slot.Icon.ScaleType=Enum.ScaleType.Fit
                     slot.Text.TextWrapped=false
@@ -4627,6 +4659,30 @@ return function(ctx)
             if not seen[label] then removeStrip(entry);self.gearLabels[label]=nil end
         end
     end
+    function tab:ResetIndex()
+        if self.indexJob then
+            bridge:CancelJob(self.indexJob.thread)
+            self.indexJob=nil
+        end
+        self.index=nil
+    end
+    function tab:DefenseIndex()
+        if not self.indexJob and (not self.index or os.clock()>=self.indexExpires) then
+            local job={}
+            self.indexJob=job
+            job.thread=ctx.runtime:Defer(function()
+                if self.indexJob~=job then return end
+                local ok,result=pcall(bridge.BlockIndex,bridge,0.0008)
+                if self.indexJob~=job then return end
+                self.indexJob=nil
+                if not ok then return end
+                self.index=result
+                self.indexExpires=os.clock()+3
+                self.nextScan=nil
+            end)
+        end
+        return self.index
+    end
     function tab:Scan(frame,state)
         for node in pairs(self.hidden) do if not node.Parent then self.hidden[node]=nil end end
         self:GearRows(frame)
@@ -4634,7 +4690,7 @@ return function(ctx)
         local style=ctx.style()
         local beds,chests,index
         if self.settings.tabBeds or self.settings.tabChests then beds,chests=self:Teams(state) end
-        for _,node in ipairs(frame:GetDescendants()) do
+        for _,node in ipairs(self:Nodes(frame)) do
             if node.Name=="MatchEventCountdown" and self.events.settings.tabEvents and self.liveEvents and node:IsA("Frame") and node.Visible then
                 self.hidden[node]=true;node.Visible=false
             end
@@ -4647,10 +4703,7 @@ return function(ctx)
                 local bed=beds[key]
                 if bed then
                     if not bridge:Field("BlockController") and not bridge:Field("GetPlacedBlock") and not getgenv().getPlacedBlock then
-                        if not self.index or os.clock()>=self.indexExpires then
-                            self.index=bridge:BlockIndex();self.indexExpires=os.clock()+3
-                        end
-                        index=self.index
+                        index=index or self:DefenseIndex()
                     end
                     items=host.features.BedPlates:Scan(bed,index)
                 end
@@ -4719,7 +4772,8 @@ return function(ctx)
         for _,row in pairs(self.rows) do row:Destroy() end
         for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
         table.clear(self.rows);table.clear(self.hidden)
-        self.frame=nil;self.nextScan=nil;self.index=nil
+        self.nodes=nil;self.nodesFrame=nil
+        self.frame=nil;self.nextScan=nil;self:ResetIndex()
     end
     function tab:UpdateList(state)
         local s=self.settings
@@ -4733,22 +4787,31 @@ return function(ctx)
                 self.screen=screen
                 if screen then
                     self.screenScope=host:Scope()
-                    self.screenScope:Connect(screen:GetPropertyChangedSignal("Enabled"),function() self:Tick() end)
-                    self.screenScope:Connect(screen.DescendantAdded,function(child)
-                        if child.Name=="TabListFrame" or child.Name=="TeamName" or child.Name=="PlayerName" or child.Name=="MatchEventCountdown" then
+                    local function invalidate(child)
+                        if relevant(child) or child.Name=="TabListFrame" then
+                            self.nodes=nil
                             self.nextScan=nil
                         end
-                    end)
+                    end
+                    self.screenScope:Connect(screen.DescendantAdded,invalidate)
+                    self.screenScope:Connect(screen.DescendantRemoving,invalidate)
                 end
             end
-            frame=screen and screen.Enabled and screen:FindFirstChild("TabListFrame") or nil
-            if frame and not frame.Visible then frame=nil end
+            frame=screen and screen:FindFirstChild("TabListFrame") or nil
         end
-        if frame~=self.frame or (next(self.hidden) and (not self.events.settings.tabEvents or not self.liveEvents)) then
+        if frame~=self.frame then
             self:Clear()
             self.frame=frame
         end
-        if frame and os.clock()>=(self.nextScan or 0) then
+        if not frame then return end
+        if next(self.hidden) and (not self.events.settings.tabEvents or not self.liveEvents) then
+            for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
+            table.clear(self.hidden)
+        end
+        -- Build once even if hidden. The native screen toggles instantly with its children.
+        -- Subsequent data refreshes run on the HUD tick, never in the input handler.
+        local visible=self.screen.Enabled and frame.Visible
+        if not self.nextScan or (visible and os.clock()>=self.nextScan) then
             self.nextScan=os.clock()+0.65
             self:Scan(frame,state)
         end
