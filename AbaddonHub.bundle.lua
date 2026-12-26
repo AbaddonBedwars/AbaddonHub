@@ -79,7 +79,7 @@ return function(runtime, tweens)
     function skin:Motion(o,props,instant)
         local old=self.running[o]
         if old then self.running[o]=nil;old.link:Disconnect();old.tween:Cancel() end
-        if instant or runtime.disableAnimations or not self.active then paint(o,props);return end
+        if runtime.menuHidden or instant or runtime.disableAnimations or not self.active then paint(o,props);return end
         local t=tweens:Create(o,TweenInfo.new(.17,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),props)
         local job={tween=t,goal=props}
         self.running[o]=job
@@ -505,6 +505,7 @@ return {
     cropEnabled={type="boolean",default=false},
     itemEnabled={type="boolean",default=false},
     itemPots={type="boolean",default=false},itemTraps={type="boolean",default=false},
+    itemMaxDistance={type="number",min=32,max=500,step=1,default=180},
     itemTesla={type="boolean",default=true},itemYourTraps={type="boolean",default=true},
     espInfoName={type="boolean",default=true}, espInfoHand={type="boolean",default=true},
     espInfoArmor={type="boolean",default=true}, espInfoKit={type="boolean",default=true},
@@ -1267,10 +1268,16 @@ return function(ctx, factories)
         if self.info then self.info:Dispose() end
         for _,animation in pairs(self.animations) do if animation.tween then animation.tween:Cancel() end end
         table.clear(self.animations)
+        ctx.kits:Close()
+        if ctx.overlay then ctx.overlay:Close() end
         if ctx.bridge.Dispose then ctx.bridge:Dispose() end
         table.clear(self.windows);table.clear(self.refreshers)
     end
     ctx.bridge=factories.BedwarsBridge(ctx)
+    if ctx.runtime.espGui then
+        ctx.overlay=factories.SharedESP(ctx,ctx.runtime.espGui);ctx.runtime.overlay=ctx.overlay
+    end
+    ctx.kits=factories.MatchKitRegistry(ctx);ctx.runtime.kits=ctx.kits
     host.features.CheatDetector=factories.CheatDetector(ctx)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
@@ -1443,6 +1450,7 @@ return function(ctx: any)
             local store=ok and clientStore(value)
             if store then
                 self.modules.Store=store
+                if ctx.kits then ctx.kits:Schedule() end
                 self.moduleErrors.Store=nil
             else
                 self.moduleErrors.Store=ok and "ClientStore unavailable" or tostring(value)
@@ -1529,11 +1537,21 @@ return function(ctx: any)
                         self.moduleErrors[key]=not ok and tostring(value) or nil
                         if ctx.runtime.active and ok and type(value)=="table" then
                             self.modules[key]=value[key] or (key=="SyncEvents" and value.ClientSyncEvents) or value.default or value
+                            if ctx.kits and (key=="BedwarsKitMeta" or key=="Store") then ctx.kits:Schedule() end
                             if key=="InventoryUtil" and type(self.modules[key])=="table" then
                                 local exported=self.modules[key]
                                 self.modules[key]=exported.InventoryUtil or exported.default or exported
                             end
-                            if key=="ItemMeta" then self.modules.ItemMeta=value.items or value.ItemMeta or (not value.getItemMeta and value);self.modules.GetItemMeta=value.getItemMeta end
+                            if key=="ItemMeta" then
+                                self.modules.ItemMeta=value.items or value.ItemMeta or (not value.getItemMeta and value)
+                                self.modules.GetItemMeta=value.getItemMeta
+                                if ctx.host.features.ItemESP then ctx.host.features.ItemESP.dirty=true end
+                                local crop=ctx.host.features.CropESP
+                                if crop and crop.scope then
+                                    for _,r in pairs(crop.records) do r.sourceName=nil end
+                                    crop:Update()
+                                end
+                            end
                             if key=="StatusEffectMeta" then self.modules[key]=value.StatusEffectType or value.StatusEffectMeta end
                             if key=="BlockController" then self.modules[key]=value.BlockEngine or value.default or (type(value.getStore)=="function" and value or nil) end
                             if key=="Knit" and type(value.setup)=="function" then
@@ -2276,7 +2294,7 @@ return function(ctx: any)
         local previous=active[key]
         active[key]=itemSlots[key] or legacy[key]
         if previous==active[key] then return end
-        local needed=active.desert_pot or active.tesla_trap
+        local needed=next(active)~=nil
         if not needed and blockScope then blockScope:Close();blockScope=nil end
         for part,watch in pairs(tracked) do
             if not needed or watch==previous then removed(part) end
@@ -3377,7 +3395,10 @@ return function(ctx,spec)
         local item=bridge:ItemMetadata(object.Name)
         return type(item)=="table" and type(item.displayName)=="string" and item.displayName or object.Name:gsub("_"," ")
     end
-    function feature:Add(object)
+    function feature:Allocate(object)
+        if ctx.overlay then
+            self.serial=(self.serial or 0)+1;self.records[object]={order=self.serial};return
+        end
         if self.records[object] then return end
         if self.pool and #self.pool>0 then
             local r=table.remove(self.pool)
@@ -3410,10 +3431,71 @@ return function(ctx,spec)
         Instance.new("UICorner",label).CornerRadius=UDim.new(0,5)
         self.records[object]={billboard=billboard,label=label}
     end
+    function feature:NeedsPoll()
+        if spec.kind~="item" or not next(self.records) then return false end
+        if self.dirty then return true end
+        -- Physics can move unanchored drops without firing a property signal.
+        if self.moving then
+            for _,r in pairs(self.records) do
+                if r.inWorld and r.part and not r.part.Anchored and r.pos~=r.part.Position then return true end
+            end
+        end
+        return false
+    end
+    function feature:Add(object)
+        if self.records[object] then return end
+        self:Allocate(object)
+        local r=self.records[object]
+        local scope=ctx.host:Scope();r.scope=scope
+        local function changed()
+            r.rebind=true
+            if self.records[object]~=r then return end
+            if spec.kind=="item" then self.dirty=true else self:Update(nil,object) end
+        end
+        local function bind()
+            r.rebind=false
+            local part=bridge:Part(object)
+            if r.part~=part then
+                if r.binding then r.binding:Close() end
+                r.part=part
+                if part then
+                    r.binding=ctx.host:Scope()
+                    r.binding:Connect(part:GetPropertyChangedSignal("Position"),changed)
+                    r.binding:Connect(part:GetPropertyChangedSignal("Anchored"),changed)
+                    if part~=object then r.binding:Connect(part.AncestryChanged,changed) end
+                end
+            end
+            r.inWorld=part and part:IsDescendantOf(ctx.workspace)
+        end
+        r.bind=bind;bind()
+        scope:Connect(object.AncestryChanged,changed)
+        scope:Connect(object.Destroying,function() self:Remove(object) end)
+        scope:Connect(object:GetPropertyChangedSignal("Name"),changed)
+        if object:IsA("Model") then
+            scope:Connect(object:GetPropertyChangedSignal("PrimaryPart"),changed)
+            scope:Connect(object.ChildAdded,changed);scope:Connect(object.ChildRemoved,changed)
+        end
+        if spec.kind=="hive" then
+            r.level=object:GetAttribute("Level")
+            scope:Connect(object:GetAttributeChangedSignal("Level"),function()
+                r.level=object:GetAttribute("Level");self:Update(nil,object)
+            end)
+        elseif spec.kind=="item" then
+            for _,key in ipairs({"Amount","amount","ItemType","itemType"}) do
+                scope:Connect(object:GetAttributeChangedSignal(key),changed)
+            end
+            self.dirty=true
+        end
+    end
     function feature:Remove(object)
         local record=self.records[object]
         if not record then return end
         self.records[object]=nil
+        self.dirty=true
+        record.scope:Close()
+        if record.binding then record.binding:Close() end
+        record.part=nil;record.binding=nil;record.bind=nil
+        if ctx.overlay then ctx.overlay:Drop(record);return end
         if self.pool and #self.pool<32 then
             record.billboard.Enabled=false;record.billboard.Adornee=nil
             table.insert(self.pool,record)
@@ -3424,6 +3506,33 @@ return function(ctx,spec)
         self.scope=ctx.host:Scope();self.records={}
         self.pool={}
         self.folder=self.scope:Own(Instance.new("Folder",ctx.gui));self.folder.Name="Abaddon_"..spec.name
+        if spec.kind~="item" then
+            local kits=ctx.kits
+            local function accepts(object)
+                local key=spec.kind=="hive" and "beehive" or object.Name
+                return kits.allKits[kits.owners[key]]==true
+            end
+            self.unsubscribe=kits:OnChanged(self,function()
+                local needed=false
+                for _,id in ipairs(kits.tags[spec.tag]) do
+                    if kits.allKits[kits.owners[id]] then needed=true;break end
+                end
+                if needed then
+                    if self.watch then self.recheck() else
+                        if spec.kind=="crop" then bridge:Discover() end
+                        self.watch=ctx.host:Scope()
+                        self.recheck=kits:Watch(self.watch,spec.tag,2,accepts,function(obj)
+                            self:Add(obj);self:Update(nil,obj)
+                        end,function(obj) self:Remove(obj) end)
+                    end
+                elseif self.watch then
+                    self.watch:Close();self.watch=nil;self.recheck=nil
+                    for _,r in ipairs(self.pool) do r.billboard:Destroy() end
+                    table.clear(self.pool)
+                end
+            end)
+            return
+        end
         bridge:Discover()
         for _,object in ipairs(ctx.CollectionService:GetTagged(spec.tag)) do self:Add(object) end
         self.scope:Connect(ctx.CollectionService:GetInstanceAddedSignal(spec.tag),function(object) self:Add(object) end)
@@ -3431,16 +3540,17 @@ return function(ctx,spec)
         self:Update()
     end
     function feature:Theme() if self.scope then self:Update() end end
-    function feature:Update()
+    function feature:Update(dt,only)
         if not self.scope or not next(self.records) then return end
         local style=ctx.style()
         local textSize=14
         local color=ctx.host:Contrast(style.background)
         if spec.updateItems then return spec.updateItems(self,style,color) end
-        for object,record in pairs(self.records) do
+        for object,record in pairs(only and {[only]=self.records[only]} or self.records) do
             if not object.Parent then self:Remove(object);continue end
-            local part=bridge:Part(object)
-            local position=part and part.Position
+            if not only or record.rebind then record.bind() end
+            local part=record.part
+            local position=record.inWorld and part.Position
             if spec.kind=="crop" and record.sourceName~=object.Name then
                 record.sourceName=object.Name;record.displayName=self:Name(object)
             end
@@ -3448,15 +3558,28 @@ return function(ctx,spec)
             local visible=part~=nil and position~=nil
             local billboard=record.billboard
             if not visible then
-                if billboard.Enabled then billboard.Enabled=false end
+                if ctx.overlay then ctx.overlay:Drop(record) elseif billboard.Enabled then billboard.Enabled=false end
                 continue
             end
-            if billboard.Adornee~=part then billboard.Adornee=part end
+            if billboard and billboard.Adornee~=part then billboard.Adornee=part end
             local text=name
             if spec.kind=="hive" then
-                local level=object:GetAttribute("Level")
+                local level=record.level
                 level=finite(level) and math.max(0,math.floor(level)) or 0
                 text=tostring(level)
+            end
+            if ctx.overlay then
+                if not widths[text] then
+                    local width=#text*textSize*.65+10
+                    if okService then
+                        local ok,b=pcall(textService.GetTextSize,textService,text,textSize,Enum.Font.GothamBold,Vector2.new(1000,100))
+                        if ok then width=b.X+10 end
+                    end
+                    widths[text]=math.min(width,600)
+                end
+                record.pos=position
+                ctx.overlay:Set(record,position+Vector3.new(0,1,0),180,text,color,style.background,widths[text],22)
+                continue
             end
             if not billboard.Enabled then billboard.Enabled=true end
             if record.text==text and record.background==style.background and record.size==textSize then continue end
@@ -3479,6 +3602,9 @@ return function(ctx,spec)
         end
     end
     function feature:Stop()
+        if self.unsubscribe then self.unsubscribe();self.unsubscribe=nil end
+        if self.watch then self.watch:Close();self.watch=nil;self.recheck=nil end
+        for obj in pairs(self.records) do self:Remove(obj) end
         if self.scope then self.scope:Close();self.scope=nil end
         self.records={};self.folder=nil;self.pool=nil
     end
@@ -3496,7 +3622,7 @@ return function(ctx)
 end
     end)()
     factories.ItemESP = (function()
--- Nearby drops share an anchor and a centered row. Keep each slot owned by its original billboard.
+-- Nearby drops share an anchor and a centered row. Cache static positions and re-group only after changes.
 return function(ctx)
     local radius,step=3,40
     local function groupFor(grid,pos,part)
@@ -3528,17 +3654,21 @@ return function(ctx)
     end
 
     local function updateItems(feature,style,color)
+        feature.dirty=false;feature.moving=false
         local drops,grid,groups={},{},{}
         for obj,r in pairs(feature.records) do
             if not obj.Parent then feature:Remove(obj);continue end
-            local part=ctx.bridge:Part(obj)
-            local pos=part and part.Position
+            if r.rebind then r.bind() end
+            local part=r.part
+            local pos=r.inWorld and part.Position
+            r.pos=pos
+            if part and not part.Anchored then feature.moving=true end
             local amount=obj:GetAttribute("Amount") or obj:GetAttribute("amount") or 1
             if type(amount)~="number" or amount~=amount or math.abs(amount)==math.huge then amount=1 end
             local key=obj:GetAttribute("ItemType") or obj:GetAttribute("itemType") or obj.Name
             local image=pos and pos.Y>-200 and amount>=1 and type(key)=="string" and ctx.bridge:ItemImage(key)
             if type(image)~="string" or image=="" then
-                if r.billboard.Enabled then r.billboard.Enabled=false end
+                if ctx.overlay then ctx.overlay:Drop(r) elseif r.billboard.Enabled then r.billboard.Enabled=false end
                 continue
             end
             table.insert(drops,{record=r,part=part,pos=pos,key=key,image=image,total=math.floor(amount)})
@@ -3550,7 +3680,7 @@ return function(ctx)
             local first=group.types[drop.key]
             if first then
                 first.total+=drop.total
-                if drop.record.billboard.Enabled then drop.record.billboard.Enabled=false end
+                if ctx.overlay then ctx.overlay:Drop(drop.record) elseif drop.record.billboard.Enabled then drop.record.billboard.Enabled=false end
             else
                 if #group.slots==0 then table.insert(groups,group) end
                 group.types[drop.key]=drop
@@ -3561,7 +3691,13 @@ return function(ctx)
             local count=#group.slots
             for index,drop in ipairs(group.slots) do
                 local r=drop.record
+                if ctx.overlay then
+                    ctx.overlay:Set(r,group.position+Vector3.new(0,1,0),feature.settings.itemMaxDistance,
+                        tostring(drop.total),color,style.background,36,46,drop.image,(index-(count+1)/2)*step)
+                    continue
+                end
                 local gui,slot=r.billboard,r.slot
+                gui.MaxDistance=feature.settings.itemMaxDistance
                 if gui.Adornee~=group.anchor then gui.Adornee=group.anchor end
                 if r.count~=count or r.index~=index then
                     gui.Size=UDim2.new(0,36+(count-1)*step,0,46)
@@ -3586,7 +3722,7 @@ return function(ctx)
     end
     local feature=ctx.host.factories.TaggedESP(ctx,{name="ItemESP",prefix="item",kind="item",tag="ItemDrop",updateItems=updateItems})
     feature.options={{"itemEnabled","Enabled"},{"itemPots","Pots"},{"itemTraps","Traps"},
-        {"itemTesla","Tesla Trap"},{"itemYourTraps","Your traps"}}
+        {"itemTesla","Tesla Trap"},{"itemYourTraps","Your traps"},{"itemMaxDistance","Max distance"}}
     function feature:VisibleSetting(key)
         if key=="itemTesla" or key=="itemYourTraps" then return self.settings.itemTraps end
         return true
@@ -3598,6 +3734,7 @@ return function(ctx)
     local lastFrame,lastViewport,lastFov
     local renderScope
     local function release(r)
+        if ctx.overlay then ctx.overlay:Drop(r);return end
         if not r.gui then return end
         local pool=free[r.label]
         r.gui.Enabled=false;r.gui.Adornee=nil
@@ -3620,6 +3757,7 @@ return function(ctx)
             end
             Instance.new("UICorner",label).CornerRadius=UDim.new(0,5)
         end
+        gui.MaxDistance=feature.settings.itemMaxDistance
         gui.StudsOffsetWorldSpace=r.offset
         gui.Adornee=r.part;gui.Enabled=true
         r.gui=gui
@@ -3643,6 +3781,7 @@ return function(ctx)
             if not moved and not r.dirty then continue end
             r.dirty=false
             local visible=r.inWorld and r.pos.Y>-200 and (not r.mine or feature.settings.itemYourTraps)
+            if visible and frame and frame.Position then visible=(frame.Position-r.pos).Magnitude<=feature.settings.itemMaxDistance end
             if visible and viewport then
                 local p=camera:WorldToViewportPoint(r.point)
                 visible=p.Z>0.1 and p.X>=-64 and p.Y>=-64 and p.X<=viewport.X+64 and p.Y<=viewport.Y+64
@@ -3653,6 +3792,13 @@ return function(ctx)
         end
     end
     local function dirty(r)
+        if ctx.overlay then
+            if not r.inWorld or r.pos.Y<=-200 or (r.mine and not feature.settings.itemYourTraps) then release(r);return end
+            local image=r.label=="Pot" and (ctx.kitIcons or {}).desert_pot or nil
+            ctx.overlay:Set(r,r.point,feature.settings.itemMaxDistance,image and "" or r.label,
+                Color3.new(1,1,1),Color3.fromRGB(20,20,20),image and 36 or 52,image and 36 or 24,image)
+            return
+        end
         r.dirty=true;version+=1
     end
     local function owner(r)
@@ -3676,6 +3822,9 @@ return function(ctx)
             if not r.inWorld then release(r) end
         end
         scope:Connect(part.AncestryChanged,ancestry)
+        scope:Connect(part:GetPropertyChangedSignal("Position"),function()
+            r.pos=part.Position;r.point=r.pos+offset;dirty(r)
+        end)
         ancestry()
         if r.label=="Tesla" then
             owner(r)
@@ -3691,6 +3840,7 @@ return function(ctx)
     end
     function feature:Changed()
         if not self.scope then return end
+        self.dirty=true
         local enabled={desert_pot=self.settings.itemPots,tesla_trap=self.settings.itemTraps and self.settings.itemTesla}
         for key,on in pairs(enabled) do
             if on and not subscriptions[key] then
@@ -3705,13 +3855,13 @@ return function(ctx)
         end
         if not renderScope then
             renderScope=ctx.host:Scope()
-            renderScope:Connect(ctx.RunService.PreRender or ctx.RunService.RenderStepped,render)
+            if not ctx.overlay then renderScope:Connect(ctx.RunService.PreRender or ctx.RunService.RenderStepped,render) end
             renderScope:Connect(ctx.player:GetAttributeChangedSignal("Team"),function()
                 for _,r in pairs(records) do if r.label=="Tesla" then owner(r) end end
             end)
         end
         for _,r in pairs(records) do dirty(r) end
-        render()
+        if not ctx.overlay then render() end
     end
     function feature:Start()
         if self.scope then return end
@@ -3804,7 +3954,32 @@ return function(ctx)
         if self.scope then return end
         self.scope=ctx.host:Scope();self.pending={};self.traces={};bridge:Discover()
         self.folder=self.scope:Own(Instance.new("Folder",ctx.workspace));self.folder.Name="Abaddon_ProjectileTracers"
-        self.scope:Connect(ctx.workspace.DescendantAdded,function(projectile) self:Add(projectile) end)
+        local scope=self.scope
+        local function launched(event)
+            if type(event)~="table" then return end
+            local shooter=event.shooter
+            if shooter and shooter~=ctx.player.Character and shooter~=ctx.player and tonumber(shooter)~=ctx.player.UserId then return end
+            local metas=bridge:Field("ProjectileMeta")
+            local meta=type(metas)=="table" and metas[event.projectileType]
+            if shooter and ctx.player.Character and type(meta)=="table" and typeof(event.origin)=="Vector3"
+                and typeof(event.launchVelocity)=="Vector3" then
+                if self:Spawn(ctx.player.Character,{Position=event.origin,AssemblyLinearVelocity=event.launchVelocity},meta) then return end
+            end
+            if typeof(event.projectile)=="Instance" then self:Add(event.projectile) end
+        end
+        local function bind()
+            return bridge:ConnectEvent(scope,bridge:ProjectileSignal(),launched)
+        end
+        if not bind() then
+            self.retry=ctx.runtime:Delay(.5,function()
+                self.retry=nil
+                if not scope.active or bind() then return end
+                scope:Connect(ctx.workspace.DescendantAdded,function(obj)
+                    if not (obj:IsA("BasePart") or obj:IsA("Model")) then return end
+                    self:Add(obj)
+                end)
+            end)
+        end
     end
     function feature:Update()
         if not self.scope then return end
@@ -3831,6 +4006,7 @@ return function(ctx)
         for _,trace in ipairs(self.traces) do for _,part in ipairs(trace.parts) do part.Color=color end end
     end
     function feature:Stop()
+        if self.retry then bridge:CancelJob(self.retry);self.retry=nil end
         if self.scope then self.scope:Close();self.scope=nil end
         self.folder=nil;self.pending={};self.traces={}
     end
@@ -4124,66 +4300,71 @@ return function(ctx)
     local tag="iron_ore_mesh_block"
     function ore:Remove(object)
         local record=self.records[object]
-        if record then record.scope:Close();self.records[object]=nil end
+        if record then
+            if ctx.overlay then ctx.overlay:Drop(record) end
+            if record.binding then record.binding:Close() end
+            record.scope:Close();self.records[object]=nil;self.dirty=true
+        end
     end
     function ore:Add(object)
         if not self.scope or self.records[object] then return end
         local record={scope=ctx.host:Scope()};self.records[object]=record
         record.scope:Connect(object.Destroying,function() self:Remove(object) end)
+        local function cache()
+            local p=object:IsA("BasePart") and object or object:IsA("Model") and object.PrimaryPart
+            if p~=record.part then
+                if record.binding then record.binding:Close() end
+                record.part=p
+                if p then
+                    local binding=ctx.host:Scope();record.binding=binding
+                    binding:Connect(p:GetPropertyChangedSignal("Position"),cache)
+                    binding:Connect(p:GetPropertyChangedSignal("Transparency"),cache)
+                    binding:Connect(p.AncestryChanged,cache)
+                end
+            end
+            record.pos=p and p.Position
+            record.inWorld=p and p:IsDescendantOf(ctx.workspace)
+            self.dirty=true
+        end
+        local function health()
+            record.health=object:GetAttribute("Health");self.dirty=true
+        end
+        record.scope:Connect(object:GetAttributeChangedSignal("Health"),health)
+        if object:IsA("Model") then record.scope:Connect(object:GetPropertyChangedSignal("PrimaryPart"),cache) end
+        cache();health()
     end
-    function ore:Update()
+    function ore:Update(tick)
         if not self.scope then return end
         local camera=ctx.camera and ctx.camera()
         local origin=camera and camera.CFrame.Position
-        local nearest={}
-        for object,record in pairs(self.records) do
-            if not ctx.CollectionService:HasTag(object,tag) then
-                self:Remove(object);continue
-            end
-            local part=object:IsA("BasePart") and object or object:IsA("Model") and object.PrimaryPart
-            local health=object:GetAttribute("Health")
-            local visible=part and part:IsA("BasePart") and part:IsDescendantOf(ctx.workspace)
-                and (part.Transparency or 0)<1 and (type(health)~="number" or health>0)
-            local distance=visible and origin and (part.Position-origin).Magnitude or 0
-            if not visible or distance>180 then
-                if record.highlight then record.highlight.Enabled=false end
-                continue
-            end
-            record.distance=distance;record.part=part
+        if tick and not self.dirty and self.origin==origin then return end
+        self.dirty=false;self.origin=origin
+        local nearest,selected={},{}
+        for _,r in pairs(self.records) do
+            if not r.inWorld or (r.part.Transparency or 0)>=1 or (type(r.health)=="number" and r.health<=0) then continue end
+            r.distance=origin and (r.pos-origin).Magnitude or 0
+            if r.distance>180 then continue end
             local i=#nearest+1
-            while i>1 and nearest[i-1].distance>distance do i-=1 end
+            while i>1 and nearest[i-1].distance>r.distance do i-=1 end
             if i<=16 then
-                table.insert(nearest,i,record)
-                if #nearest>16 then
-                    local last=table.remove(nearest)
-                    if last.highlight then last.highlight.Enabled=false end
-                end
-            elseif record.highlight then record.highlight.Enabled=false end
-        end
-        local spare=16-#nearest
-        for _,record in pairs(self.records) do
-            if record.highlight and not table.find(nearest,record) and record.highlight.Parent then
-                if spare>0 then spare-=1
-                else record.scope.objects[record.highlight]=nil;record.highlight:Destroy() end
+                table.insert(nearest,i,r)
+                if #nearest>16 then table.remove(nearest) end
             end
         end
+        for _,r in ipairs(nearest) do selected[r]=true end
         local accent=ctx.style().accent
-        for _,record in ipairs(nearest) do
-            local part=record.part
-            local highlight=record.highlight
-            if not highlight or highlight.Parent~=self.folder then
-                if highlight then record.scope.objects[highlight]=nil;highlight:Destroy() end
-                local manager=ctx.runtime.highlights
-                if manager and manager.Reserve then highlight=manager:Reserve(1) else highlight=Instance.new("Highlight") end
-                record.highlight=highlight
-                if not highlight then continue end
-                record.scope:Own(highlight);highlight.Parent=self.folder
-                highlight.Name="Abaddon_OreHighlight";highlight.FillTransparency=1
-                highlight.OutlineTransparency=0;highlight.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop
-            end
-            if not highlight.Enabled then highlight.Enabled=true end
-            if highlight.Adornee~=part then highlight.Adornee=part end
-            if highlight.OutlineColor~=accent then highlight.OutlineColor=accent end
+        for _,r in pairs(self.records) do
+            if ctx.overlay then
+                if selected[r] then ctx.overlay:Set(r,r.pos,180,"◇",accent,ctx.style().background,20,20)
+                else ctx.overlay:Drop(r) end
+            elseif selected[r] then
+                if not r.box or not r.box.Parent then
+                    if r.box then r.scope.objects[r.box]=nil end
+                    r.box=r.scope:Own(Instance.new("BoxHandleAdornment",self.folder))
+                    r.box.AlwaysOnTop=true;r.box.ZIndex=1;r.box.Transparency=.65
+                end
+                r.box.Adornee=r.part;r.box.Size=r.part.Size;r.box.Color3=accent;r.box.Visible=true
+            elseif r.box then r.box.Visible=false end
         end
     end
     function ore:Theme() self:Update() end
@@ -4194,7 +4375,7 @@ return function(ctx)
         self.scope:Connect(ctx.CollectionService:GetInstanceAddedSignal(tag),function(object) self:Add(object) end)
         self.scope:Connect(ctx.CollectionService:GetInstanceRemovedSignal(tag),function(object) self:Remove(object) end)
         local elapsed=0
-        self.scope:Connect(ctx.RunService.Heartbeat,function(dt) elapsed=elapsed+dt;if elapsed>=0.5 then elapsed=0;self:Update() end end)
+        self.scope:Connect(ctx.RunService.Heartbeat,function(dt) elapsed=elapsed+dt;if elapsed>=0.5 then elapsed=0;self:Update(true) end end)
         self:Update()
     end
     function ore:Stop()
@@ -5631,26 +5812,11 @@ local variants={
     Thorns="thorns", Mushrooms="mushrooms", Flower="wild_flower",
     CritStar="crit_star", VitalityStar="vitality_star",
 }
-local function kits(value)
-    local list,seen={},{}
-    if type(value)=="string" then
-        for token in value:gmatch("[^,]+") do
-            local id=token:lower():match("^%s*(.-)%s*$")
-            if id~="" and id~="none" and id~="random" and not seen[id] then
-                seen[id]=true
-                table.insert(list,id)
-            end
-        end
-    end
-    table.sort(list)
-    return list
-end
-
 return function(ctx)
     local host,bridge,world,collection=ctx.host,ctx.bridge,ctx.workspace,ctx.CollectionService
     local feature={title="Kit Resources ESP",enabledKey="kitEsp",
         options={{"kitEsp","Enabled"},{"kitDesertPot","Desert Pot"}}}
-    local session,resources,signature,store,storeConnection
+    local session,resources,signature,unsubscribe
     local records,active={},{}
     local pool={}
     local function recycle(gui)
@@ -5729,6 +5895,11 @@ return function(ctx)
     local function watch(id,info)
         local tag=info.Tag
         local function insert(obj) add(obj,id,info,tag) end
+        if tag=="beehive" or tag=="HarvestableCrop" then
+            ctx.kits:Watch(resources,tag,1,function(obj) return not info.FilterName or info.FilterName==obj.Name end,
+                insert,function(obj) remove(obj,tag) end)
+            return
+        end
         resources:Connect(collection:GetInstanceAddedSignal(tag),insert)
         resources:Connect(collection:GetInstanceRemovedSignal(tag),function(obj) remove(obj,tag) end)
         for _,obj in ipairs(collection:GetTagged(tag)) do insert(obj) end
@@ -5801,47 +5972,10 @@ return function(ctx)
         end
     end
 
-    local function detach()
-        local c=storeConnection
-        storeConnection,store=nil,nil
-        if c then pcall(function() (c.Disconnect or c.disconnect)(c) end) end
-    end
     local function refresh(force)
-        local owner=session
-        if not owner then return end
-        local raw=ctx.player:GetAttribute("PlayingAsKits")
-        if type(raw)=="string" and raw:find("%S") then
-            detach()
-            apply(kits(raw),force)
-            return
-        end
-        local nextStore=bridge:KitStore()
-        if nextStore~=store then
-            detach()
-            store=nextStore
-            if store and store.changed then
-                local signal=store.changed
-                local connect=signal.Connect or signal.connect
-                if connect then
-                    storeConnection=connect(signal,function()
-                        if owner.active and store==nextStore then refresh(false) end
-                    end)
-                end
-            end
-        end
-        local value
-        if store then
-            local ok,state=pcall(store.getState,store)
-            if ok and type(state)=="table" and type(state.Bedwars)=="table" then value=state.Bedwars.kit end
-        elseif not owner.pending then
-            bridge:LoadStore()
-            owner.pending=true
-            ctx.runtime:Delay(1.5,function()
-                owner.pending=false
-                if owner.active then refresh(false) end
-            end)
-        end
-        apply(kits(value),force)
+        local list={}
+        for id in pairs(ctx.kits.ownKits) do table.insert(list,id) end
+        table.sort(list);apply(list,force)
     end
     function feature:Changed() updatePots() end
     function feature:Start()
@@ -5849,7 +5983,7 @@ return function(ctx)
         session=host:Scope()
         updatePots()
         local owner=session
-        session:Connect(ctx.player:GetAttributeChangedSignal("PlayingAsKits"),function() refresh(false) end)
+        unsubscribe=ctx.kits:OnChanged(owner,function() refresh(false) end)
         local env=getgenv()
         local api={
             GetActiveKits=function() return owner.active and table.clone(active) or {} end,
@@ -5874,14 +6008,107 @@ return function(ctx)
         if session then session:Close();session=nil end
         updatePots()
         lastNotice=nil
-        detach()
+        if unsubscribe then unsubscribe();unsubscribe=nil end
         clear()
         for _,gui in ipairs(pool) do gui:Destroy() end;table.clear(pool)
     end
     return feature
 end
     end)()
-    factories.StrategicTracker = (function()
+    factories.SharedESP = (function()
+-- One camera pass for every world label. No instances for unprojected entries.
+return function(ctx,gui)
+    local rows,free={},{}
+    local service={rows=rows,pool=free}
+    local scope,last,viewport,fov,camera,dirty
+    gui.IgnoreGuiInset=true
+    gui.ResetOnSpawn=false
+    local function release(r)
+        local slot=r.slot
+        if not slot then return end
+        slot.label.Visible=false;r.slot=nil
+        if #free<64 then table.insert(free,slot) else slot.label:Destroy() end
+    end
+    local function ensure(r)
+        if r.slot then return r.slot end
+        local slot=table.remove(free)
+        if not slot then
+            local label=Instance.new("TextLabel")
+            label.Name="SharedESP";label:SetAttribute("ExplicitTextColor",true)
+            label.Visible=false;label.AnchorPoint=Vector2.new(.5,.5)
+            label.Font=Enum.Font.GothamBold;label.BorderSizePixel=0
+            Instance.new("UICorner",label).CornerRadius=UDim.new(0,5)
+            label.Parent=gui
+            slot={label=label}
+        end
+        r.slot=slot
+        return slot
+    end
+    function service:Render()
+        local cam=ctx.camera()
+        local cf=cam and cam.CFrame
+        local moved=camera~=cam or last~=cf or viewport~=(cam and cam.ViewportSize) or fov~=(cam and cam.FieldOfView)
+        if not moved and not dirty then return end
+        dirty=false;camera=cam;last=cf;viewport=cam and cam.ViewportSize;fov=cam and cam.FieldOfView
+        for _,r in pairs(rows) do
+            if not moved and not r.dirty then continue end
+            r.dirty=false
+            if not cf or (cf.Position-r.pos).Magnitude>r.max then release(r);continue end
+            local p,on=cam:WorldToViewportPoint(r.pos)
+            if not on or p.Z<=0 then release(r);continue end
+            local s=ensure(r)
+            local l=s.label
+            local x,y=math.round(p.X+r.dx),math.round(p.Y)
+            if s.x~=x or s.y~=y then l.Position=UDim2.new(0,x,0,y);s.x,s.y=x,y end
+            if s.w~=r.w or s.h~=r.h then l.Size=UDim2.new(0,r.w,0,r.h);s.w,s.h=r.w,r.h end
+            if l.Text~=r.text then l.Text=r.text end
+            if l.TextColor3~=r.fg then l.TextColor3=r.fg end
+            if l.BackgroundColor3~=r.bg then l.BackgroundColor3=r.bg end
+            if l.BackgroundTransparency~=r.alpha then l.BackgroundTransparency=r.alpha end
+            local size=r.image and (#r.text>5 and 8 or 10) or 14
+            if l.TextSize~=size then l.TextSize=size end
+            local align=r.image and Enum.TextYAlignment.Bottom or Enum.TextYAlignment.Center
+            if l.TextYAlignment~=align then l.TextYAlignment=align end
+            if r.image and not s.icon then
+                s.icon=Instance.new("ImageLabel",l);s.icon.BackgroundTransparency=1
+                s.icon.Size=UDim2.new(0,32,0,32);s.icon.Position=UDim2.new(.5,-16,0,1)
+            end
+            if s.icon then
+                if r.image and s.icon.Image~=r.image then s.icon.Image=r.image end
+                if s.icon.Visible~=(r.image~=nil) then s.icon.Visible=r.image~=nil end
+            end
+            if not l.Visible then l.Visible=true end
+        end
+    end
+    function service:Set(key,pos,max,text,fg,bg,w,h,image,dx,alpha)
+        local r=rows[key] or {}
+        dx=dx or 0;alpha=alpha or .5
+        if r.pos==pos and r.max==max and r.text==text and r.fg==fg and r.bg==bg and r.w==w
+            and r.h==h and r.image==image and r.dx==dx and r.alpha==alpha then return end
+        rows[key]=r
+        r.pos,r.max,r.text,r.fg,r.bg,r.w,r.h,r.image,r.dx,r.alpha=pos,max,text,fg,bg,w,h,image,dx,alpha
+        r.dirty=true;dirty=true
+        if not scope then
+            scope=ctx.host:Scope()
+            scope:Connect(ctx.RunService.PreRender or ctx.RunService.RenderStepped,function() self:Render() end)
+        end
+    end
+    function service:Drop(key)
+        if not rows[key] then return end
+        release(rows[key]);rows[key]=nil
+        if not next(rows) then
+            scope:Close();scope=nil;camera=nil;last=nil
+            for _,s in ipairs(free) do s.label:Destroy() end
+            table.clear(free)
+        end
+    end
+    function service:Close()
+        for k in pairs(rows) do self:Drop(k) end
+    end
+    return service
+end
+    end)()
+    factories.MatchKitRegistry = (function()
 -- Match-wide strict kit filter. Unknown players do not enable any kit.
 local owners={
     pumpkin="farmer_cletus",melon="farmer_cletus",carrot="farmer_cletus",
@@ -5922,10 +6149,147 @@ local function draftKit(draft,id)
     end
 end
 
+return function(ctx)
+    local reg={owners=owners,tags=tags,allKits={},ownKits={},listeners={},players={},groups={}}
+    local rt,host,cs=ctx.runtime,ctx.host,ctx.CollectionService
+    function reg:Schedule()
+        if not self.root or self.pending then return end
+        local root=self.root
+        self.pending=rt:Defer(function()
+            if self.root==root then self.pending=nil;self:Refresh() end
+        end)
+    end
+    local function ownValue(state)
+        return state and state.Bedwars and state.Bedwars.kit
+    end
+    local function disconnect()
+        local c=reg.storeConnection
+        if c then (c.Disconnect or c.disconnect)(c) end
+        reg.storeConnection=nil;reg.store=nil
+    end
+    function reg:Refresh()
+        if not self.root then return end
+        local all,own,unknown={},{},{}
+        local localKnown=parse(ctx.player:GetAttribute("PlayingAsKits"),own)
+        for p in pairs(self.players) do
+            if p:GetAttribute("Spectator")~=true and not parse(p:GetAttribute("PlayingAsKits"),all) then
+                table.insert(unknown,p)
+            end
+        end
+        local store=(not localKnown or #unknown>0) and ctx.bridge:KitStore() or nil
+        if store~=self.store then
+            disconnect();self.store=store
+            local signal=store and store.changed
+            if signal and (signal.Connect or signal.connect) then
+                self.storeConnection=(signal.Connect or signal.connect)(signal,function(new,old)
+                    if type(new)=="table" and type(old)=="table" and new~=old and new.Draft==old.Draft
+                        and ownValue(new)==ownValue(old) then return end
+                    self:Schedule()
+                end)
+            end
+        end
+        local state
+        if store then
+            local ok,value=pcall(store.getState,store)
+            if ok and type(value)=="table" then state=value end
+        elseif not localKnown or #unknown>0 then ctx.bridge:LoadStore() end
+        if not localKnown then parse(ownValue(state),own) end
+        self.hasUnknownPlayers=false
+        for _,p in ipairs(unknown) do
+            if p==ctx.player and next(own) then
+                for id in pairs(own) do all[id]=true end
+            elseif not parse(draftKit(state and state.Draft,p.UserId),all) then self.hasUnknownPlayers=true end
+        end
+        local meta=ctx.bridge:Field("BedwarsKitMeta")
+        self.miloId=nil
+        for id in pairs(all) do
+            local entry=type(meta)=="table" and meta[id]
+            local label=type(entry)=="table" and (entry.name or entry.displayName)
+            if (type(label)=="string" and label:lower()=="milo") or (not label and id=="milo") then
+                self.miloId=id;break
+            end
+        end
+        self.allKits=all;self.ownKits=own
+        for _,notify in pairs(self.listeners) do notify(self) end
+    end
+    function reg:Close()
+        if not self.root then return end
+        self.root:Close();self.root=nil
+        if self.pending then ctx.bridge:CancelJob(self.pending);self.pending=nil end
+        disconnect()
+        for p,scope in pairs(self.players) do scope:Close();self.players[p]=nil end
+        table.clear(self.listeners)
+        self.allKits={};self.ownKits={};self.hasUnknownPlayers=false;self.miloId=nil
+    end
+    function reg:OnChanged(owner,fn)
+        if owner=="Milo" and not ctx.bridge:Field("BedwarsKitMeta") then ctx.bridge:Discover() end
+        self.listeners[owner]=fn
+        if not self.root then
+            local root=host:Scope();self.root=root
+            local function join(p)
+                if self.players[p] then return end
+                local scope=host:Scope();self.players[p]=scope
+                for _,key in ipairs({"PlayingAsKits","Spectator","Team"}) do
+                    scope:Connect(p:GetAttributeChangedSignal(key),function() self:Schedule() end)
+                end
+            end
+            root:Connect(ctx.Players.PlayerAdded,function(p) join(p);self:Schedule() end)
+            root:Connect(ctx.Players.PlayerRemoving,function(p)
+                if self.players[p] then self.players[p]:Close();self.players[p]=nil;self:Schedule() end
+            end)
+            for _,p in ipairs(ctx.Players:GetPlayers()) do join(p) end
+        end
+        self:Refresh()
+        return function()
+            self.listeners[owner]=nil
+            if not next(self.listeners) then self:Close() end
+        end
+    end
+    -- One native tag subscription. Highest matching priority owns each visual.
+    function reg:Watch(scope,tag,priority,accept,add,remove)
+        local g=self.groups[tag]
+        if not g then
+            g={scope=host:Scope(),items={},clients={}};self.groups[tag]=g
+            function g.update(obj)
+                local best
+                for client in pairs(g.clients) do
+                    if (not best or client.rank>best.rank) and client.accept(obj) then best=client end
+                end
+                local old=g.items[obj]
+                if old and old==best then return end
+                if old then old.remove(obj) end
+                g.items[obj]=best or false
+                if best then best.add(obj) end
+            end
+            g.scope:Connect(cs:GetInstanceAddedSignal(tag),g.update)
+            g.scope:Connect(cs:GetInstanceRemovedSignal(tag),function(obj)
+                local old=g.items[obj];g.items[obj]=nil
+                if old then old.remove(obj) end
+            end)
+            for _,obj in ipairs(cs:GetTagged(tag)) do g.items[obj]=false end
+        end
+        local client={rank=priority,accept=accept,add=add,remove=remove}
+        g.clients[client]=true
+        local function refresh()
+            for obj in pairs(g.items) do g.update(obj) end
+        end
+        scope:Own({Destroy=function()
+            g.clients[client]=nil;refresh()
+            if not next(g.clients) then g.scope:Close();self.groups[tag]=nil end
+        end})
+        refresh()
+        return refresh
+    end
+    return reg
+end
+    end)()
+    factories.StrategicTracker = (function()
+-- Strategic overlays share roster and tag subscriptions with the label views.
 return function(ctx,filters,draw)
     local host,cs,rt=ctx.host,ctx.CollectionService,ctx.runtime
     local root=host:Scope()
-    local roster,groups,objects={},{},{}
+    local groups,objects={},{}
+    local owners,tags=ctx.kits.owners,ctx.kits.tags
     local tracker={}
     local blockStops={}
     local function drop(obj,tag)
@@ -6008,53 +6372,17 @@ return function(ctx,filters,draw)
                 if #keys==1 then key=keys[1] end
                 if group.enabled[key] then track(obj,tag,key) end
             end
-            group.scope:Connect(cs:GetInstanceAddedSignal(tag),group.insert)
-            group.scope:Connect(cs:GetInstanceRemovedSignal(tag),function(obj) drop(obj,tag) end)
         end
         group.enabled=enabled
-        if added then for _,obj in ipairs(cs:GetTagged(tag)) do group.insert(obj) end end
-    end
-    local store,connection,pending,retrying
-    local function disconnect()
-        if connection then pcall(function() (connection.Disconnect or connection.disconnect)(connection) end) end
-        connection,store=nil,nil
-    end
-    local function schedule()
-        if pending or not root.active then return end
-        pending=true
-        rt:Defer(function() pending=false;tracker:Refresh() end)
+        if group.refresh then group.refresh() else
+            group.refresh=ctx.kits:Watch(group.scope,tag,3,function(obj)
+                return group.enabled[#keys==1 and keys[1] or obj.Name]
+            end,group.insert,function(obj) drop(obj,tag) end)
+        end
     end
     function tracker:Refresh()
         if not root.active then return end
-        local kits,unknown={},{}
-        for p in pairs(roster) do
-            if p:GetAttribute("Spectator")~=true and not parse(p:GetAttribute("PlayingAsKits"),kits) then
-                table.insert(unknown,p.UserId)
-            end
-        end
-        local source=#unknown>0 and ctx.bridge:KitStore() or nil
-        if source~=store then
-            disconnect()
-            store=source
-            local signal=store and store.changed
-            if signal then
-                local connect=signal.Connect or signal.connect
-                if connect then connection=connect(signal,function(new,old)
-                    if type(new)=="table" and type(old)=="table" and new.Draft==old.Draft and new~=old then return end
-                    schedule()
-                end) end
-            end
-        end
-        if store then
-            local ok,state=pcall(store.getState,store)
-            if ok and type(state)=="table" then
-                for _,id in ipairs(unknown) do parse(draftKit(state.Draft,id),kits) end
-            end
-        elseif #unknown>0 and not retrying then
-            ctx.bridge:LoadStore()
-            retrying=true
-            rt:Delay(2,function() retrying=false;schedule() end)
-        end
+        local kits=ctx.kits.allKits
         for _,key in ipairs({"tesla_trap","melon","soulvine_flower","crystalheart_flower","tearbloom_flower"}) do
             local enabled=filters[key]~=false and (key=="tesla_trap" or kits[owners[key]])
             if enabled and not blockStops[key] then
@@ -6067,32 +6395,19 @@ return function(ctx,filters,draw)
         end
         for tag,keys in pairs(tags) do updateGroup(tag,keys,kits) end
     end
-    local function join(p)
-        if roster[p] then return end
-        local scope=host:Scope()
-        roster[p]=scope
-        for _,key in ipairs({"PlayingAsKits","Spectator","Team"}) do
-            scope:Connect(p:GetAttributeChangedSignal(key),schedule)
-        end
-    end
+    local unsubscribe=ctx.kits:OnChanged(tracker,function() tracker:Refresh() end)
     function tracker:Stop()
         root:Close()
         for _,stop in pairs(blockStops) do stop() end
         table.clear(blockStops)
-        disconnect()
-        for _,scope in pairs(roster) do scope:Close() end
+        unsubscribe()
         for _,g in pairs(groups) do g.scope:Close() end
         for _,rec in pairs(objects) do
             rec.scope:Close()
             if rec.cleanup then rec.cleanup() end
         end
-        table.clear(roster);table.clear(groups);table.clear(objects)
+        table.clear(groups);table.clear(objects)
     end
-    root:Connect(ctx.Players.PlayerAdded,function(p) join(p);schedule() end)
-    root:Connect(ctx.Players.PlayerRemoving,function(p)
-        if roster[p] then roster[p]:Close();roster[p]=nil;schedule() end
-    end)
-    for _,p in ipairs(ctx.Players:GetPlayers()) do join(p) end
     return tracker
 end
     end)()
@@ -8941,10 +9256,13 @@ return function(ctx)
         local function attach(obj)
             track(obj)
             if not obj:IsA("ScreenGui") or obj.Name:sub(1,7)=="Abaddon" or screens[obj] then return end
+            local mini=obj:FindFirstChild("Minigame",true)
+            local name=obj.Name:lower()
+            if not mini and not name:find("fish",1,true) and not name:find("minigame",1,true) then return end
             local scope=ctx.host:Scope();screens[obj]=scope
             scope:Connect(obj.DescendantAdded,function(node) if node.Name=="Minigame" then track(node) end end)
             scope:Connect(obj.DescendantRemoving,removed)
-            for _,node in ipairs(obj:GetDescendants()) do if node.Name=="Minigame" then track(node) end end
+            if mini then track(mini) end
         end
         self.scope:Connect(self.gui.ChildAdded,attach)
         self.scope:Connect(self.gui.ChildRemoved,function(obj)
@@ -9968,7 +10286,8 @@ local function showNotification(title,lines,icon,duration)
         label.TextYAlignment=Enum.TextYAlignment.Top
         label.TextWrapped=true;label.TextTruncate=Enum.TextTruncate.None;label.BackgroundTransparency=1
         local ok,bounds=pcall(function()
-            return game:GetService("TextService"):GetTextSize(label.Text,label.TextSize,label.Font,Vector2.new(contentWidth,10000))
+            runtime.textService=runtime.textService or game:GetService("TextService")
+            return runtime.textService:GetTextSize(label.Text,label.TextSize,label.Font,Vector2.new(contentWidth,10000))
         end)
         local rows=0
         local characters=math.max(1,math.floor(contentWidth/(label.TextSize*0.6)))
@@ -10026,6 +10345,12 @@ end
 
 -- === STRATEGIC BLOCK ESP FUNCTIONS ===
 local function applyStrategicTransparency(adornment, value)
+    if type(adornment)=="table" and adornment.key then
+        if strategicBlockEnabled[adornment.key]==false then runtime.overlay:Drop(adornment);return end
+        runtime.overlay:Set(adornment,adornment.part.Position+adornment.offset,160,adornment.code,
+            runtime:Contrast(adornment.Color3),adornment.Color3,30,24,nil,0,value*.65)
+        return
+    end
     local target = adornment.Adornee
     local key = adornment:GetAttribute("StrategicKey")
         or (adornment.Name == "ESP_TeslaBox" and "tesla_trap") or (target and target.Name)
@@ -10036,7 +10361,7 @@ local function applyStrategicTransparency(adornment, value)
             piece.Color3 = adornment.Color3
             piece.Transparency = adornment.Transparency
         elseif piece:IsA("BillboardGui") then
-            piece.Enabled = visible
+            piece.Enabled = visible and adornment.Visible~=false
             local diamond = piece.Diamond
             diamond.BackgroundColor3 = adornment.Color3
             diamond.BackgroundTransparency = value * 0.65
@@ -10052,16 +10377,42 @@ local function createStrategicAdornment(targetPart, color, customSize, customCFr
     if activeStrategicAdornments[targetPart] then return end
     local key = blockName or targetPart.Name
     local size = customSize or Vector3.new(3,3,3)
+    local codes = {pumpkin="PK",melon="ML",carrot="CR",chicken_egg_block="EG",
+        soulvine_flower="SV",crystalheart_flower="CH",tearbloom_flower="TB",
+        beehive="BH",pinata="PN",satellite_dish="SD",tesla_trap="TS"}
+    if runtime.overlay then
+        local marker={part=targetPart,key=key,Color3=color,code=codes[key] or string.upper(key:sub(1,2)),
+            offset=Vector3.new(0,size.Y*.5+1,0)}
+        activeStrategicAdornments[targetPart]=marker
+        local scope=runtime.featureHost:Scope()
+        local function cleanup()
+            if activeStrategicAdornments[targetPart]~=marker then return end
+            activeStrategicAdornments[targetPart]=nil
+            runtime.overlay:Drop(marker);scope:Close()
+        end
+        scope:Connect(targetPart.AncestryChanged,function()
+            if not targetPart:IsDescendantOf(workspace) then cleanup() end
+        end)
+        scope:Connect(targetPart:GetPropertyChangedSignal("Position"),function()
+            applyStrategicTransparency(marker,strategicBoxTransparency)
+        end)
+        applyStrategicTransparency(marker,strategicBoxTransparency)
+        return cleanup
+    end
+    runtime.markerVersion=(runtime.markerVersion or 0)+1
     local pool=runtime.strategicPool or {}
     runtime.strategicPool=pool
     if not runtime.cullStrategic and runtime.featureHost and runtime.featureHost.ctx and runtime.featureHost.ctx.RunService then
         local elapsed=0
+        local frame,viewport,fov,version
         runtime.cullStrategic=runtime:Connect(runtime.featureHost.ctx.RunService.Heartbeat,function(dt)
             elapsed=elapsed+dt
             if elapsed<.1 then return end
             elapsed=0
             local camera=workspace.CurrentCamera
             if not camera then return end
+            if frame==camera.CFrame and viewport==camera.ViewportSize and fov==camera.FieldOfView and version==runtime.markerVersion then return end
+            frame,viewport,fov,version=camera.CFrame,camera.ViewportSize,camera.FieldOfView,runtime.markerVersion
             local origin=camera.CFrame.Position
             for part,marker in pairs(activeStrategicAdornments) do
                 local pos=part.Position
@@ -10071,6 +10422,8 @@ local function createStrategicAdornment(targetPart, color, customSize, customCFr
                     visible=onScreen
                 end
                 if marker.Visible~=visible then marker.Visible=visible end
+                local enabled=visible and strategicBlockEnabled[marker:GetAttribute("StrategicKey")]~=false
+                if marker.Beacon.Enabled~=enabled then marker.Beacon.Enabled=enabled end
             end
         end)
     end
@@ -10081,9 +10434,6 @@ local function createStrategicAdornment(targetPart, color, customSize, customCFr
     adornment.Color3=color;adornment.AlwaysOnTop=true;adornment.ZIndex=10
     adornment.Name = key=="tesla_trap" and "ESP_TeslaBox" or "ESP_Box"
     adornment:SetAttribute("StrategicKey",key)
-    local codes = {pumpkin="PK",melon="ML",carrot="CR",chicken_egg_block="EG",
-        soulvine_flower="SV",crystalheart_flower="CH",tearbloom_flower="TB",
-        beehive="BH",pinata="PN",satellite_dish="SD",tesla_trap="TS"}
     local tag = adornment:FindFirstChild("Beacon") or Instance.new("BillboardGui",adornment)
     tag.Name = "Beacon"
     tag.Adornee = targetPart
@@ -10119,6 +10469,10 @@ local function createStrategicAdornment(targetPart, color, customSize, customCFr
             adornment.Parent=nil;adornment.Adornee=nil;tag.Adornee=nil
             if #pool<64 then table.insert(pool,adornment) else adornment:Destroy() end
             activeStrategicAdornments[targetPart] = nil
+            runtime.markerVersion=runtime.markerVersion+1
+            if not next(activeStrategicAdornments) and runtime.cullStrategic then
+                runtime.cullStrategic:Disconnect();runtime.connections[runtime.cullStrategic]=nil;runtime.cullStrategic=nil
+            end
         end
         if pollConn then
             strategicEspConnections[pollConn] = nil
@@ -10315,6 +10669,7 @@ end
 local function taliyahConnectSignal()
     if taliyahConnection then
         pcall(function() taliyahConnection:Disconnect() end)
+        runtime.connections[taliyahConnection]=nil
         taliyahConnection = nil
     end
     pcall(function()
@@ -10388,8 +10743,7 @@ local function createTaliyahGui(editOnly)
     end
 end
 
-local function toggleTaliyah(state)
-    isTaliyahEnabled = state
+local function showTaliyah(state)
     if state then
         -- Restore persisted wave from getgenv on reinject
         if type(getgenv()._taliyahWave) == "number" and getgenv()._taliyahWave > taliyahWave then
@@ -10397,10 +10751,11 @@ local function toggleTaliyah(state)
             taliyahBasePriceIdx = getgenv()._taliyahBase or (20 + taliyahWave * 10)
             taliyahMaxIdx       = getgenv()._taliyahMax  or math.min(30 + taliyahWave * 43, 1200)
         end
-        createTaliyahGui()
+        if not taliyahConnection then createTaliyahGui() end
     else
         if taliyahConnection then
             pcall(function() taliyahConnection:Disconnect() end)
+            runtime.connections[taliyahConnection]=nil
             taliyahConnection = nil
         end
         if taliyahGui then
@@ -10411,6 +10766,21 @@ local function toggleTaliyah(state)
         taliyahIsInitialized = false
     end
 end
+local function toggleTaliyah(state)
+    isTaliyahEnabled=state
+    if not state then
+        if runtime.stopTaliyah then runtime.stopTaliyah();runtime.stopTaliyah=nil end
+        showTaliyah(false)
+    elseif not runtime.stopTaliyah and runtime.kits then
+        runtime.stopTaliyah=runtime.kits:OnChanged("Taliyah",function(kits)
+            if not runtime.widgetEditing then
+                local needed=kits.allKits.taliyah==true
+                if needed~=(taliyahConnection~=nil) then showTaliyah(needed) end
+            end
+        end)
+    end
+end
+
 
 
 -- Updates menu background color on all open windows
@@ -10538,7 +10908,10 @@ local function updateAllVisuals()
     end
     -- Sync Strategic ESP colors (BoxHandleAdornment + tesla box)
     for obj, adorn in pairs(activeStrategicAdornments) do
-        if adorn and adorn.Parent then
+        if type(adorn)=="table" and adorn.key then
+            adorn.Color3=adorn.key=="tesla_trap" and TESLA_COLOR or STRATEGIC_TARGETS[adorn.key] or adorn.Color3
+            applyStrategicTransparency(adorn,strategicBoxTransparency)
+        elseif adorn and adorn.Parent then
             if adorn:IsA("BoxHandleAdornment") then
                 if adorn.Name == "ESP_TeslaBox" then
                     adorn.Color3 = TESLA_COLOR
@@ -10868,7 +11241,7 @@ local function miloEspAddHighlight(obj)
     h.Parent = espFolder
 end
 
-local function miloEspEnable()
+local function bindMilo()
     if _miloEspConn1 and _miloEspConn1.Connected then return end
     -- Scan existing
     for _, obj in ipairs(workspace:GetDescendants()) do
@@ -10876,7 +11249,7 @@ local function miloEspEnable()
     end
     -- Watch for new ones
     _miloEspConn1 = runtime:Connect(workspace.DescendantAdded, function(obj)
-        if obj.Name=="Handle" then runtime:Defer(miloEspAddHighlight,obj) end
+        if obj.Name=="Handle" and obj.Parent and obj.Parent.Name:find("DisguisedPlayerBlock",1,true) then miloEspAddHighlight(obj) end
     end)
     -- Clean up when removed
     _miloEspConn2 = runtime:Connect(workspace.DescendantRemoving, function(obj)
@@ -10891,11 +11264,22 @@ local function miloEspEnable()
     end)
 end
 
-local function miloEspDisable()
-    if _miloEspConn1 then _miloEspConn1:Disconnect(); _miloEspConn1 = nil end
-    if _miloEspConn2 then _miloEspConn2:Disconnect(); _miloEspConn2 = nil end
+local function unbindMilo()
+    if _miloEspConn1 then _miloEspConn1:Disconnect(); runtime.connections[_miloEspConn1]=nil; _miloEspConn1 = nil end
+    if _miloEspConn2 then _miloEspConn2:Disconnect(); runtime.connections[_miloEspConn2]=nil; _miloEspConn2 = nil end
     espFolder:ClearAllChildren()
     if runtime.miloHandles then table.clear(runtime.miloHandles);table.clear(runtime.miloHighlights) end
+end
+
+local function miloEspEnable()
+    if runtime.stopMilo or not runtime.kits then return end
+    runtime.stopMilo=runtime.kits:OnChanged("Milo",function(kits)
+        if kits.miloId then bindMilo() elseif _miloEspConn1 then unbindMilo() end
+    end)
+end
+local function miloEspDisable()
+    if runtime.stopMilo then runtime.stopMilo();runtime.stopMilo=nil end
+    unbindMilo()
 end
 
 local function updateTargetEsp()
@@ -13459,7 +13843,7 @@ local function createVisualWindow()
             trFill.Size = UDim2.new(v/0.9,0,1,0)
             trLbl.Text = "Marker Transparency: "..math.floor(v*100).."%"
             for _, adorn in pairs(activeStrategicAdornments) do
-                if adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment") then
+                if (type(adorn)=="table" and adorn.key) or (adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment")) then
                     applyStrategicTransparency(adorn, v)
                 end
             end
@@ -13475,7 +13859,7 @@ local function createVisualWindow()
                 trFill.Size = UDim2.new(v/0.9,0,1,0)
                 trLbl.Text = "Marker Transparency: "..math.floor(v*100).."%"
                 for _, adorn in pairs(activeStrategicAdornments) do
-                    if adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment") then
+                    if (type(adorn)=="table" and adorn.key) or (adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment")) then
                     applyStrategicTransparency(adorn, v)
                     end
                 end
@@ -14315,6 +14699,7 @@ updateAllVisuals()
 
 -- === MENU ANIMATION ===
 toggleMenuWithAnimation = function(state)
+    runtime.menuHidden=not state
     menuAnimationSerial = menuAnimationSerial + 1
     local serial = menuAnimationSerial
     for frame, tween in pairs(menuTweens) do tween:Cancel(); menuTweens[frame] = nil end
@@ -14618,8 +15003,11 @@ do
                 if session.staff and not isStaffStatsEnabled then staffStatsGui:Destroy();staffStatsGui=nil
                 else updateStaffStatsList() end
             end
-            if session.taliyah and not isTaliyahEnabled then taliyahGui:Destroy();taliyahGui=nil
-            elseif taliyahGui then taliyahGui.Visible=isTaliyahEnabled;taliyahRefreshRows() end
+            if isTaliyahEnabled and runtime.kits and runtime.kits.allKits.taliyah then
+                if session.taliyah then showTaliyah(false) end
+                showTaliyah(true)
+                if taliyahGui then taliyahGui.Visible=true;taliyahRefreshRows() end
+            elseif taliyahGui then showTaliyah(false) end
             if session.main and not isMainHudEnabled then mainHudGui:Destroy();mainHudGui=nil
             elseif mainHudGui then
                 mainHudGui.Enabled=isMainHudEnabled
