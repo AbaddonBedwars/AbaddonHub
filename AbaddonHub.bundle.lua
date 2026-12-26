@@ -375,7 +375,7 @@ return function(runtime, tweens)
             local line=b:FindFirstChild("Separator")
             if not line then
                 line=pane(b,"Separator",white,.93,4);line.Size=rect(1,-12,0,1);line.Position=rect(0,6,1,-1)
-                reflection(b,7);self:Hover(b,b)
+                -- Choice rows already have a separator and a checked fill.
             end
             record.caption.Font=Enum.Font.GothamMedium
         elseif record.kind=="arrow" or record.kind=="key" then
@@ -502,6 +502,10 @@ return {
     autoToolEnabled={type="boolean",default=false}, bedPlatesEnabled={type="boolean",default=false},
     tracerEnabled={type="boolean",default=false},
     hiveEnabled={type="boolean",default=false},
+    cropGrowing={type="boolean",default=true},
+    cropReady={type="boolean",default=true},
+    cropOwn={type="boolean",default=false},
+    cropTimer={type="boolean",default=true},
     cropEnabled={type="boolean",default=false},
     itemEnabled={type="boolean",default=false},
     itemPots={type="boolean",default=false},itemTraps={type="boolean",default=false},
@@ -584,7 +588,7 @@ return function(ctx,contrast)
     end
     function ui:Forget(node)
         local record=self.nodes[node];self.nodes[node]=nil
-        if record then for _,connection in ipairs(record.connections) do connection:Disconnect();ctx.runtime.connections[connection]=nil end end
+        if record and record.connections then for _,connection in ipairs(record.connections) do connection:Disconnect();ctx.runtime.connections[connection]=nil end end
         local background=self.surfaces[node];self.surfaces[node]=nil;self.dirty[node]=nil;self.invalid[node]=nil
         if background then for _,connection in ipairs(background.connections) do connection:Disconnect();ctx.runtime.connections[connection]=nil end end
     end
@@ -629,6 +633,12 @@ return function(ctx,contrast)
             end
         end
         if not text(node) or self.nodes[node] or node:GetAttribute("ExplicitTextColor") then return end
+        if not dynamic and node.Name~="HPText" and not node:GetAttribute("HPBadge") then
+            self.nodes[node]={root=root}
+            self:Apply(node)
+            self.dirty[node]=true
+            return
+        end
         local record={root=root,connections={}};self.nodes[node]=record
         -- AncestryChanged also fires for moved ancestors. Only the text needs contrast.
         table.insert(record.connections,ctx.runtime:Connect(node.AncestryChanged,function()
@@ -1168,10 +1178,11 @@ return function(ctx, factories)
             Instance.new("UICorner",expand).CornerRadius=UDim.new(0,12)
             local drop=Instance.new("Frame",section);drop.Position=UDim2.new(0,0,0,36);drop.BackgroundTransparency=1
             local layout=Instance.new("UIListLayout",drop);layout.Padding=UDim.new(0,4);layout.SortOrder=Enum.SortOrder.LayoutOrder
-            local height,measure=self:AddControls(drop,feature,options)
-            drop.Size=UDim2.new(1,0,0,height)
+            local height,measure=0,nil
+            drop.Size=UDim2.new(1,0,0,0)
             local expanded=false
             table.insert(self.refreshers,function()
+                if not measure then return end
                 local nextHeight=measure()
                 if height~=nextHeight then
                     height=nextHeight;drop.Size=UDim2.new(1,0,0,height)
@@ -1179,6 +1190,11 @@ return function(ctx, factories)
                 end
             end)
             local function toggleOptions()
+                if not measure then
+                    height,measure=self:AddControls(drop,feature,options)
+                    drop.Size=UDim2.new(1,0,0,height)
+                    self:RefreshTheme()
+                end
                 expanded=not expanded;self.controls:Disclosure(expand,expanded)
                 self:Tween(section,{Size=UDim2.new(1,0,0,expanded and height+40 or 32)})
             end
@@ -3391,11 +3407,8 @@ return function(ctx,spec)
     feature.options={{feature.enabledKey,"Enabled"}}
     local function finite(value) return type(value)=="number" and value==value and math.abs(value)<math.huge end
     local widths={}
+    local bee=spec.kind=="hive" and ((ctx.kitIcons and ctx.kitIcons.bee) or "rbxassetid://7343272839") or nil
     local okService,textService=pcall(game.GetService,game,"TextService")
-    function feature:Name(object)
-        local item=bridge:ItemMetadata(object.Name)
-        return type(item)=="table" and type(item.displayName)=="string" and item.displayName or object.Name:gsub("_"," ")
-    end
     function feature:Allocate(object)
         if ctx.overlay then
             self.serial=(self.serial or 0)+1;self.records[object]={order=self.serial};return
@@ -3424,12 +3437,18 @@ return function(ctx,spec)
             self.records[object]={billboard=billboard,slot=slot,order=self.serial}
             return
         end
-        billboard.MaxDistance=180
+        billboard.MaxDistance=spec.kind=="hive" and 4000 or 180
         local label=Instance.new("TextLabel")
         label.Name="WorldLabel";label:SetAttribute("ExplicitTextColor",true)
         label.Size=UDim2.new(1,0,1,0);label.BorderSizePixel=0;label.Font=Enum.Font.GothamBold
         label.TextStrokeTransparency=1;label.RichText=false;label.TextWrapped=false;label.Parent=billboard
         Instance.new("UICorner",label).CornerRadius=UDim.new(0,5)
+        if bee then
+            local icon=Instance.new("ImageLabel",label)
+            icon.BackgroundTransparency=1;icon.Size=UDim2.new(0,32,0,32)
+            icon.Position=UDim2.new(.5,-16,0,1);icon.Image=bee
+            label.TextYAlignment=Enum.TextYAlignment.Bottom
+        end
         self.records[object]={billboard=billboard,label=label}
     end
     function feature:NeedsPoll()
@@ -3503,7 +3522,7 @@ return function(ctx,spec)
         else record.billboard:Destroy() end
     end
     function feature:Start()
-        if self.scope or (spec.ownKit and not ctx.overlay) then return end
+        if self.scope then return end
         self.scope=ctx.host:Scope();self.records={}
         self.pool={}
         if not ctx.overlay then
@@ -3511,22 +3530,14 @@ return function(ctx,spec)
         end
         if spec.kind~="item" then
             local kits=ctx.kits
-            local function accepts(object)
-                local key=spec.kind=="hive" and "beehive" or object.Name
-                if spec.ownKit then return kits.ownKits[spec.ownKit] and kits.owners[key]==spec.ownKit end
-                return kits.allKits[kits.owners[key]]==true
-            end
+            local function accepts() return kits.allKits.beekeeper==true end
             self.unsubscribe=kits:OnChanged(self,function()
-                local needed
-                if spec.ownKit then needed=kits.ownKits[spec.ownKit]
-                else needed=kits.allKits.beekeeper end
-                if needed then
+                if accepts() then
                     if self.watch then self.recheck() else
-                        if spec.kind=="crop" then bridge:Discover() end
                         self.watch=ctx.host:Scope()
                         self.recheck=kits:Watch(self.watch,spec.tag,2,accepts,function(obj)
                             self:Add(obj);self:Update(nil,obj)
-                        end,function(obj) self:Remove(obj) end,spec.ownKit~=nil)
+                        end,function(obj) self:Remove(obj) end,true)
                     end
                 elseif self.watch then
                     self.watch:Close();self.watch=nil;self.recheck=nil
@@ -3554,10 +3565,6 @@ return function(ctx,spec)
             if not only or record.rebind then record.bind() end
             local part=record.part
             local position=record.inWorld and part.Position
-            if spec.kind=="crop" and record.sourceName~=object.Name then
-                record.sourceName=object.Name;record.displayName=self:Name(object)
-            end
-            local name=record.displayName or ""
             local visible=part~=nil and position~=nil
             local billboard=record.billboard
             if not visible then
@@ -3565,7 +3572,7 @@ return function(ctx,spec)
                 continue
             end
             if billboard and billboard.Adornee~=part then billboard.Adornee=part end
-            local text=name
+            local text=""
             if spec.kind=="hive" then
                 local level=record.level
                 level=finite(level) and math.max(0,math.floor(level)) or 0
@@ -3581,7 +3588,8 @@ return function(ctx,spec)
                     widths[text]=math.min(width,600)
                 end
                 record.pos=position
-                ctx.overlay:Set(record,position+Vector3.new(0,1,0),180,text,color,style.background,widths[text],22)
+                ctx.overlay:Set(record,position+Vector3.new(0,1,0),bee and 4000 or 180,text,color,style.background,
+                    bee and math.max(38,widths[text]) or widths[text],bee and 48 or 22,bee)
                 continue
             end
             if not billboard.Enabled then billboard.Enabled=true end
@@ -3598,9 +3606,9 @@ return function(ctx,spec)
                         local ok,bounds=pcall(textService.GetTextSize,textService,text,textSize,label.Font,Vector2.new(1000,100))
                         if ok then width=bounds.X+10 end
                     end
-                    if spec.kind=="crop" or (tonumber(text) or 999)<128 then widths[text]=width end
+                    if (tonumber(text) or 999)<128 then widths[text]=width end
                 end
-                record.billboard.Size=UDim2.new(0,width,0,textSize+8);record.text=text;record.size=textSize
+                record.billboard.Size=UDim2.new(0,bee and math.max(38,width) or width,0,bee and 52 or textSize+8);record.text=text;record.size=textSize
             end
         end
     end
@@ -3620,11 +3628,129 @@ return function(ctx)
 end
     end)()
     factories.CropESP = (function()
+-- The same model can survive several harvests. Its stage parts may not.
 return function(ctx)
-    local helper=ctx.host.factories.TaggedESP(ctx,{
-        name="FarmerHelper",prefix="crop",kind="crop",tag="HarvestableCrop",ownKit="farmer_cletus"
-    })
-    helper.title="Farmer Helper"
+    local stages={pumpkin={15,15,15},carrot={35,40,45},melon={40,50,50}}
+    local names={pumpkin="Pumpkin",carrot="Carrot",melon="Melon"}
+    local helper={eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
+        options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
+            {"cropOwn","Only my crops"},{"cropTimer","Growth timer"}}}
+    local kits,cs=ctx.kits,ctx.CollectionService
+    local offset=Vector3.new(0,1,0)
+    local function draw(r)
+        ctx.overlay:Set(r,r.pos+offset,180,r.text,r.fg,r.bg,r.width,22)
+    end
+    local function tickCrop(r)
+        local seconds=math.max(0,math.ceil(r.nextGrowthTime-ctx.workspace:GetServerTimeNow()))
+        if seconds==r.seconds then return end
+        r.seconds=seconds
+        local total=seconds
+        for i=r.stage+1,3 do total+=stages[r.name][i] end
+        r.text=r.caption.."  "..seconds.."s  (~"..total.."s)"
+        draw(r)
+    end
+    function helper:Refresh(obj,r)
+        if self.records[obj]~=r then return end
+        local part=ctx.bridge:Part(obj)
+        if part~=r.part then
+            if r.binding then r.binding:Close();r.binding=nil end
+            r.part=part
+            if part then
+                r.binding=ctx.host:Scope()
+                r.binding:Connect(part:GetPropertyChangedSignal("Position"),r.changed)
+                if part~=obj then r.binding:Connect(part.AncestryChanged,r.changed) end
+            end
+        end
+        r.inWorld=part and part:IsDescendantOf(ctx.workspace)
+        r.pos=r.inWorld and part.Position
+        r.name=obj.Name
+        r.stage=obj:GetAttribute("CropStage")
+        r.ownerId=obj:GetAttribute("PlacedByUserId")
+        local s=self.settings
+        local valid=stages[r.name] and type(r.stage)=="number" and (r.stage==1 or r.stage==2 or r.stage>=3)
+        local ready=valid and (r.stage>=3 or cs:HasTag(obj,"HarvestableCrop"))
+        if not valid or not r.pos or (s.cropOwn and r.ownerId~=ctx.player.UserId)
+            or (ready and not s.cropReady) or (not ready and not s.cropGrowing) then
+            ctx.overlay:Drop(r);return
+        end
+        r.bg=ctx.style().background;r.fg=ctx.host:Contrast(r.bg)
+        r.caption=names[r.name]..(ready and "  READY" or "  "..r.stage.."/3")
+        r.nextGrowthTime=not ready and obj:GetAttribute("CropNextGrowthTime") or nil
+        local timed=s.cropTimer and type(r.nextGrowthTime)=="number" and math.abs(r.nextGrowthTime)<math.huge
+        r.width=timed and 224 or 140
+        r.text=r.caption;r.seconds=nil
+        ctx.overlay:Timer(r,timed and r.tick or nil)
+        if timed and ctx.overlay.rows[r] and ctx.overlay.rows[r].slot then tickCrop(r) else draw(r) end
+    end
+    local pending={}
+    function helper:Add(obj)
+        if self.records[obj] or pending[obj] then return end
+        -- Tags can replicate before the stage. Keep only a listener until it arrives.
+        if obj:GetAttribute("CropStage")==nil then
+            local wait=ctx.host:Scope();pending[obj]=wait
+            wait:Connect(obj:GetAttributeChangedSignal("CropStage"),function()
+                if pending[obj]~=wait then return end
+                pending[obj]=nil;wait:Close();self:Add(obj)
+            end)
+            wait:Connect(obj.Destroying,function() self:Remove(obj) end)
+            return
+        end
+        local scope=ctx.host:Scope()
+        local r={scope=scope}
+        self.records[obj]=r
+        r.changed=function() self:Refresh(obj,r) end
+        r.tick=function() tickCrop(r) end
+        for _,key in ipairs({"CropStage","CropNextGrowthTime","PlacedByUserId"}) do
+            scope:Connect(obj:GetAttributeChangedSignal(key),r.changed)
+        end
+        scope:Connect(obj.AncestryChanged,r.changed)
+        scope:Connect(obj:GetPropertyChangedSignal("Name"),r.changed)
+        scope:Connect(obj.Destroying,function() self:Remove(obj) end)
+        if obj:IsA("Model") then
+            scope:Connect(obj:GetPropertyChangedSignal("PrimaryPart"),r.changed)
+            scope:Connect(obj.ChildAdded,r.changed);scope:Connect(obj.ChildRemoved,r.changed)
+        end
+        r.changed()
+    end
+    function helper:Remove(obj)
+        if pending[obj] then pending[obj]:Close();pending[obj]=nil end
+        local r=self.records[obj]
+        if not r then return end
+        self.records[obj]=nil
+        ctx.overlay:Drop(r)
+        if r.binding then r.binding:Close() end
+        r.scope:Close()
+    end
+    function helper:Update()
+        for obj,r in pairs(self.records) do self:Refresh(obj,r) end
+    end
+    helper.Theme=helper.Update
+    function helper:Unwatch()
+        if self.watch then self.watch:Close();self.watch=nil end
+        for obj in pairs(self.records) do self:Remove(obj) end
+        for obj in pairs(pending) do self:Remove(obj) end
+    end
+    function helper:Start()
+        if self.scope or not ctx.overlay then return end
+        self.scope=ctx.host:Scope()
+        local function accepts(obj) return stages[obj.Name]~=nil end
+        local function changed(obj)
+            local r=self.records[obj]
+            if r then r.changed() end
+        end
+        self.unsubscribe=kits:OnChanged(self,function()
+            if not kits.ownKits.farmer_cletus then self:Unwatch();return end
+            if self.watch then return end
+            self.watch=ctx.host:Scope()
+            kits:Watch(self.watch,"Crop",2,accepts,function(obj) self:Add(obj) end,function(obj) self:Remove(obj) end,true)
+            kits:Watch(self.watch,"HarvestableCrop",2,accepts,changed,changed,true)
+        end)
+    end
+    function helper:Stop()
+        if self.unsubscribe then self.unsubscribe();self.unsubscribe=nil end
+        self:Unwatch()
+        if self.scope then self.scope:Close();self.scope=nil end
+    end
     return helper
 end
     end)()
@@ -4040,8 +4166,16 @@ return function(ctx)
             if ok and info and info.target then return info.target.blockInstance end
         end
         local camera=ctx.camera()
-        local params=RaycastParams.new();params.FilterType=Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances=ctx.player.Character and {ctx.player.Character} or {}
+        if not camera then return end
+        local params=self.rayParams
+        if not params then
+            params=RaycastParams.new();params.FilterType=Enum.RaycastFilterType.Exclude
+            self.rayParams=params;self.ignore={}
+        end
+        if self.ignore[1]~=ctx.player.Character then
+            self.ignore[1]=ctx.player.Character
+            params.FilterDescendantsInstances=self.ignore
+        end
         local hit=ctx.workspace:Raycast(camera.CFrame.Position,camera.CFrame.LookVector*30,params)
         local block=hit and hit.Instance
         while block and block~=ctx.workspace do
@@ -4147,6 +4281,7 @@ return function(ctx)
         self:Bind()
     end
     function feature:Stop()
+        self.rayParams=nil;self.ignore=nil
         self.generation=self.generation+1;self:Unbind()
         if self.scope then self.scope:Close();self.scope=nil end
         for thread in pairs(self.jobs) do ctx.runtime:Clean(function() task.cancel(thread) end);ctx.runtime.tasks[thread]=nil end
@@ -6046,6 +6181,11 @@ end
 return function(ctx,gui)
     local rows,free={},{}
     local service={rows=rows,pool=free}
+    local timers={}
+    local nextTick=0
+    function service:Timer(key,fn)
+        timers[key]=fn
+    end
     local scope,last,viewport,fov,camera,dirty
     gui.IgnoreGuiInset=true
     gui.ResetOnSpawn=false
@@ -6070,18 +6210,27 @@ return function(ctx,gui)
         r.slot=slot
         return slot
     end
+    function service:TickTimers(now)
+        if now<nextTick then return end
+        nextTick=now+1
+        for key,fn in pairs(timers) do
+            if rows[key].slot then fn() end
+        end
+    end
     function service:Render()
         local cam=ctx.camera()
         local cf=cam and cam.CFrame
         local moved=camera~=cam or last~=cf or viewport~=(cam and cam.ViewportSize) or fov~=(cam and cam.FieldOfView)
+        if next(timers) then self:TickTimers(os.clock()) end
         if not moved and not dirty then return end
         dirty=false;camera=cam;last=cf;viewport=cam and cam.ViewportSize;fov=cam and cam.FieldOfView
-        for _,r in pairs(rows) do
+        for key,r in pairs(rows) do
             if not moved and not r.dirty then continue end
             r.dirty=false
             if not cf or (cf.Position-r.pos).Magnitude>r.max then release(r);continue end
             local p,on=cam:WorldToViewportPoint(r.pos)
             if not on or p.Z<=0 then release(r);continue end
+            if not r.slot and timers[key] then timers[key]() end
             local s=ensure(r)
             local l=s.label
             local x,y=math.round(p.X+r.dx),math.round(p.Y)
@@ -6120,6 +6269,7 @@ return function(ctx,gui)
         end
     end
     function service:Drop(key)
+        timers[key]=nil
         if not rows[key] then return end
         release(rows[key]);rows[key]=nil
         if not next(rows) then
@@ -6513,7 +6663,7 @@ return function(ctx)
         if ctx.menuSections then
             self.main=host.factories.MainMenu(ctx);ctx.runtime.mainMenu=self.main;self.main:Start(settings)
         end
-        if ctx.configEditor and ctx.themeEditor then self.pages=host.factories.SettingsPages(ctx);self.pages:Start() end
+        if ctx.configEditor and ctx.themeEditor then self.pages=host.factories.SettingsPages(ctx) end
         local tabs=Instance.new("Frame",root);tabs.Name="Tabs";tabs.AnchorPoint=Vector2.new(0.5,0);tabs.Position=UDim2.new(0.5,0,0,8)
         tabs.Size=UDim2.new(0,600,0,40);tabs.BorderSizePixel=0;tabs.ZIndex=20
         Instance.new("UICorner",tabs).CornerRadius=UDim.new(0,12);self.tabs=tabs
@@ -6598,6 +6748,7 @@ return function(ctx)
         self.tabReady=true
         if ctx.runtime.controls then ctx.runtime.controls:CancelCapture() end
         self:EndOriginals();self.tab=tab
+        if self.pages then self.pages:Open(tab) end
         self:LayoutMain()
         ctx.showMain(self.menuOpen and tab=="Main",self.menuOpen and tab~="Widgets",self.menuOpen and tab=="Configs",self.menuOpen and tab=="Themes")
         self.stats:SetOpen(self.menuOpen and tab=="Player Stats")
@@ -7688,22 +7839,31 @@ return function(ctx)
 end
     end)()
     factories.SettingsPages = (function()
--- Separate config browser and theme editor, sharing the menu design.
+-- Mount the existing editors only when their tab is opened.
 return function(ctx)
     local pages={}
     local host=ctx.host
-    function pages:Start()
-        self.configs=host.factories.ConfigPanel(ctx);self.configs:Start()
-        self.themes=host.factories.ThemeLibrary(ctx);self.themes:Start()
-        ctx.runtime.configMenu=self.configs;ctx.runtime.themeMenu=self.themes.window
-        self:Theme()
+    function pages:Open(tab)
+        if tab=="Configs" and not self.configs then
+            self.configs=host.factories.ConfigPanel(ctx);self.configs:Start()
+            ctx.runtime.configMenu=self.configs
+        elseif tab=="Themes" and not self.themes then
+            self.themes=host.factories.ThemeLibrary(ctx);self.themes:Start()
+            ctx.runtime.themeMenu=self.themes.window
+        end
     end
-    function pages:Layout() self.configs:Layout();self.themes:Layout() end
+    function pages:Layout()
+        if self.configs then self.configs:Layout() end
+        if self.themes then self.themes:Layout() end
+    end
     function pages:Theme()
-        self.configs:Theme();self.themes:Theme()
+        if self.configs then self.configs:Theme() end
+        if self.themes then self.themes:Theme() end
     end
     function pages:Stop()
-        self.themes:Stop();self.configs:Stop();ctx.runtime.configMenu=nil;ctx.runtime.themeMenu=nil
+        if self.themes then self.themes:Stop();self.themes=nil end
+        if self.configs then self.configs:Stop();self.configs=nil end
+        ctx.runtime.configMenu=nil;ctx.runtime.themeMenu=nil
     end
     return pages
 end
@@ -8258,6 +8418,7 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
         local ok,bytes=pcall(io.readfile,path)
         if ok and readable(bytes) then return bytes end
     end
+    local failed=io.failed or {}
     function loader:Scan()
         local cache={}
         for _,name in ipairs(names) do
@@ -8278,49 +8439,36 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
         return cache
     end
     function loader:Load(cache,progress)
-        local assets={}
-        -- Resolve all existing files before the first potentially yielding preload.
-        local direct,attempted={},{}
+        local assets,direct={},{}
+        local function fail(name,stage,reason)
+            failed[name]=true
+            if io.ready then io.ready(name,nil) end
+            if io.report then io.report(name,stage,reason) end
+        end
+        local function register(name,path)
+            local ok,uri=pcall(io.register,path)
+            if not ok or type(uri)~="string" or uri=="" then
+                fail(name,"register",ok and "Empty image URI" or uri)
+                return
+            end
+            direct[name]=uri
+            if io.ready then io.ready(name,uri) end
+        end
+        -- Publish warm URIs before any yielding preload.
         for _,name in ipairs(names) do
             if not io.active() then return nil end
-            if cache[name] then
-                local ok,uri=pcall(io.register,cache[name])
-                attempted[name]=true
-                if ok and type(uri)=="string" and uri~="" then
-                    direct[name]=uri
-                    if io.ready then io.ready(name,uri) end
-                end
-            end
+            if cache[name] and not failed[name] then register(name,cache[name]) end
         end
         local madeFolder=false
         local ready=0
         for _,name in ipairs(names) do
-            local path=cache[name] or folder.."/"..name..".png"
             if not io.active() then return nil end
-            local stage="cache"
-            local function publish(filePath)
-                local last="Local image registration is unavailable"
-                for index=1,2 do
-                    local register=io.register
-                    if index==2 then register=io.alternate end
-                    if type(register)=="function" and (index==1 or register~=io.register) then
-                        stage="register"
-                        local ok,uri=direct[name]~=nil,direct[name]
-                        if index~=1 or filePath~=path or not attempted[name] then ok,uri=pcall(register,filePath) end
-                        if not io.active() then return nil end
-                        if ok and type(uri)=="string" and uri~="" then
-                            if io.ready then io.ready(name,uri) end
-                            stage="preload"
-                            local checked,loaded=pcall(io.preload,uri)
-                            if not checked or loaded~=false then return uri end
-                            last=checked and "Roblox could not load the image" or tostring(loaded)
-                        else
-                            last=ok and "Empty image URI" or tostring(uri)
-                        end
-                    end
-                end
-                return nil,last
+            if failed[name] then
+                if progress then progress(ready,name,nil,true) end
+                continue
             end
+            local path=cache[name] or folder.."/"..name..".png"
+            local stage="cache"
             local function prepare()
                 local data=originals[name]
                 if not data then error("Missing or invalid bundled PNG",0) end
@@ -8335,29 +8483,19 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
                     io.writefile(path,data)
                     if io.readfile(path)~=data then error("Asset write could not be verified",0) end
                 end
-                local uri,reason=publish(path)
-                if uri or not io.active() then return uri end
-                if type(io.register)~="function" and type(io.alternate)~="function" then error(reason,0) end
-                -- Some local asset providers only accept a basename, or collide on generic filenames.
-                -- Reuse a byte-identical copy without overwriting any pre-existing different file.
-                stage="flat cache"
-                local flat="AbaddonHub_"..name.."_"..tostring(#data)..".png"
-                if flat==path then error(reason,0) end
-                if not io.isfile(flat) then io.writefile(flat,data) end
-                if io.readfile(flat)~=data then error("Local copy mismatch: "..tostring(reason),0) end
-                local retry,err=publish(flat)
-                if not retry then error(tostring(reason).." / "..tostring(err),0) end
-                return retry
+                if not direct[name] then register(name,path) end
+                local uri=direct[name]
+                if not uri or not io.active() then return end
+                stage="preload"
+                if io.preload(uri)==false then error("Roblox could not load the image",0) end
+                return uri
             end
             if progress then progress(ready,name) end
             local ok,uri=pcall(prepare)
             if not io.active() then return nil end
             if ok and uri then assets[name]=uri;ready=ready+1
-            else
-                if io.ready then io.ready(name,nil) end
-                if io.report then io.report(name,stage,uri) end
-            end
-            if progress then progress(ready,name,assets[name],not ok) end
+            elseif not failed[name] then fail(name,stage,uri) end
+            if progress then progress(ready,name,assets[name],failed[name]==true) end
         end
         table.clear(originals)
         return assets
@@ -9126,7 +9264,8 @@ return function(ctx)
     local function finite(value) return type(value)=="number" and value==value and math.abs(value)<math.huge end
     function drop:LowestPoint()
         if os.clock()<self.nextMapScan then return self.lowest end
-        self.nextMapScan=os.clock()+1
+        self.nextMapScan=os.clock()+15
+        self.floorBlock=nil
         local lowest=math.huge
         local blocks=ctx.CollectionService:GetTagged("block")
         local legacy=getgenv().store
@@ -9134,7 +9273,7 @@ return function(ctx)
         for _,block in pairs(blocks) do
             if typeof(block)=="Instance" and block:IsA("BasePart") and block:IsDescendantOf(ctx.workspace) then
                 local bottom=block.Position.Y-block.Size.Y/2-50
-                if finite(bottom) then lowest=math.min(lowest,bottom) end
+                if finite(bottom) and bottom<lowest then lowest=bottom;self.floorBlock=block end
             end
         end
         self.lowest=lowest<math.huge and lowest or nil
@@ -9209,11 +9348,17 @@ return function(ctx)
             elapsed+=dt
             if elapsed>=0.1 then elapsed=elapsed%0.1;self:Update() end
         end)
-        for _,signal in ipairs({ctx.CollectionService:GetInstanceAddedSignal("block"),ctx.CollectionService:GetInstanceRemovedSignal("block")}) do
-            self.scope:Connect(signal,function() self.nextMapScan=0 end)
-        end
+        self.scope:Connect(ctx.CollectionService:GetInstanceAddedSignal("block"),function(block)
+            if not block:IsA("BasePart") or not block:IsDescendantOf(ctx.workspace) then return end
+            local y=block.Position.Y-block.Size.Y/2-50
+            if finite(y) and (not self.lowest or y<self.lowest) then self.lowest=y;self.floorBlock=block end
+        end)
+        self.scope:Connect(ctx.CollectionService:GetInstanceRemovedSignal("block"),function(block)
+            if block==self.floorBlock then self.nextMapScan=0;self.floorBlock=nil;self.lowest=nil end
+        end)
     end
     function drop:Stop()
+        self.floorBlock=nil;self.lowest=nil
         self.enabled=false;self.generation+=1
         local pending=self.busy
         self.busy=nil
@@ -9560,6 +9705,10 @@ local runtime = (function()
     if env._abaddonRuntime then env._abaddonRuntime:Dispose() end
     local self = {active = true, connections = {}, tasks = {}, owned = {}, sweepIn = 256}
 
+    if env._abaddonImageJob~=game.JobId or not env._abaddonImageFailures then
+        env._abaddonImageJob=game.JobId;env._abaddonImageFailures={}
+    end
+    self.imageFailures=env._abaddonImageFailures
     local metrics={}
     local frames,elapsed,worst,slow=0,0,0,0
     local smooth=1/60
@@ -9605,7 +9754,8 @@ local runtime = (function()
             return
         end
         if not self.active or (self.monitorGui and self.monitorGui.Parent) then return end
-        local parent=game.Players.LocalPlayer:FindFirstChild("PlayerGui")
+        local client=self.client or game.Players.LocalPlayer
+        local parent=client and client:FindFirstChild("PlayerGui")
         if not parent then return end
         local screen=self:Own(Instance.new("ScreenGui",parent))
         screen.Name="Abaddon_Performance";screen.ResetOnSpawn=false;screen.DisplayOrder=999998
@@ -9766,7 +9916,13 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 runtime.configDirty=false
 runtime.skin=featureFactories.Obsidian(runtime,TweenService)
 do
-    local fallback=Players.LocalPlayer:WaitForChild("PlayerGui")
+    local deadline=os.clock()+15
+    while runtime.active and not Players.LocalPlayer and os.clock()<deadline do task.wait() end
+    local client=Players.LocalPlayer
+    local fallback=runtime.active and client and client:WaitForChild("PlayerGui",15)
+    if not runtime.active then return end
+    if not fallback then warn("[AbaddonHub] PlayerGui unavailable");runtime:Dispose();return end
+    runtime.client=client
     runtime.menuParent=fallback
     for _,resolve in ipairs({function() return gethui() end,function() return game:GetService("CoreGui") end}) do
         local probe=Instance.new("ScreenGui")
@@ -9782,7 +9938,8 @@ do
 end
 -- BEGIN ASSET STARTUP
 do
-    local parent=runtime.menuParent or Players.LocalPlayer:WaitForChild("PlayerGui")
+    local parent=runtime.menuParent or (Players.LocalPlayer and Players.LocalPlayer:WaitForChild("PlayerGui",15))
+    if not parent then return end
     local provider=game:GetService("ContentProvider")
     local partial={}
     local finished,expired=false,false
@@ -9800,22 +9957,26 @@ do
             if wanted==name and label.Parent then label.Image=uri or "" end
         end
     end
+    local reported=false
     local loader=featureFactories.AssetLoader({
         isfile=isfile,readfile=readfile,writefile=writefile,isfolder=isfolder,makefolder=makefolder,
         active=function() return runtime.active and not expired end,
-        register=getcustomasset or getsynasset,alternate=getsynasset,ready=ready,
+        register=getcustomasset or getsynasset,ready=ready,failed=runtime.imageFailures,
         report=function(name,stage,reason)
-            warn("[AbaddonHub] "..name..".png ("..stage.."): "..tostring(reason))
+            if reported then return end
+            reported=true
+            warn("[AbaddonHub] Optional images unavailable, first failure: "..name..".png ("..stage.."): "..tostring(reason))
         end,
         preload=function(uri)
             local image=runtime:Own(Instance.new("ImageLabel"));preloadProbe=image
             image.Visible=false;image.Image=uri;image.Parent=parent
             local success
-            pcall(function()
+            local checked=pcall(function()
                 provider:PreloadAsync({image},function(_,status) success=status==Enum.AssetFetchStatus.Success end)
             end)
             local loaded=success or image.IsLoaded
             image:Destroy();preloadProbe=nil
+            if not checked then return false end
             if loaded then return true end
             if success==nil then return nil end
             return false
@@ -9867,7 +10028,7 @@ end
 -- ==========================================
 
 -- ============================================================
-local player = game.Players.LocalPlayer
+local player = runtime.client
 local camera = workspace.CurrentCamera
 runtime:Connect(workspace:GetPropertyChangedSignal("CurrentCamera"),function()
     camera=workspace.CurrentCamera or camera
@@ -10140,6 +10301,7 @@ function runtime:FileStore(folder,kind)
 end
 
 local gui = runtime:Own(Instance.new("ScreenGui"))
+runtime.menuGui=gui
 gui.Name = "AbaddonHub"
 gui.ResetOnSpawn = false 
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
@@ -14841,22 +15003,26 @@ local espElapsed = 0.05
 mainLoopConnection = runtime:Connect(RS.RenderStepped, function(dt)
     runtime:Frame(dt)
     if dt>0 and isMainHudEnabled then mainHudFps=math.floor(1/dt) end
-    scannerDt = dt
-    if isTargetScannerEnabled or runtime.scannerWasEnabled~=false then
-        local start=os.clock()
+    if isTargetScannerEnabled or runtime.scannerWasEnabled==true then
+        runtime.scannerDelta=(runtime.scannerDelta or 0)+dt
         local interval=runtime.lowFPS and 1/24 or 1/40
         local elapsed=(runtime.scanElapsed or interval)+dt
-        local skip=elapsed<interval and runtime.scannerWasEnabled==true
+        local skip=isTargetScannerEnabled and elapsed<interval and runtime.scannerWasEnabled==true
         runtime.scanElapsed=skip and elapsed or elapsed%interval
-        local ok,err=pcall(updateScanner,skip)
-        if ok then
-            runtime.scannerWasEnabled=isTargetScannerEnabled
-            runtime.scannerError=nil
-        elseif runtime.scannerError~=err then
-            runtime.scannerError=err
-            warn("[AbaddonHub Scanner] "..tostring(err))
+        if not skip then
+            scannerDt=runtime.scannerDelta
+            runtime.scannerDelta=0
+            local start=os.clock()
+            local ok,err=pcall(updateScanner,false)
+            if ok then
+                runtime.scannerWasEnabled=isTargetScannerEnabled
+                runtime.scannerError=nil
+            elseif runtime.scannerError~=err then
+                runtime.scannerError=err
+                warn("[AbaddonHub Scanner] "..tostring(err))
+            end
+            runtime:Measure("Scanner",start)
         end
-        runtime:Measure("Scanner",start)
     end
     if isTargetEspEnabled and runtime.lastTargetColor~=currentThemeColor then
         if pcall(updateTargetEsp) then runtime.lastTargetColor=currentThemeColor end
