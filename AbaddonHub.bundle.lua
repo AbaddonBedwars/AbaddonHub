@@ -505,6 +505,8 @@ return {
     cropGrowing={type="boolean",default=true},
     cropReady={type="boolean",default=true},
     cropOwn={type="boolean",default=false},
+    cropLossAlert={type="boolean",default=true},
+    pearlTrackerEnabled={type="boolean",default=false},
     cropWidget={type="boolean",default=true},
     cropTimer={type="boolean",default=true},
     cropEnabled={type="boolean",default=false},
@@ -1335,7 +1337,11 @@ return function(ctx, factories)
         for name,feature in pairs(host.features) do
             if feature.eventDriven or not feature.Update then continue end
             if not feature.alwaysTick and feature.enabledKey and not feature.settings[feature.enabledKey] then continue end
-            if name=="BedAlarm" and not feature.scope and not ctx.alarm.state().enabled then continue end
+            if name=="BedAlarm" and not feature.alarmOn and (not feature.settings.pearlTrackerEnabled or feature.bound) then
+                if ctx.alarm.enabled then
+                    if not ctx.alarm.enabled() then continue end
+                elseif not ctx.alarm.state().enabled then continue end
+            end
             local interval=feature.interval or 0.2
             if ctx.runtime.lowFPS and visual[name] then interval=interval*1.35 end
             feature.elapsed=(feature.elapsed or 0)+dt
@@ -1667,6 +1673,7 @@ return function(ctx: any)
         if math.max(math.abs(x),math.abs(y),math.abs(z))>=65536 then return x..","..y..","..z end
         return (x*131072+y)*131072+z
     end
+    function bridge:GridKey(position) return grid(position) end
     function bridge:ReleaseBlocks(owner)
         local state=self.blocks
         if not state then return end
@@ -2245,10 +2252,11 @@ return function(ctx: any)
             rank=rank,rankImage=player:GetAttribute("RankIcon") or type(rankMeta)=="table" and rankMeta.image,
             enchant=enchant,enchantImage=enchantImage}
     end
-    function bridge:ProjectileSignal()
+    function bridge:ProjectileSignal(key)
+        key=key or "ProjectileLaunched"
         local source=self:Source()
         local events=source.SyncEvents or self.modules.SyncEvents
-        return source.ProjectileLaunched or (type(events)=="table" and events.ProjectileLaunched)
+        return source[key] or (type(events)=="table" and events[key])
     end
     function bridge:ConnectEvent(scope,signal,fn)
         if not signal then return nil end
@@ -2387,7 +2395,8 @@ end
 return function(ctx)
     local feature={settings={},alwaysTick=true,interval=0.2,pearls={}}
     feature.options={{"bedAlarmAuto","Use team bed"},{"bedAlarmPearls","Bed pearl alert"},
-        {"bedAlarmPlayerPearl","Player pearl alert"},{"bedAlarmHighlight","Highlight intruders"}}
+        {"bedAlarmPlayerPearl","Player pearl alert"},{"bedAlarmHighlight","Highlight intruders"},
+        {"pearlTrackerEnabled","Pearl Tracker (all throws)"}}
     local bridge=ctx.bridge
     local pearlTypes={telepearl=true,boba_pearl=true,teleport_hat=true}
     function feature:Bed()
@@ -2402,89 +2411,189 @@ return function(ctx)
         if self.settings.bedAlarmAuto then return bridge:Position(self:Bed()) end
         return ctx.alarm.state().manualPosition
     end
-    function feature:SyncPosition(position)
-        if not position or (self.lastPosition and (position-self.lastPosition).Magnitude>0.1) then table.clear(self.pearls) end
-        self.lastPosition=position
+    local icon="rbxassetid://112488474486174"
+    local params,ignore=nil,{}
+    local function point(origin,v,g,t)
+        return origin+v*t+Vector3.new(0,-.5*g*t*t,0)
     end
-    function feature:Landing(origin,velocity,gravity,lifetime,target)
-        local params=RaycastParams.new()
-        params.RespectCanCollide=true;params.FilterType=Enum.RaycastFilterType.Exclude
-        local ignore={}
-        for _,player in ipairs(ctx.Players:GetPlayers()) do if player.Character then table.insert(ignore,player.Character) end end
-        params.FilterDescendantsInstances=ignore
-        local previous=origin
-        local approaches=false
-        local steps=math.min(100,math.ceil((lifetime or 5)/0.05))
-        for step=1,steps do
-            local time=step*0.05
-            local point=origin+velocity*time+Vector3.new(0,-gravity,0)*(0.5*time*time)
-            local hit=ctx.workspace:Raycast(previous,point-previous,params)
-            if target and not approaches then
-                local segment=(hit and hit.Position or point)-previous
-                local offset=target-previous
-                local towards=segment:Dot(offset)
-                if towards>0 then
-                    local nearest=previous+segment*math.min(towards/segment:Dot(segment),1)
-                    approaches=(nearest-target).Magnitude<=14
-                end
-            end
-            if hit then return hit.Position,approaches end
-            previous=point
+    function feature:Landing(origin,v,g,lifetime,shooter,projectile)
+        if not params then
+            params=RaycastParams.new()
+            params.RespectCanCollide=true;params.FilterType=Enum.RaycastFilterType.Exclude
         end
-        -- A sampled airborne point is not a confirmed landing.
-        return nil,approaches
+        table.clear(ignore)
+        if shooter and shooter.Character then table.insert(ignore,shooter.Character) end
+        if projectile then table.insert(ignore,projectile) end
+        params.FilterDescendantsInstances=ignore
+        local previous,start=origin,0
+        for step=1,math.ceil(lifetime/.05) do
+            local t=math.min(step*.05,lifetime)
+            local finish=point(origin,v,g,t)
+            local delta=finish-previous
+            local hit=ctx.workspace:Raycast(previous,delta,params)
+            if hit then
+                local fraction=math.clamp((hit.Position-previous).Magnitude/math.max(delta.Magnitude,1e-8),0,1)
+                return hit.Position,start+(t-start)*fraction
+            end
+            previous,start=finish,t
+        end
+    end
+    local tracks=feature.pearls
+    local function closeNotice(r)
+        if r.notice then r.notice(nil);r.notice=nil end
+    end
+    local function remove(index)
+        local r=table.remove(tracks,index)
+        if r.scope then r.scope:Close() end
+        if ctx.overlay then ctx.overlay:Drop(r);ctx.overlay:Drop(r.marker) end
+        closeNotice(r)
+        if #tracks==0 then
+            if feature.flight then feature.flight:Close();feature.flight=nil end
+            table.clear(ignore)
+            if params then params.FilterDescendantsInstances=ignore end
+        end
+    end
+    function feature:Impact(event)
+        local obj=type(event)=="table" and typeof(event)~="Instance" and event.projectile or event
+        local id=type(event)=="table" and typeof(event)~="Instance" and event.projectileId
+        for i=#tracks,1,-1 do
+            local r=tracks[i]
+            if (obj and obj==r.obj) or (id and id==r.id) or (r.id and r.id==event) then
+                remove(i)
+                if self.alarmOn then self:Update() end
+                return
+            end
+        end
+    end
+    local function render(r,now)
+        local dt=math.max(0,now-r.start)
+        local overlay=ctx.overlay
+        if overlay then
+            local pos=point(r.origin,r.v,r.g,math.min(dt,r.duration))
+            overlay:Set(r,pos,4000,"",r.fg,r.bg,36,36,icon)
+        end
+        if not r.landing then return end
+        local tenths=math.max(0,math.ceil((r.duration-dt)*10))
+        if r.tenths==tenths then return end
+        r.tenths=tenths
+        local text=string.format("%.1fs",tenths/10)
+        if overlay then overlay:Set(r.marker,r.landing,4000,text,r.fg,r.bg,48,48,icon) end
+        if r.kind then
+            r.text=(r.kind=="pearl" and "Pearl → Bed • " or "Pearl → You • ")..text
+            if r.notice then r.notice(r.text) end
+            if feature.warning==r and ctx.alarm.countdown then ctx.alarm.countdown(r.text) end
+        end
+    end
+    function feature:Step(now)
+        local refresh=false
+        for i=#tracks,1,-1 do
+            local r=tracks[i]
+            if now>=r.expires then
+                if r.kind then refresh=true end
+                remove(i)
+            else render(r,now) end
+        end
+        if refresh and self.alarmOn then self:Update() end
     end
     function feature:OnProjectile(event)
-        local state=ctx.alarm.state()
-        if not state.enabled or state.cooldown or type(event)~="table" then return end
-        if not pearlTypes[event.projectileType] or typeof(event.origin)~="Vector3" or typeof(event.launchVelocity)~="Vector3" then return end
+        if type(event)~="table" or event.cancelled or event.ServerProjectile or not pearlTypes[event.projectileType] then return end
+        if typeof(event.origin)~="Vector3" or typeof(event.launchVelocity)~="Vector3" then return end
+        local obj=typeof(event.projectile)=="Instance" and event.projectile or nil
+        if obj and (obj:IsA("Accessory") or obj:GetAttribute("ServerProjectile")==true) then return end
+        for _,r in ipairs(tracks) do
+            if (obj and obj==r.obj) or (event.projectileId and event.projectileId==r.id) then return end
+        end
+        local now=os.clock()
+        local state,s=ctx.alarm.state(),self.settings
         local shooter=bridge:Player(event.shooter)
-        local root=bridge:Alive(ctx.player)
-        if not bridge:Enemy(shooter) or not root then return end
-        local position=self.settings.bedAlarmPearls and self:Position()
-        local target=self.settings.bedAlarmPlayerPearl and root.Position
-        if not position and not target then return end
-        if position then self:SyncPosition(position) end
+        local playerRoot=state.enabled and not state.cooldown and (s.bedAlarmPearls or s.bedAlarmPlayerPearl)
+            and shooter~=ctx.player and bridge:Enemy(shooter) and bridge:Alive(ctx.player)
+        if not s.pearlTrackerEnabled and not playerRoot then return end
         local metadata=bridge:Field("ProjectileMeta")
         local meta=type(metadata)=="table" and metadata[event.projectileType]
-        local gravity=type(meta)=="table" and tonumber(meta.gravitationalAcceleration) or ctx.workspace.Gravity
-        local lifetime=type(meta)=="table" and tonumber(meta.lifetimeSec) or 5
-        local landing,approaches=self:Landing(event.origin,event.launchVelocity,gravity or 196.2,math.clamp(lifetime or 5,0.05,5),target)
-        local now=os.clock()
-        local bedThreat=position and landing and (landing-position).Magnitude<=state.range
-        if bedThreat then self.pearls[shooter]=now+3.05 end
-        if approaches then self.personalPearl={shooter=shooter,expires=now+3.05} end
-        if bedThreat or approaches then self:Update() end
+        local g=type(meta)=="table" and tonumber(meta.gravitationalAcceleration) or 70
+        local life=math.clamp(type(meta)=="table" and tonumber(meta.lifetimeSec) or 5,.05,5)
+        local landing,duration=self:Landing(event.origin,event.launchVelocity,g,life,shooter,obj)
+        local bed=playerRoot and s.bedAlarmPearls and landing and self:Position()
+        local nearBed=bed and (landing-bed).Magnitude<=state.range
+        local personal=playerRoot and s.bedAlarmPlayerPearl and landing and (landing-playerRoot.Position).Magnitude<=14
+        local kind=nearBed and "pearl" or personal and "playerPearl" or nil
+        local style=ctx.style()
+        local r={start=now,duration=duration or life,expires=now+(duration and duration+.3 or life),
+            obj=obj,id=event.projectileId,shooter=shooter,marker={},landing=landing,origin=event.origin,v=event.launchVelocity,g=g,
+            kind=kind,bed=nearBed and bed,personal=personal,fg=ctx.host:Contrast(style.background),bg=style.background}
+        local evicted=#tracks>=16 and tracks[1].kind
+        if #tracks>=16 then remove(1) end
+        table.insert(tracks,r)
+        if obj then
+            r.scope=ctx.host:Scope()
+            r.scope:Connect(obj.Destroying,function() self:Impact(obj) end)
+        end
+        render(r,now)
+        if kind and ctx.alarm.notice then r.notice=ctx.alarm.notice(r.text,shooter,icon) end
+        if not self.flight then
+            self.flight=ctx.host:Scope()
+            self.flight:Connect(ctx.RunService.PreRender or ctx.RunService.RenderStepped,function() self:Step(os.clock()) end)
+        end
+        if kind or evicted then self:Update() end
     end
     function feature:Start()
         if self.scope then return end
         self.scope=ctx.host:Scope();bridge:Discover()
         self.lastBind=-math.huge
     end
+    function feature:ClearFlight()
+        for i=#tracks,1,-1 do remove(i) end
+        if self.events then self.events:Close();self.events=nil end
+        self.bound=nil;self.impact=nil;self.warning=nil;self.lastBind=-math.huge
+    end
     function feature:Stop()
+        self:ClearFlight()
         if self.scope then self.scope:Close();self.scope=nil end
-        self.bound=nil;self.pearls={};self.personalPearl=nil;self.lastPosition=nil
+        self.alarmOn=nil
         ctx.alarm.display(false,{})
         ctx.alarm.position(nil)
     end
-    function feature:Changed()
-        if not self.settings.bedAlarmPearls then table.clear(self.pearls) end
-        if not self.settings.bedAlarmPlayerPearl then self.personalPearl=nil end
-        if ctx.alarm.state().enabled then self:Update(0) end
-    end
+    function feature:Changed() self:Update() end
     function feature:Update()
-        local state=ctx.alarm.state()
-        if not state.enabled then if self.scope then self:Stop() end;return end
+        local state,s=ctx.alarm.state(),self.settings
+        if not state.enabled and not s.pearlTrackerEnabled then if self.scope then self:Stop() end;return end
         self:Start()
-        if not self.bound and os.clock()-self.lastBind>1 then
-            self.lastBind=os.clock()
-            self.bound=bridge:ConnectEvent(self.scope,bridge:ProjectileSignal(),function(event) self:OnProjectile(event) end)
+        local now=os.clock()
+        if not (s.pearlTrackerEnabled or s.bedAlarmPearls or s.bedAlarmPlayerPearl) then
+            if self.events then self:ClearFlight() end
+        elseif (not self.bound or not self.impact) and now-self.lastBind>1 then
+            self.lastBind=now
+            self.events=self.events or ctx.host:Scope()
+            self.bound=self.bound or bridge:ConnectEvent(self.events,bridge:ProjectileSignal(),function(e) self:OnProjectile(e) end)
+            self.impact=self.impact or bridge:ConnectEvent(self.events,bridge:ProjectileSignal("ProjectileImpact"),function(e) self:Impact(e) end)
         end
-        local position=self:Position()
-        self:SyncPosition(position)
-        ctx.alarm.position(position)
-        if state.cooldown or not bridge:Alive(ctx.player) then
-            self.personalPearl=nil;table.clear(self.pearls);ctx.alarm.display(false,{});return
+        local position=state.enabled and self:Position() or nil
+        if state.enabled or self.alarmOn then ctx.alarm.position(position) end
+        local active=state.enabled and not state.cooldown and bridge:Alive(ctx.player)
+        local pearlTargets,bedShooter,personal={},nil,nil
+        for i=#tracks,1,-1 do
+            local r=tracks[i]
+            local hostile=active and bridge:Enemy(r.shooter) and r.shooter.Parent
+            if r.expires<=now or (not s.pearlTrackerEnabled and not hostile) then remove(i);continue end
+            local bed=hostile and s.bedAlarmPearls and r.bed and position and (position-r.bed).Magnitude<=.1
+            local player=hostile and s.bedAlarmPlayerPearl and r.personal
+            if bed then pearlTargets[r.shooter]=true;bedShooter=bedShooter or r end
+            if player then personal=personal or r end
+            if not bed then r.bed=nil end
+            if not player then r.personal=nil end
+            local kind=bed and "pearl" or player and "playerPearl" or nil
+            if r.kind~=kind then
+                r.kind=kind;r.tenths=nil
+                if not kind then closeNotice(r) else render(r,now) end
+            end
+        end
+        self.warning=bedShooter or personal
+        local wasOn=self.alarmOn
+        self.alarmOn=state.enabled
+        if not active then
+            if state.enabled or wasOn then ctx.alarm.display(false,{}) end
+            return
         end
         local intruders={}
         local nearest,nearestDistance=nil,math.huge
@@ -2500,25 +2609,11 @@ return function(ctx)
                 end
             end
         end
-        local pearlTargets={}
-        local now=os.clock()
-        local bedShooter,latest=nil,-math.huge
-        if self.settings.bedAlarmPearls then
-            for player,expiry in pairs(self.pearls) do
-                if expiry<=now or not player.Parent or not bridge:Enemy(player) then self.pearls[player]=nil
-                else
-                    intruders[player]=true;pearlTargets[player]=true
-                    if expiry>latest then bedShooter,latest=player,expiry end
-                end
-            end
-        end
-        local personal=self.personalPearl
-        if personal and (personal.expires<=now or not personal.shooter.Parent or not bridge:Enemy(personal.shooter)) then
-            self.personalPearl=nil;personal=nil
-        end
-        local attacker=personal and personal.shooter or bedShooter or nearest
-        local kind=personal and "playerPearl" or bedShooter and "pearl" or nearest and "intruder"
-        ctx.alarm.display(attacker~=nil,self.settings.bedAlarmHighlight and intruders or {},kind,pearlTargets,attacker,bedShooter~=nil,nearest~=nil)
+        for shooter in pairs(pearlTargets) do intruders[shooter]=true end
+        local warning=self.warning
+        local attacker=warning and warning.shooter or nearest
+        local kind=warning and warning.kind or nearest and "intruder"
+        ctx.alarm.display(attacker~=nil,s.bedAlarmHighlight and intruders or {},kind,pearlTargets,attacker,bedShooter~=nil,nearest~=nil,warning and warning.text)
     end
     return feature
 end
@@ -3638,7 +3733,7 @@ return function(ctx)
     local sample={pumpkin=2,melon=4,carrot=6}
     local helper={eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
-            {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"}}}
+            {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"},{"cropLossAlert","Crop loss alerts"}}}
     local kits,cs=ctx.kits,ctx.CollectionService
     local function createCounter()
         local scope=ctx.host:Scope()
@@ -3708,6 +3803,35 @@ return function(ctx)
         if key then counts[key]+=1 end
         if not helper.batch then helper:RenderCounter() end
     end
+    local losses={}
+    local function cancelLosses()
+        if helper.lossTask then
+            local job=helper.lossTask;helper.lossTask=nil
+            ctx.runtime:Clean(function() task.cancel(job) end)
+            ctx.runtime.tasks[job]=nil
+        end
+        table.clear(losses)
+    end
+    function helper:Changed()
+        if not self.settings.cropLossAlert then cancelLosses() end
+    end
+    local function flushLosses()
+        helper.lossTask=nil
+        local totals={}
+        for _,name in pairs(losses) do totals[name]=(totals[name] or 0)+1 end
+        table.clear(losses)
+        if not helper.watch or not helper.settings.cropLossAlert or not kits.ownKits.farmer_cletus then return end
+        local parts={}
+        for _,name in ipairs(order) do
+            if totals[name] then table.insert(parts,totals[name].."× "..name:sub(1,1):upper()..name:sub(2)) end
+        end
+        if #parts>0 then ctx.notify("Crops lost",table.concat(parts,", ")) end
+    end
+    local function queueLoss(r)
+        if not helper.watch or not helper.settings.cropLossAlert or not r.cell or r.ownerId~=ctx.player.UserId or not seeds[r.name] then return end
+        losses[r.cell]=r.name
+        if not helper.lossTask then helper.lossTask=ctx.runtime:Delay(.5,flushLosses) end
+    end
     local offset=Vector3.new(0,1,0)
     local function draw(r)
         ctx.overlay:Set(r,r.pos+offset,180,r.text,r.fg,r.bg,r.width,22)
@@ -3740,6 +3864,13 @@ return function(ctx)
         local s=self.settings
         local valid=seeds[r.name] and type(r.stage)=="number" and (r.stage==1 or r.stage==2 or r.stage>=3)
         local ready=valid and (r.stage>=3 or cs:HasTag(obj,"HarvestableCrop"))
+        if valid and r.pos then
+            r.cell=ctx.bridge:GridKey(r.pos)
+            if r.ownerId==ctx.player.UserId and losses[r.cell]==r.name then
+                losses[r.cell]=nil
+                if not next(losses) then cancelLosses() end
+            end
+        end
         local included=valid and (not s.cropOwn or r.ownerId==ctx.player.UserId) and obj:IsDescendantOf(ctx.workspace)
         countAs(r,included and r.name or nil)
         r.nextGrowthTime=not ready and obj:GetAttribute("CropNextGrowthTime") or nil
@@ -3788,6 +3919,7 @@ return function(ctx)
         if pending[obj] then pending[obj]:Close();pending[obj]=nil end
         local r=self.records[obj]
         if not r then return end
+        queueLoss(r)
         self.records[obj]=nil
         countAs(r,nil)
         ctx.overlay:Drop(r)
@@ -3803,7 +3935,9 @@ return function(ctx)
     helper.Theme=helper.Update
     function helper:Unwatch()
         self.batch=true
-        if self.watch then self.watch:Close();self.watch=nil end
+        local watch=self.watch;self.watch=nil
+        cancelLosses()
+        if watch then watch:Close() end
         for obj in pairs(self.records) do self:Remove(obj) end
         for obj in pairs(pending) do self:Remove(obj) end
         self.batch=nil
@@ -10028,7 +10162,7 @@ do
     local preloadProbe
     local bindings=setmetatable({},{__mode="k"})
     runtime.bindLocal=function(label,name)
-        if not name or name=="" then return end
+        if not name or name=="" then bindings[label]=nil;return end
         if not finished and not expired then bindings[label]=name end
         if partial[name] then label.Image=partial[name] end
     end
@@ -10568,7 +10702,7 @@ local function removeNotif(entry)
     local index=table.find(notifStack,entry)
     if index then table.remove(notifStack,index) end
     local frame=entry.frame
-    if frame.Parent and runtime.disableAnimations then frame:Destroy()
+    if frame.Parent and (runtime.disableAnimations or entry.live) then frame:Destroy()
     elseif frame.Parent then
         TS:Create(frame,TweenInfo.new(runtime.disableAnimations and 0 or 0.24,Enum.EasingStyle.Quad,Enum.EasingDirection.In),{
             Position=UDim2.new(1,notifCfg.w+16,1,frame.Position.Y.Offset),
@@ -10587,13 +10721,13 @@ local function styleNotification(entry)
     for _,label in ipairs(entry.labels) do label.TextColor3=foreground end
 end
 
-local function showNotification(title,lines,icon,duration)
+local function showNotification(title,lines,icon,duration,liveImage)
     if not _hubActive then return end
     ensureNotifGui()
     local viewport=Vector2.new(1920,1080)
     pcall(function() viewport=workspace.CurrentCamera.ViewportSize end)
     local width=math.min(notifCfg.w,math.max(200,viewport.X-32))
-    local image=icon and runtime.assets and runtime.assets[icon]
+    local image=liveImage or (icon and runtime.assets and runtime.assets[icon])
     if type(image)~="string" or image=="" then image=nil end
     local hasIcon=image~=nil or (runtime.bindStatus and (icon=="moderator" or icon=="spectator" or icon=="eleminated")) or false
     local frame=Instance.new("TextButton",notifGui);frame.Name="Notification"
@@ -10608,7 +10742,7 @@ local function showNotification(title,lines,icon,duration)
         local label=Instance.new("ImageLabel",badge);label.Name="NotificationIcon"
         label.Size=UDim2.new(1,-12,1,-12);label.Position=UDim2.new(0,6,0,6)
         label.BackgroundTransparency=1;label.ScaleType=Enum.ScaleType.Fit;label.Image=image or ""
-        if runtime.bindStatus then runtime.bindStatus(label,icon) end
+        if icon and runtime.bindStatus then runtime.bindStatus(label,icon) end
     end
     local labels={}
     local left=hasIcon and 96 or 18
@@ -10655,6 +10789,11 @@ local function showNotification(title,lines,icon,duration)
     end
     table.insert(notifStack,entry)
     runtime:Connect(frame.MouseButton1Click,function() removeNotif(entry) end,frame)
+    if liveImage then
+        entry.live=true;progress.Visible=false
+        repositionNotifs()
+        return entry
+    end
     runtime:Delay(0.02,repositionNotifs)
     if runtime.disableAnimations then progress.Visible=false
     else TS:Create(progress,TweenInfo.new(duration,Enum.EasingStyle.Linear),{Size=UDim2.new(0,0,0,3)}):Play() end
@@ -11669,9 +11808,15 @@ local function renderAlert(kind,attacker,kitImage)
     createBedAlarmAlert()
     local frame=bedAlarmGui.AlertFrame
     local display=alertKinds[kind]
-    frame.AlertText.Text=display[1]
-    frame.Threat.Image=(runtime.assets and runtime.assets[display[2]]) or ""
-    if runtime.bindLocal then runtime.bindLocal(frame.Threat,display[2]) end
+    local countdown=not runtime.widgetEditing and runtime.pearlCountdown
+    frame.AlertText.Text=countdown or display[1]
+    if countdown then
+        if runtime.bindLocal then runtime.bindLocal(frame.Threat,nil) end
+        frame.Threat.Image="rbxassetid://112488474486174"
+    else
+        frame.Threat.Image=(runtime.assets and runtime.assets[display[2]]) or ""
+        if runtime.bindLocal then runtime.bindLocal(frame.Threat,display[2]) end
+    end
     frame.AttackerName.Text=attacker and attacker.DisplayName or ""
     frame.AttackerKit.Image=kitImage or ""
     frame.AttackerKit.Visible=frame.AttackerKit.Image~=""
@@ -11681,8 +11826,16 @@ local function renderAlert(kind,attacker,kitImage)
     frame.Visible=true
 end
 
-runtime.presentBedAlarm=function(kind,attacker,bedPearl)
-    local changed=runtime.bedAlarmKind~=kind or runtime.alertAttacker~=attacker
+runtime.updatePearlCountdown=function(text)
+    runtime.pearlCountdown=text
+    if runtime.widgetEditing or not bedAlarmGui or not bedAlarmGui.Parent then return end
+    local frame=bedAlarmGui.AlertFrame
+    if frame and frame.AlertText.Text~=text then frame.AlertText.Text=text end
+end
+
+runtime.presentBedAlarm=function(kind,attacker,bedPearl,countdown)
+    local changed=runtime.bedAlarmKind~=kind or runtime.alertAttacker~=attacker or (runtime.pearlCountdown~=nil)~=(countdown~=nil)
+    runtime.pearlCountdown=countdown
     runtime.bedAlarmKind=kind;runtime.alertAttacker=attacker;runtime.alertBedPearl=bedPearl
     local color=bedPearl and Color3.fromRGB(180,65,255) or currentThemeColor
     if bedAlarmPart then bedAlarmPart.Color=color end
@@ -11701,11 +11854,12 @@ runtime.presentBedAlarm=function(kind,attacker,bedPearl)
     if runtime.widgetEditing then return end
     if changed or runtime.alertKitImage~=previousKit or not bedAlarmGui or not bedAlarmGui.Parent or not bedAlarmGui.AlertFrame.Visible then
         renderAlert(kind,attacker,runtime.alertKitImage)
-    end
+    elseif countdown then runtime.updatePearlCountdown(countdown) end
 end
 -- END BED ALARM PRESENTATION
 
 local function stopAlarm()
+    runtime.pearlCountdown=nil
     runtime.bedAlarmKind=nil;runtime.alertAttacker=nil;runtime.alertBedPearl=nil;runtime.alertKitImage=nil
     if bedAlarmPart then bedAlarmPart.Color=currentThemeColor end
     if runtime.bedAlarmRing then runtime.bedAlarmRing:SetColor(currentThemeColor) end
@@ -15336,16 +15490,27 @@ do
             if hum and hum.Health>0 then return Players:GetPlayerFromCharacter(character) end
         end,
         alarm={
+            enabled=function() return isBedAlarmEnabled end,
             state=function() return {enabled=isBedAlarmEnabled,range=bedAlarmRadius,volume=bedAlarmVolume,
                 cooldown=alarmCooldown,manualPosition=runtime.manualBedAlarmPosition or bedAlarmPos} end,
             position=function(position)
                 bedAlarmPos=position
                 updateBedAlarmVisual()
             end,
-            display=function(active,intruders,kind,pearlTargets,attacker,bedPearl,bedIntruder)
+            countdown=runtime.updatePearlCountdown,
+            notice=function(text,shooter,icon)
+                local entry=showNotification(text,{{text=shooter.DisplayName}},nil,nil,icon)
+                if not entry then return end
+                return function(value)
+                    if entry.removing then return end
+                    if not value then removeNotif(entry)
+                    elseif entry.labels[1].Text~=value then entry.labels[1].Text=value end
+                end
+            end,
+            display=function(active,intruders,kind,pearlTargets,attacker,bedPearl,bedIntruder,countdown)
                 if not active then stopAlarm();return end
                 updateIntruderHighlights(intruders,pearlTargets)
-                runtime.presentBedAlarm(kind,attacker,bedPearl)
+                runtime.presentBedAlarm(kind,attacker,bedPearl,countdown)
                 if not bedPearl and not bedIntruder then
                     if bedAlarmSound and bedAlarmSound.IsPlaying then bedAlarmSound:Stop() end
                     return
