@@ -983,6 +983,7 @@ return function(ctx, factories)
         local image=Instance.new("ImageLabel",parent)
         image.Name=name;image.Size=size;image.Position=position;image.BackgroundTransparency=1
         image.ScaleType=Enum.ScaleType.Fit;image.Image=(ctx.runtime.assets and ctx.runtime.assets[asset]) or ""
+        if ctx.runtime.bindLocal then ctx.runtime.bindLocal(image,asset) end
         image.Visible=image.Image~=""
         return image
     end
@@ -1315,7 +1316,7 @@ return function(ctx, factories)
         end
         local watching=false
         for name,feature in pairs(host.features) do
-            if not feature.Update then continue end
+            if feature.eventDriven or not feature.Update then continue end
             if not feature.alwaysTick and feature.enabledKey and not feature.settings[feature.enabledKey] then continue end
             if name=="BedAlarm" and not feature.scope and not ctx.alarm.state().enabled then continue end
             local interval=feature.interval or 0.2
@@ -3385,7 +3386,7 @@ end
     factories.TaggedESP = (function()
 -- Shared tag lifecycle, labels and appearance for world information overlays.
 return function(ctx,spec)
-    local feature={enabledKey=spec.prefix.."Enabled",interval=0.15,records={}}
+    local feature={eventDriven=spec.kind~="item",enabledKey=spec.prefix.."Enabled",interval=0.15,records={}}
     local bridge,prefix=ctx.bridge,spec.prefix
     feature.options={{feature.enabledKey,"Enabled"}}
     local function finite(value) return type(value)=="number" and value==value and math.abs(value)<math.huge end
@@ -3502,28 +3503,30 @@ return function(ctx,spec)
         else record.billboard:Destroy() end
     end
     function feature:Start()
-        if self.scope then return end
+        if self.scope or (spec.ownKit and not ctx.overlay) then return end
         self.scope=ctx.host:Scope();self.records={}
         self.pool={}
-        self.folder=self.scope:Own(Instance.new("Folder",ctx.gui));self.folder.Name="Abaddon_"..spec.name
+        if not ctx.overlay then
+            self.folder=self.scope:Own(Instance.new("Folder",ctx.gui));self.folder.Name="Abaddon_"..spec.name
+        end
         if spec.kind~="item" then
             local kits=ctx.kits
             local function accepts(object)
                 local key=spec.kind=="hive" and "beehive" or object.Name
+                if spec.ownKit then return kits.ownKits[spec.ownKit] and kits.owners[key]==spec.ownKit end
                 return kits.allKits[kits.owners[key]]==true
             end
             self.unsubscribe=kits:OnChanged(self,function()
-                local needed=false
-                for _,id in ipairs(kits.tags[spec.tag]) do
-                    if kits.allKits[kits.owners[id]] then needed=true;break end
-                end
+                local needed
+                if spec.ownKit then needed=kits.ownKits[spec.ownKit]
+                else needed=kits.allKits.beekeeper end
                 if needed then
                     if self.watch then self.recheck() else
                         if spec.kind=="crop" then bridge:Discover() end
                         self.watch=ctx.host:Scope()
                         self.recheck=kits:Watch(self.watch,spec.tag,2,accepts,function(obj)
                             self:Add(obj);self:Update(nil,obj)
-                        end,function(obj) self:Remove(obj) end)
+                        end,function(obj) self:Remove(obj) end,spec.ownKit~=nil)
                     end
                 elseif self.watch then
                     self.watch:Close();self.watch=nil;self.recheck=nil
@@ -3618,7 +3621,11 @@ end
     end)()
     factories.CropESP = (function()
 return function(ctx)
-    return ctx.host.factories.TaggedESP(ctx,{name="CropESP",prefix="crop",kind="crop",tag="HarvestableCrop"})
+    local helper=ctx.host.factories.TaggedESP(ctx,{
+        name="FarmerHelper",prefix="crop",kind="crop",tag="HarvestableCrop",ownKit="farmer_cletus"
+    })
+    helper.title="Farmer Helper"
+    return helper
 end
     end)()
     factories.ItemESP = (function()
@@ -4296,12 +4303,21 @@ end
     factories.OreESP = (function()
 -- Only the game's ore collection is eligible; a matching map-part name is insufficient.
 return function(ctx)
-    local ore={records={}}
+    local ore={records={},pool={}}
+    local function release(r)
+        local box=r.box
+        if not box then return end
+        r.box=nil
+        if not box.Parent then return end
+        if box.Visible then box.Visible=false end
+        if box.Adornee then box.Adornee=nil end
+        table.insert(ore.pool,box)
+    end
     local tag="iron_ore_mesh_block"
     function ore:Remove(object)
         local record=self.records[object]
         if record then
-            if ctx.overlay then ctx.overlay:Drop(record) end
+            release(record)
             if record.binding then record.binding:Close() end
             record.scope:Close();self.records[object]=nil;self.dirty=true
         end
@@ -4319,6 +4335,7 @@ return function(ctx)
                     local binding=ctx.host:Scope();record.binding=binding
                     binding:Connect(p:GetPropertyChangedSignal("Position"),cache)
                     binding:Connect(p:GetPropertyChangedSignal("Transparency"),cache)
+                    binding:Connect(p:GetPropertyChangedSignal("Size"),cache)
                     binding:Connect(p.AncestryChanged,cache)
                 end
             end
@@ -4337,13 +4354,17 @@ return function(ctx)
         if not self.scope then return end
         local camera=ctx.camera and ctx.camera()
         local origin=camera and camera.CFrame.Position
+        if not origin then return end
         if tick and not self.dirty and self.origin==origin then return end
         self.dirty=false;self.origin=origin
         local nearest,selected={},{}
         for _,r in pairs(self.records) do
             if not r.inWorld or (r.part.Transparency or 0)>=1 or (type(r.health)=="number" and r.health<=0) then continue end
-            r.distance=origin and (r.pos-origin).Magnitude or 0
-            if r.distance>180 then continue end
+            local pos=r.pos
+            if not pos then continue end
+            local dx,dy,dz=pos.X-origin.X,pos.Y-origin.Y,pos.Z-origin.Z
+            r.distance=dx*dx+dy*dy+dz*dz
+            if r.distance>180*180 then continue end
             local i=#nearest+1
             while i>1 and nearest[i-1].distance>r.distance do i-=1 end
             if i<=16 then
@@ -4352,19 +4373,24 @@ return function(ctx)
             end
         end
         for _,r in ipairs(nearest) do selected[r]=true end
-        local accent=ctx.style().accent
+        -- Release before acquiring so disjoint top-16 sets never need 32 boxes.
         for _,r in pairs(self.records) do
-            if ctx.overlay then
-                if selected[r] then ctx.overlay:Set(r,r.pos,180,"◇",accent,ctx.style().background,20,20)
-                else ctx.overlay:Drop(r) end
-            elseif selected[r] then
-                if not r.box or not r.box.Parent then
-                    if r.box then r.scope.objects[r.box]=nil end
-                    r.box=r.scope:Own(Instance.new("BoxHandleAdornment",self.folder))
-                    r.box.AlwaysOnTop=true;r.box.ZIndex=1;r.box.Transparency=.65
-                end
-                r.box.Adornee=r.part;r.box.Size=r.part.Size;r.box.Color3=accent;r.box.Visible=true
-            elseif r.box then r.box.Visible=false end
+            if r.box and not selected[r] then release(r) end
+        end
+        local accent=ctx.style().accent
+        for _,r in ipairs(nearest) do
+            local box=r.box
+            if not box or not box.Parent then
+                box=table.remove(self.pool) or Instance.new("BoxHandleAdornment",self.folder)
+                r.box=box
+            end
+            if not box.AlwaysOnTop then box.AlwaysOnTop=true end
+            if box.ZIndex~=1 then box.ZIndex=1 end
+            if box.Transparency~=.65 then box.Transparency=.65 end
+            if box.Adornee~=r.part then box.Adornee=r.part end
+            if box.Size~=r.part.Size then box.Size=r.part.Size end
+            if box.Color3~=accent then box.Color3=accent end
+            if not box.Visible then box.Visible=true end
         end
     end
     function ore:Theme() self:Update() end
@@ -4381,7 +4407,7 @@ return function(ctx)
     function ore:Stop()
         for object in pairs(self.records) do self:Remove(object) end
         if self.scope then self.scope:Close();self.scope=nil end
-        self.folder=nil
+        table.clear(self.pool);self.folder=nil;self.origin=nil
     end
     return ore
 end
@@ -6246,11 +6272,17 @@ return function(ctx)
         end
     end
     -- One native tag subscription. Highest matching priority owns each visual.
-    function reg:Watch(scope,tag,priority,accept,add,remove)
+    function reg:Watch(scope,tag,priority,accept,add,remove,independent)
         local g=self.groups[tag]
         if not g then
-            g={scope=host:Scope(),items={},clients={}};self.groups[tag]=g
+            g={scope=host:Scope(),items={},clients={},layers={}};self.groups[tag]=g
             function g.update(obj)
+                -- Independent layers share native events but do not contend for the main slot.
+                for layer,shown in pairs(g.layers) do
+                    if layer.accept(obj) then
+                        if not shown[obj] then shown[obj]=true;layer.add(obj) end
+                    elseif shown[obj] then shown[obj]=nil;layer.remove(obj) end
+                end
                 local best
                 for client in pairs(g.clients) do
                     if (not best or client.rank>best.rank) and client.accept(obj) then best=client end
@@ -6263,19 +6295,27 @@ return function(ctx)
             end
             g.scope:Connect(cs:GetInstanceAddedSignal(tag),g.update)
             g.scope:Connect(cs:GetInstanceRemovedSignal(tag),function(obj)
+                for layer,shown in pairs(g.layers) do
+                    if shown[obj] then shown[obj]=nil;layer.remove(obj) end
+                end
                 local old=g.items[obj];g.items[obj]=nil
                 if old then old.remove(obj) end
             end)
             for _,obj in ipairs(cs:GetTagged(tag)) do g.items[obj]=false end
         end
         local client={rank=priority,accept=accept,add=add,remove=remove}
-        g.clients[client]=true
+        if independent then g.layers[client]={} else g.clients[client]=true end
         local function refresh()
             for obj in pairs(g.items) do g.update(obj) end
         end
         scope:Own({Destroy=function()
-            g.clients[client]=nil;refresh()
-            if not next(g.clients) then g.scope:Close();self.groups[tag]=nil end
+            if independent then
+                local shown=g.layers[client];g.layers[client]=nil
+                for obj in pairs(shown) do remove(obj) end
+            else
+                g.clients[client]=nil;refresh()
+            end
+            if not next(g.clients) and not next(g.layers) then g.scope:Close();self.groups[tag]=nil end
         end})
         refresh()
         return refresh
@@ -8200,23 +8240,36 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
             and data:sub(-12)=="\0\0\0\0IEND\174\66\96\130"
     end
     local manifest={bed={2207,1200695511},friend={1502,1744889467},pearl_bed={1944,572633622},pearl_player={2254,2292271042},moderator={16532,1037142174},spectator={16574,3243732128},eleminated={18591,170933450},abaddon={19964,2129551039}}
-    local function matches(data,name)
-        local meta=manifest[name]
-        if not meta or not png(data) or #data~=meta[1] then return false end
-        local a,b=1,0
-        for i=1,#data do
-            a+=string.byte(data,i);b+=a
-            if i%4096==0 then a%=65521;b%=65521 end
+    -- The local PNG is authoritative. Validate its container, not its identity.
+    local function readable(data)
+        if not png(data) then return false end
+        local pos,hasPixels=9,false
+        while pos<=#data-11 do
+            local a,b,c,d=data:byte(pos,pos+3)
+            local len=((a*256+b)*256+c)*256+d
+            local kind=data:sub(pos+4,pos+7)
+            if kind=="IDAT" and len>0 then hasPixels=true end
+            pos+=len+12
+            if kind=="IEND" then return hasPixels and pos==#data+1 end
         end
-        return a%65521+(b%65521)*65536==meta[2]
+        return false
+    end
+    local function localPNG(path)
+        local ok,bytes=pcall(io.readfile,path)
+        if ok and readable(bytes) then return bytes end
     end
     function loader:Scan()
         local cache={}
         for _,name in ipairs(names) do
             local path=folder.."/"..name..".png"
-            local ok,data=pcall(function() if io.isfile(path) then return io.readfile(path) end end)
-            if ok and matches(data,name) then
-                originals[name]=data;cache[name]=true
+            local data=localPNG(path)
+            if not data and manifest[name] then
+                local flat="AbaddonHub_"..name.."_"..tostring(manifest[name][1])..".png"
+                data=localPNG(flat)
+                if data then path=flat end
+            end
+            if data then
+                originals[name]=data;cache[name]=path
             else
                 local valid,bytes=pcall(decode,packed[name])
                 if valid and png(bytes) then originals[name]=bytes end
@@ -8226,10 +8279,23 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
     end
     function loader:Load(cache,progress)
         local assets={}
+        -- Resolve all existing files before the first potentially yielding preload.
+        local direct,attempted={},{}
+        for _,name in ipairs(names) do
+            if not io.active() then return nil end
+            if cache[name] then
+                local ok,uri=pcall(io.register,cache[name])
+                attempted[name]=true
+                if ok and type(uri)=="string" and uri~="" then
+                    direct[name]=uri
+                    if io.ready then io.ready(name,uri) end
+                end
+            end
+        end
         local madeFolder=false
         local ready=0
         for _,name in ipairs(names) do
-            local file=name..".png";local path=folder.."/"..file
+            local path=cache[name] or folder.."/"..name..".png"
             if not io.active() then return nil end
             local stage="cache"
             local function publish(filePath)
@@ -8239,12 +8305,14 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
                     if index==2 then register=io.alternate end
                     if type(register)=="function" and (index==1 or register~=io.register) then
                         stage="register"
-                        local ok,uri=pcall(register,filePath)
+                        local ok,uri=direct[name]~=nil,direct[name]
+                        if index~=1 or filePath~=path or not attempted[name] then ok,uri=pcall(register,filePath) end
                         if not io.active() then return nil end
                         if ok and type(uri)=="string" and uri~="" then
+                            if io.ready then io.ready(name,uri) end
                             stage="preload"
                             local checked,loaded=pcall(io.preload,uri)
-                            if checked and loaded then return uri end
+                            if not checked or loaded~=false then return uri end
                             last=checked and "Roblox could not load the image" or tostring(loaded)
                         else
                             last=ok and "Empty image URI" or tostring(uri)
@@ -8274,6 +8342,7 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
                 -- Reuse a byte-identical copy without overwriting any pre-existing different file.
                 stage="flat cache"
                 local flat="AbaddonHub_"..name.."_"..tostring(#data)..".png"
+                if flat==path then error(reason,0) end
                 if not io.isfile(flat) then io.writefile(flat,data) end
                 if io.readfile(flat)~=data then error("Local copy mismatch: "..tostring(reason),0) end
                 local retry,err=publish(flat)
@@ -8284,7 +8353,10 @@ abaddon="iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAABNw0lEQVR42u29eXwV5fU/fp6
             local ok,uri=pcall(prepare)
             if not io.active() then return nil end
             if ok and uri then assets[name]=uri;ready=ready+1
-            elseif io.report then io.report(name,stage,uri) end
+            else
+                if io.ready then io.ready(name,nil) end
+                if io.report then io.report(name,stage,uri) end
+            end
             if progress then progress(ready,name,assets[name],not ok) end
         end
         table.clear(originals)
@@ -9715,26 +9787,44 @@ do
     local partial={}
     local finished,expired=false,false
     local preloadProbe
+    local bindings=setmetatable({},{__mode="k"})
+    runtime.bindLocal=function(label,name)
+        if not name or name=="" then return end
+        if not finished and not expired then bindings[label]=name end
+        if partial[name] then label.Image=partial[name] end
+    end
+    local function ready(name,uri)
+        if expired or not runtime.active or partial[name]==uri then return end
+        partial[name]=uri
+        for label,wanted in pairs(bindings) do
+            if wanted==name and label.Parent then label.Image=uri or "" end
+        end
+    end
     local loader=featureFactories.AssetLoader({
         isfile=isfile,readfile=readfile,writefile=writefile,isfolder=isfolder,makefolder=makefolder,
         active=function() return runtime.active and not expired end,
-        register=getcustomasset,alternate=getsynasset,
+        register=getcustomasset or getsynasset,alternate=getsynasset,ready=ready,
         report=function(name,stage,reason)
             warn("[AbaddonHub] "..name..".png ("..stage.."): "..tostring(reason))
         end,
         preload=function(uri)
             local image=runtime:Own(Instance.new("ImageLabel"));preloadProbe=image
             image.Visible=false;image.Image=uri;image.Parent=parent
-            local success=false
+            local success
             pcall(function()
                 provider:PreloadAsync({image},function(_,status) success=status==Enum.AssetFetchStatus.Success end)
             end)
             local loaded=success or image.IsLoaded
             image:Destroy();preloadProbe=nil
-            return loaded or provider:GetAssetFetchStatus(uri)==Enum.AssetFetchStatus.Success
+            if loaded then return true end
+            if success==nil then return nil end
+            return false
         end,
     })
-    runtime.bindStatus=function(label,name) loader:BindStatus(runtime,label,name) end
+    runtime.bindStatus=function(label,name)
+        runtime.bindLocal(label,name)
+        loader:BindStatus(runtime,label,name)
+    end
     local cache=loader:Scan()
     local intro
     for _,name in ipairs(loader.names) do
@@ -9751,7 +9841,7 @@ do
         if ok then assets,failure=value,message else failure=tostring(value) end
         finished=true
     end)
-    -- Registration may yield for seconds. Publish verified URIs into the same
+    -- Registration may yield for seconds. Publish local URIs into the same
     -- table, so callers can start immediately and resolve later icons in place.
     if intro then intro:Finish();intro=nil end
     if not finished then
@@ -10344,147 +10434,86 @@ local function styleStatusCard(frame)
 end
 
 -- === STRATEGIC BLOCK ESP FUNCTIONS ===
-local function applyStrategicTransparency(adornment, value)
-    if type(adornment)=="table" and adornment.key then
-        if strategicBlockEnabled[adornment.key]==false then runtime.overlay:Drop(adornment);return end
-        runtime.overlay:Set(adornment,adornment.part.Position+adornment.offset,160,adornment.code,
-            runtime:Contrast(adornment.Color3),adornment.Color3,30,24,nil,0,value*.65)
-        return
+local function applyStrategicTransparency(entry,value)
+    local box=entry.adornment
+    local visible=strategicBlockEnabled[entry.key]~=false and entry.inView==true
+    if entry.transparency~=value then
+        if box.Transparency~=value then box.Transparency=value end
+        entry.transparency=value
     end
-    local target = adornment.Adornee
-    local key = adornment:GetAttribute("StrategicKey")
-        or (adornment.Name == "ESP_TeslaBox" and "tesla_trap") or (target and target.Name)
-    local visible = strategicBlockEnabled[key] ~= false
-    adornment.Transparency = visible and value or 1
-    for _,piece in ipairs(adornment:GetChildren()) do
-        if piece:IsA("BoxHandleAdornment") then
-            piece.Color3 = adornment.Color3
-            piece.Transparency = adornment.Transparency
-        elseif piece:IsA("BillboardGui") then
-            piece.Enabled = visible and adornment.Visible~=false
-            local diamond = piece.Diamond
-            diamond.BackgroundColor3 = adornment.Color3
-            diamond.BackgroundTransparency = value * 0.65
-            diamond.Code.TextTransparency = value * 0.55
-            diamond.Code.TextColor3 = runtime:Contrast(adornment.Color3)
-
-        end
+    if entry.visible~=visible then
+        if box.Visible~=visible then box.Visible=visible end
+        entry.visible=visible
     end
 end
 
-local function createStrategicAdornment(targetPart, color, customSize, customCFrame, blockName)
-    if not isStrategicEspEnabled or not runtime.active or not targetPart then return end
-    if activeStrategicAdornments[targetPart] then return end
-    local key = blockName or targetPart.Name
-    local size = customSize or Vector3.new(3,3,3)
-    local codes = {pumpkin="PK",melon="ML",carrot="CR",chicken_egg_block="EG",
-        soulvine_flower="SV",crystalheart_flower="CH",tearbloom_flower="TB",
-        beehive="BH",pinata="PN",satellite_dish="SD",tesla_trap="TS"}
-    if runtime.overlay then
-        local marker={part=targetPart,key=key,Color3=color,code=codes[key] or string.upper(key:sub(1,2)),
-            offset=Vector3.new(0,size.Y*.5+1,0)}
-        activeStrategicAdornments[targetPart]=marker
-        local scope=runtime.featureHost:Scope()
-        local function cleanup()
-            if activeStrategicAdornments[targetPart]~=marker then return end
-            activeStrategicAdornments[targetPart]=nil
-            runtime.overlay:Drop(marker);scope:Close()
-        end
-        scope:Connect(targetPart.AncestryChanged,function()
-            if not targetPart:IsDescendantOf(workspace) then cleanup() end
-        end)
-        scope:Connect(targetPart:GetPropertyChangedSignal("Position"),function()
-            applyStrategicTransparency(marker,strategicBoxTransparency)
-        end)
-        applyStrategicTransparency(marker,strategicBoxTransparency)
-        return cleanup
-    end
-    runtime.markerVersion=(runtime.markerVersion or 0)+1
+local function createStrategicAdornment(targetPart,color,customSize,customCFrame,blockName)
+    if not isStrategicEspEnabled or not runtime.active or not targetPart or activeStrategicAdornments[targetPart] then return end
     local pool=runtime.strategicPool or {}
     runtime.strategicPool=pool
-    if not runtime.cullStrategic and runtime.featureHost and runtime.featureHost.ctx and runtime.featureHost.ctx.RunService then
-        local elapsed=0
-        local frame,viewport,fov,version
-        runtime.cullStrategic=runtime:Connect(runtime.featureHost.ctx.RunService.Heartbeat,function(dt)
-            elapsed=elapsed+dt
-            if elapsed<.1 then return end
-            elapsed=0
-            local camera=workspace.CurrentCamera
-            if not camera then return end
-            if frame==camera.CFrame and viewport==camera.ViewportSize and fov==camera.FieldOfView and version==runtime.markerVersion then return end
-            frame,viewport,fov,version=camera.CFrame,camera.ViewportSize,camera.FieldOfView,runtime.markerVersion
-            local origin=camera.CFrame.Position
-            for part,marker in pairs(activeStrategicAdornments) do
-                local pos=part.Position
+    local box=table.remove(pool) or Instance.new("BoxHandleAdornment")
+    local entry={adornment=box,part=targetPart,key=blockName or targetPart.Name,pos=targetPart.Position,
+        size=customSize or Vector3.new(3,3,3),cf=customCFrame or CFrame.new(0,0,0),color=color,inView=false}
+    if box.Adornee~=targetPart then box.Adornee=targetPart end
+    if box.Size~=entry.size then box.Size=entry.size end
+    if box.CFrame~=entry.cf then box.CFrame=entry.cf end
+    if box.Color3~=color then box.Color3=color end
+    if not box.AlwaysOnTop then box.AlwaysOnTop=true end
+    if box.ZIndex~=10 then box.ZIndex=10 end
+    applyStrategicTransparency(entry,strategicBoxTransparency)
+    box.Parent=strategicEspFolder
+    activeStrategicAdornments[targetPart]=entry
+    runtime.markerVersion=(runtime.markerVersion or 0)+1
+    if not runtime.cullStrategic then
+        local previous,frame,viewport,fov,version
+        runtime.cullStrategic=runtime:Connect(runtime.featureHost.ctx.RunService.Heartbeat,function()
+            local cam=workspace.CurrentCamera
+            local cf=cam and cam.CFrame
+            if previous==cam and version==runtime.markerVersion and frame==cf
+                and viewport==(cam and cam.ViewportSize) and fov==(cam and cam.FieldOfView) then return end
+            previous,frame,viewport,fov,version=cam,cf,cam and cam.ViewportSize,cam and cam.FieldOfView,runtime.markerVersion
+            local origin=cf and cf.Position
+            for _,e in pairs(activeStrategicAdornments) do
+                local pos=e.pos
                 local visible=false
-                if (origin-pos).Magnitude<=160 then
-                    local _,onScreen=camera:WorldToViewportPoint(pos)
-                    visible=onScreen
+                if origin and strategicBlockEnabled[e.key]~=false then
+                    local dx,dy,dz=origin.X-pos.X,origin.Y-pos.Y,origin.Z-pos.Z
+                    if dx*dx+dy*dy+dz*dz<=160*160 then
+                        local _,onScreen=cam:WorldToViewportPoint(pos)
+                        visible=onScreen
+                    end
                 end
-                if marker.Visible~=visible then marker.Visible=visible end
-                local enabled=visible and strategicBlockEnabled[marker:GetAttribute("StrategicKey")]~=false
-                if marker.Beacon.Enabled~=enabled then marker.Beacon.Enabled=enabled end
+                if e.inView~=visible then
+                    e.inView=visible
+                    applyStrategicTransparency(e,strategicBoxTransparency)
+                end
             end
         end)
     end
-    local adornment=table.remove(pool) or Instance.new("BoxHandleAdornment")
-    adornment.Visible=true;adornment.Adornee=targetPart
-    adornment.Size=Vector3.new(size.X,.09,size.Z)
-    adornment.CFrame=customCFrame or CFrame.new(0,-size.Y/2,0)
-    adornment.Color3=color;adornment.AlwaysOnTop=true;adornment.ZIndex=10
-    adornment.Name = key=="tesla_trap" and "ESP_TeslaBox" or "ESP_Box"
-    adornment:SetAttribute("StrategicKey",key)
-    local tag = adornment:FindFirstChild("Beacon") or Instance.new("BillboardGui",adornment)
-    tag.Name = "Beacon"
-    tag.Adornee = targetPart
-    tag.AlwaysOnTop = true
-    tag.LightInfluence = 0
-    tag.StudsOffsetWorldSpace = Vector3.new(0,size.Y/2+0.72,0)
-    tag.Size = UDim2.new(0.38,24,0.38,24)
-    tag.MaxDistance = 160
-    local diamond = tag:FindFirstChild("Diamond") or Instance.new("Frame",tag)
-    diamond.Name = "Diamond"
-    diamond.AnchorPoint = Vector2.new(0.5,0.5)
-    diamond.Position = UDim2.new(0.5,0,0.5,0)
-    diamond.Size = UDim2.new(0.68,0,0.68,0)
-    diamond.Rotation = 45
-    diamond.BorderSizePixel = 0
-    local code=diamond:FindFirstChild("Code") or Instance.new("TextLabel",diamond)
-    code.Name = "Code";code.Text = codes[key] or "?"
-    code:SetAttribute("ExplicitTextColor",true)
-    code.BackgroundTransparency = 1;code.Rotation = -45
-    code.Size = UDim2.new(1,0,1,0);code.Font = Enum.Font.GothamBold
-    code.TextScaled = true
-    applyStrategicTransparency(adornment,strategicBoxTransparency)
-    adornment.Parent = strategicEspFolder
-    activeStrategicAdornments[targetPart] = adornment
-
-    -- Remove the complete marker when its part leaves the world.
-    local cleaned = false
-    local pollConn
+    local moved,ancestry
     local function cleanup()
-        if cleaned then return end
-        cleaned = true
-        if activeStrategicAdornments[targetPart] then
-            adornment.Parent=nil;adornment.Adornee=nil;tag.Adornee=nil
-            if #pool<64 then table.insert(pool,adornment) else adornment:Destroy() end
-            activeStrategicAdornments[targetPart] = nil
-            runtime.markerVersion=runtime.markerVersion+1
-            if not next(activeStrategicAdornments) and runtime.cullStrategic then
-                runtime.cullStrategic:Disconnect();runtime.connections[runtime.cullStrategic]=nil;runtime.cullStrategic=nil
-            end
+        if activeStrategicAdornments[targetPart]~=entry then return end
+        activeStrategicAdornments[targetPart]=nil
+        for _,c in ipairs({moved,ancestry}) do
+            c:Disconnect();strategicEspConnections[c]=nil;runtime.connections[c]=nil
         end
-        if pollConn then
-            strategicEspConnections[pollConn] = nil
-            pcall(function() pollConn:Disconnect() end)
-            pollConn = nil
+        if box.Visible then box.Visible=false end
+        if box.Adornee then box.Adornee=nil end
+        box.Parent=nil
+        if #pool<64 then table.insert(pool,box) else box:Destroy() end
+        runtime.markerVersion=runtime.markerVersion+1
+        if not next(activeStrategicAdornments) and runtime.cullStrategic then
+            runtime.cullStrategic:Disconnect();runtime.connections[runtime.cullStrategic]=nil;runtime.cullStrategic=nil
         end
     end
-
-    pollConn = runtime:Connect(targetPart.AncestryChanged, function()
+    entry.cleanup=cleanup
+    moved=runtime:Connect(targetPart:GetPropertyChangedSignal("Position"),function()
+        if targetPart.Position~=entry.pos then entry.pos=targetPart.Position;runtime.markerVersion=runtime.markerVersion+1 end
+    end)
+    ancestry=runtime:Connect(targetPart.AncestryChanged,function()
         if not targetPart:IsDescendantOf(workspace) then cleanup() end
     end)
-    strategicEspConnections[pollConn] = true
+    strategicEspConnections[moved]=true;strategicEspConnections[ancestry]=true
     return cleanup
 end
 
@@ -10493,7 +10522,7 @@ local function enableStrategicEsp()
     if not runtime.strategicTracker then
         runtime.strategicTracker=featureFactories.StrategicTracker(runtime.featureHost.ctx,strategicBlockEnabled,function(part,key)
             if key=="tesla_trap" then
-                return createStrategicAdornment(part,TESLA_COLOR,part.Size+Vector3.new(0.3,0.3,0.3),nil,key)
+                return createStrategicAdornment(part,TESLA_COLOR,part.Size,nil,key)
             end
             return createStrategicAdornment(part,STRATEGIC_TARGETS[key],nil,nil,key)
         end)
@@ -10510,8 +10539,9 @@ local function disableStrategicEsp()
         runtime.strategicTracker:Stop()
         runtime.strategicTracker=nil
     end
+    for _,entry in pairs(activeStrategicAdornments) do entry.cleanup() end
     for c in pairs(strategicEspConnections) do
-        c:Disconnect()
+        c:Disconnect();runtime.connections[c]=nil
     end
     table.clear(strategicEspConnections)
     
@@ -10906,23 +10936,13 @@ local function updateAllVisuals()
             ch.OutlineColor = currentThemeColor
         end
     end
-    -- Sync Strategic ESP colors (BoxHandleAdornment + tesla box)
-    for obj, adorn in pairs(activeStrategicAdornments) do
-        if type(adorn)=="table" and adorn.key then
-            adorn.Color3=adorn.key=="tesla_trap" and TESLA_COLOR or STRATEGIC_TARGETS[adorn.key] or adorn.Color3
-            applyStrategicTransparency(adorn,strategicBoxTransparency)
-        elseif adorn and adorn.Parent then
-            if adorn:IsA("BoxHandleAdornment") then
-                if adorn.Name == "ESP_TeslaBox" then
-                    adorn.Color3 = TESLA_COLOR
-                    applyStrategicTransparency(adorn, strategicBoxTransparency)
-                else
-                    local col = STRATEGIC_TARGETS[adorn:GetAttribute("StrategicKey") or obj.Name]
-                    if col then adorn.Color3 = col end
-                    applyStrategicTransparency(adorn, strategicBoxTransparency)
-                end
-            end
+    for _,entry in pairs(activeStrategicAdornments) do
+        local col=entry.key=="tesla_trap" and TESLA_COLOR or STRATEGIC_TARGETS[entry.key]
+        if col and col~=entry.color then
+            entry.color=col
+            if entry.adornment.Color3~=col then entry.adornment.Color3=col end
         end
+        applyStrategicTransparency(entry,strategicBoxTransparency)
     end
     -- Radar theme color
     if getgenv()._abaddonRadarGui then
@@ -11407,6 +11427,7 @@ local function renderAlert(kind,attacker,kitImage)
     local display=alertKinds[kind]
     frame.AlertText.Text=display[1]
     frame.Threat.Image=(runtime.assets and runtime.assets[display[2]]) or ""
+    if runtime.bindLocal then runtime.bindLocal(frame.Threat,display[2]) end
     frame.AttackerName.Text=attacker and attacker.DisplayName or ""
     frame.AttackerKit.Image=kitImage or ""
     frame.AttackerKit.Visible=frame.AttackerKit.Image~=""
@@ -13775,7 +13796,11 @@ local function createVisualWindow()
         drop.BackgroundTransparency = 1
         local _ll = Instance.new("UIListLayout", drop); _ll.Padding = UDim.new(0,4)
 
-        local function strategicRefreshOne()
+        local function strategicRefreshOne(key)
+            runtime.markerVersion=(runtime.markerVersion or 0)+1
+            for _,entry in pairs(activeStrategicAdornments) do
+                if entry.key==key then applyStrategicTransparency(entry,strategicBoxTransparency) end
+            end
             if isStrategicEspEnabled and runtime.strategicTracker then runtime.strategicTracker:Refresh() end
         end
 
@@ -13843,9 +13868,7 @@ local function createVisualWindow()
             trFill.Size = UDim2.new(v/0.9,0,1,0)
             trLbl.Text = "Marker Transparency: "..math.floor(v*100).."%"
             for _, adorn in pairs(activeStrategicAdornments) do
-                if (type(adorn)=="table" and adorn.key) or (adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment")) then
-                    applyStrategicTransparency(adorn, v)
-                end
+                applyStrategicTransparency(adorn,v)
             end
         end
         local trDrag = false
@@ -13859,9 +13882,7 @@ local function createVisualWindow()
                 trFill.Size = UDim2.new(v/0.9,0,1,0)
                 trLbl.Text = "Marker Transparency: "..math.floor(v*100).."%"
                 for _, adorn in pairs(activeStrategicAdornments) do
-                    if (type(adorn)=="table" and adorn.key) or (adorn and adorn.Parent and adorn:IsA("BoxHandleAdornment")) then
-                    applyStrategicTransparency(adorn, v)
-                    end
+                    applyStrategicTransparency(adorn,v)
                 end
             end
         end)
