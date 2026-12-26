@@ -420,7 +420,7 @@ return function(runtime, tweens)
         end
     end
     local panels={HudFrame=true,StaffStats_Main=true,TaliyahPredictor_Main=true,TargetInfoFrame=true,
-        InventoryESP_Window=true,TeamHp_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
+        InventoryESP_Window=true,TeamHp_HUD=true,FarmerCrops_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
         Notification=true,NotificationBadge=true,Confirmation=true,SpectateHUD=true,Timings=true}
     local counts={FpsVal=true,PingVal=true,HWID=true,Count=true,Time=true}
     function skin:Observe(o)
@@ -505,6 +505,7 @@ return {
     cropGrowing={type="boolean",default=true},
     cropReady={type="boolean",default=true},
     cropOwn={type="boolean",default=false},
+    cropWidget={type="boolean",default=true},
     cropTimer={type="boolean",default=true},
     cropEnabled={type="boolean",default=false},
     itemEnabled={type="boolean",default=false},
@@ -3630,20 +3631,93 @@ end
     factories.CropESP = (function()
 -- The same model can survive several harvests. Its stage parts may not.
 return function(ctx)
-    local names={pumpkin="Pumpkin",carrot="Carrot",melon="Melon"}
+    local order={"pumpkin","melon","carrot"}
+    local secondStage={pumpkin=15,melon=50,carrot=40}
+    local seeds={pumpkin="rbxassetid://76755606247993",melon="rbxassetid://130798688328433",carrot="rbxassetid://104713238051964"}
+    local counts={pumpkin=0,melon=0,carrot=0}
+    local sample={pumpkin=2,melon=4,carrot=6}
     local helper={eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
-            {"cropOwn","Only my crops"},{"cropTimer","Growth timer"}}}
+            {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"}}}
     local kits,cs=ctx.kits,ctx.CollectionService
+    local function createCounter()
+        local scope=ctx.host:Scope()
+        local frame=scope:Own(Instance.new("Frame"))
+        frame.Name="FarmerCrops_HUD";frame.BorderSizePixel=0;frame.Visible=false
+        frame.Position=(ctx.widgetPosition and ctx.widgetPosition(frame.Name)) or UDim2.new(.5,-108,.75,0)
+        Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10)
+        helper.window=frame;helper.counterScope=scope;helper.slots={}
+        for _,key in ipairs(order) do
+            local icon=Instance.new("ImageLabel",frame)
+            icon.Name=key.."_seeds";icon.BackgroundTransparency=1;icon.ZIndex=3
+            icon.Size=UDim2.new(0,30,0,30);icon.ScaleType=Enum.ScaleType.Fit
+            local image=ctx.bridge:ItemImage(icon.Name)
+            icon.Image=image and image~="" and image or seeds[key]
+            local label=ctx.host:Text(icon,"Count","",UDim2.new(0,38,1,0),UDim2.new(1,0,0,0),16)
+            label.ZIndex=4
+            helper.slots[key]={icon=icon,label=label}
+        end
+        frame.Parent=ctx.gui
+    end
+    function helper:RenderCounter(theme)
+        local editing=ctx.runtime.widgetEditing==true
+        if not editing and not (self.watch and self.settings.cropEnabled and self.settings.cropWidget and kits.ownKits.farmer_cletus) then
+            if self.counterScope then
+                self.counterScope:Close()
+                self.window=nil;self.slots=nil;self.counterScope=nil
+            end
+            self.preview=nil
+            return
+        end
+        if editing and self.preview and not theme then return end
+        self.preview=editing
+        local values=editing and sample or counts
+        local visible=0
+        for _,key in ipairs(order) do if values[key]>0 then visible+=1 end end
+        if visible==0 and not self.window then return end
+        if not self.window then createCounter();theme=true end
+        local frame=self.window
+        if theme then
+            local style=ctx.style()
+            frame.BackgroundColor3=style.background;frame.BackgroundTransparency=style.transparency
+            local color=ctx.host:Contrast(style.background)
+            for _,slot in pairs(self.slots) do slot.label.TextColor3=color end
+        end
+        if visible==0 then
+            if frame.Visible then frame.Visible=false end
+            return
+        end
+        local x=6
+        for _,key in ipairs(order) do
+            local slot,n=self.slots[key],values[key]
+            if slot.icon.Visible~=(n>0) then slot.icon.Visible=n>0 end
+            if n>0 then
+                if slot.value~=n then slot.value=n;slot.label.Text=tostring(n) end
+                if slot.x~=x then slot.x=x;slot.icon.Position=UDim2.new(0,x,0,5) end
+                x+=68
+            end
+        end
+        if not frame.Size or frame.Size.X.Offset~=x+6 then frame.Size=UDim2.new(0,x+6,0,40) end
+        if not frame.Visible then frame.Visible=true end
+    end
+    -- A stage or timer event never changes totals unless the plant becomes valid/invalid.
+    local function countAs(r,key)
+        if r.counted==key then return end
+        if r.counted then counts[r.counted]-=1 end
+        r.counted=key
+        if key then counts[key]+=1 end
+        if not helper.batch then helper:RenderCounter() end
+    end
     local offset=Vector3.new(0,1,0)
     local function draw(r)
         ctx.overlay:Set(r,r.pos+offset,180,r.text,r.fg,r.bg,r.width,22)
     end
     local function tickCrop(r)
         local seconds=math.max(0,math.ceil(r.nextGrowthTime-ctx.workspace:GetServerTimeNow()))
+        if r.stage==1 then seconds+=secondStage[r.name] end
         if seconds==r.seconds then return end
         r.seconds=seconds
-        r.text=r.caption.." "..seconds.."s"
+        r.text=seconds.."s"
         draw(r)
     end
     function helper:Refresh(obj,r)
@@ -3664,18 +3738,19 @@ return function(ctx)
         r.stage=obj:GetAttribute("CropStage")
         r.ownerId=obj:GetAttribute("PlacedByUserId")
         local s=self.settings
-        local valid=names[r.name] and type(r.stage)=="number" and (r.stage==1 or r.stage==2 or r.stage>=3)
+        local valid=seeds[r.name] and type(r.stage)=="number" and (r.stage==1 or r.stage==2 or r.stage>=3)
         local ready=valid and (r.stage>=3 or cs:HasTag(obj,"HarvestableCrop"))
-        if not valid or not r.pos or (s.cropOwn and r.ownerId~=ctx.player.UserId)
-            or (ready and not s.cropReady) or (not ready and not s.cropGrowing) then
+        local included=valid and (not s.cropOwn or r.ownerId==ctx.player.UserId) and obj:IsDescendantOf(ctx.workspace)
+        countAs(r,included and r.name or nil)
+        r.nextGrowthTime=not ready and obj:GetAttribute("CropNextGrowthTime") or nil
+        local timed=s.cropTimer and type(r.nextGrowthTime)=="number" and math.abs(r.nextGrowthTime)<math.huge
+        r.seconds=nil
+        if not included or not r.pos or (ready and not s.cropReady) or (not ready and (not s.cropGrowing or not timed)) then
             ctx.overlay:Drop(r);return
         end
         r.bg=ctx.style().background;r.fg=ctx.host:Contrast(r.bg)
-        r.caption=ready and "READY" or (names[r.name].." "..r.stage.."/3")
-        r.nextGrowthTime=not ready and obj:GetAttribute("CropNextGrowthTime") or nil
-        local timed=s.cropTimer and type(r.nextGrowthTime)=="number" and math.abs(r.nextGrowthTime)<math.huge
-        r.width=ready and 64 or (timed and 144 or 104)
-        r.text=r.caption;r.seconds=nil
+        r.width=ready and 64 or 46
+        r.text=ready and "READY" or ""
         ctx.overlay:Timer(r,timed and r.tick or nil)
         if timed and ctx.overlay.rows[r] and ctx.overlay.rows[r].slot then tickCrop(r) else draw(r) end
     end
@@ -3714,23 +3789,30 @@ return function(ctx)
         local r=self.records[obj]
         if not r then return end
         self.records[obj]=nil
+        countAs(r,nil)
         ctx.overlay:Drop(r)
         if r.binding then r.binding:Close() end
         r.scope:Close()
     end
     function helper:Update()
+        self.batch=true
         for obj,r in pairs(self.records) do self:Refresh(obj,r) end
+        self.batch=nil
+        self:RenderCounter(true)
     end
     helper.Theme=helper.Update
     function helper:Unwatch()
+        self.batch=true
         if self.watch then self.watch:Close();self.watch=nil end
         for obj in pairs(self.records) do self:Remove(obj) end
         for obj in pairs(pending) do self:Remove(obj) end
+        self.batch=nil
+        self:RenderCounter()
     end
     function helper:Start()
         if self.scope or not ctx.overlay then return end
         self.scope=ctx.host:Scope()
-        local function accepts(obj) return names[obj.Name]~=nil end
+        local function accepts(obj) return seeds[obj.Name]~=nil end
         local function changed(obj)
             local r=self.records[obj]
             if r then r.changed() end
@@ -3739,8 +3821,10 @@ return function(ctx)
             if not kits.ownKits.farmer_cletus then self:Unwatch();return end
             if self.watch then return end
             self.watch=ctx.host:Scope()
+            self.batch=true
             kits:Watch(self.watch,"Crop",2,accepts,function(obj) self:Add(obj) end,function(obj) self:Remove(obj) end,true)
             kits:Watch(self.watch,"HarvestableCrop",2,accepts,changed,changed,true)
+            self.batch=nil;self:RenderCounter()
         end)
     end
     function helper:Stop()
@@ -14373,7 +14457,7 @@ local function validateState(input)
             local positions = {}
             local supported={StaffStats_Main=true,TargetInfoFrame_Center=true,TargetInfoFrame=true,
                 TaliyahPredictor_Main=true,HudFrame=true,RadarBg=true,CrosshairHP_Label=true,AlertFrame=true,
-                InventoryESP_Window=true,TeamHp_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
+                InventoryESP_Window=true,TeamHp_HUD=true,FarmerCrops_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
                 Visuals_Main=true,Autokit_Main=true}
             local count = 0
             for name, position in pairs(value) do
@@ -15152,6 +15236,7 @@ do
         end,
         beginWidgets=function()
             runtime.widgetSession={}
+            runtime.featureHost.features.CropESP:RenderCounter()
             local function missing(frame) return not frame or not frame.Parent end
             local session=runtime.widgetSession
             if missing(staffStatsGui) then createStaffStatsWindow();session.staff=true end
@@ -15170,6 +15255,7 @@ do
             updateStaffStatsList()
             taliyahRefreshRows({price=120,currency="iron",min=80,max=180,wave=12})
             local host=runtime.featureHost
+            if not host.features.CropESP.preview then host.features.CropESP:RenderCounter() end
             host.info:Scanner(nil,runtime.ensureTargetInfoUI(),runtime.widgetSamples:Scanner())
             host.features.InventoryESP:Update()
             host.features.TeamHP:Update()
@@ -15211,6 +15297,7 @@ do
             local host=runtime.featureHost
             if host then
                 local inv=host.features.InventoryESP
+                host.features.CropESP:RenderCounter(true)
                 if session.inventory and not inv.settings.inventoryEspEnabled then inv:Stop() else inv:Update() end
                 host.features.TeamHP:Update()
             end
@@ -15232,6 +15319,7 @@ do
             local host=runtime.featureHost
             add("InventoryESP_Window","Inventory ESP",host and host.features.InventoryESP.window)
             add("TeamHp_HUD","Team HP",host and host.features.TeamHP.window)
+            add("FarmerCrops_HUD","Farmer Crops",host and host.features.CropESP.window)
             return result
         end,
         uiRoots=function()
