@@ -6292,6 +6292,7 @@ local owners={
     soulvine_flower="spirit_gardener",crystalheart_flower="spirit_gardener",tearbloom_flower="spirit_gardener",
 }
 local tags={
+    Crop={"pumpkin","melon","carrot"},
     HarvestableCrop={"pumpkin","melon","carrot","chicken_egg_block","soulvine_flower","crystalheart_flower","tearbloom_flower"},
     beehive={"beehive"},["piggy-bank"]={"pinata"},["satellite-dish"]={"satellite_dish"},
     spirit_gardener_energy={"soulvine_flower","crystalheart_flower","tearbloom_flower"},
@@ -6573,7 +6574,7 @@ return function(ctx,filters,draw)
     function tracker:Refresh()
         if not root.active then return end
         local kits=ctx.kits.allKits
-        for _,key in ipairs({"tesla_trap","melon","soulvine_flower","crystalheart_flower","tearbloom_flower"}) do
+        for _,key in ipairs({"tesla_trap","soulvine_flower","crystalheart_flower","tearbloom_flower"}) do
             local enabled=filters[key]~=false and (key=="tesla_trap" or kits[owners[key]])
             if enabled and not blockStops[key] then
                 blockStops[key]=ctx.bridge:WatchWorldBlock(key,
