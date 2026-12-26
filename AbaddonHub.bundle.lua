@@ -3630,7 +3630,6 @@ end
     factories.CropESP = (function()
 -- The same model can survive several harvests. Its stage parts may not.
 return function(ctx)
-    local stages={pumpkin={15,15,15},carrot={35,40,45},melon={40,50,50}}
     local names={pumpkin="Pumpkin",carrot="Carrot",melon="Melon"}
     local helper={eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
@@ -3644,9 +3643,7 @@ return function(ctx)
         local seconds=math.max(0,math.ceil(r.nextGrowthTime-ctx.workspace:GetServerTimeNow()))
         if seconds==r.seconds then return end
         r.seconds=seconds
-        local total=seconds
-        for i=r.stage+1,3 do total+=stages[r.name][i] end
-        r.text=r.caption.."  "..seconds.."s  (~"..total.."s)"
+        r.text=r.caption.." "..seconds.."s"
         draw(r)
     end
     function helper:Refresh(obj,r)
@@ -3667,17 +3664,17 @@ return function(ctx)
         r.stage=obj:GetAttribute("CropStage")
         r.ownerId=obj:GetAttribute("PlacedByUserId")
         local s=self.settings
-        local valid=stages[r.name] and type(r.stage)=="number" and (r.stage==1 or r.stage==2 or r.stage>=3)
+        local valid=names[r.name] and type(r.stage)=="number" and (r.stage==1 or r.stage==2 or r.stage>=3)
         local ready=valid and (r.stage>=3 or cs:HasTag(obj,"HarvestableCrop"))
         if not valid or not r.pos or (s.cropOwn and r.ownerId~=ctx.player.UserId)
             or (ready and not s.cropReady) or (not ready and not s.cropGrowing) then
             ctx.overlay:Drop(r);return
         end
         r.bg=ctx.style().background;r.fg=ctx.host:Contrast(r.bg)
-        r.caption=names[r.name]..(ready and "  READY" or "  "..r.stage.."/3")
+        r.caption=ready and "READY" or (names[r.name].." "..r.stage.."/3")
         r.nextGrowthTime=not ready and obj:GetAttribute("CropNextGrowthTime") or nil
         local timed=s.cropTimer and type(r.nextGrowthTime)=="number" and math.abs(r.nextGrowthTime)<math.huge
-        r.width=timed and 224 or 140
+        r.width=ready and 64 or (timed and 144 or 104)
         r.text=r.caption;r.seconds=nil
         ctx.overlay:Timer(r,timed and r.tick or nil)
         if timed and ctx.overlay.rows[r] and ctx.overlay.rows[r].slot then tickCrop(r) else draw(r) end
@@ -3733,7 +3730,7 @@ return function(ctx)
     function helper:Start()
         if self.scope or not ctx.overlay then return end
         self.scope=ctx.host:Scope()
-        local function accepts(obj) return stages[obj.Name]~=nil end
+        local function accepts(obj) return names[obj.Name]~=nil end
         local function changed(obj)
             local r=self.records[obj]
             if r then r.changed() end
