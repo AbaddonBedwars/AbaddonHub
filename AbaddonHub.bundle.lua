@@ -476,23 +476,10 @@ return {
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
     tabEvents={type="boolean",default=false}, tabEventsAlways={type="boolean",default=false},
     fisher={type="boolean",default=false},
-    fishGame={type="boolean",default=true},
-    fishCast={type="boolean",default=false},
-    fishAutoAim={type="boolean",default=true},
-    fishPondEsp={type="boolean",default=true},
     umaEnabled={type="boolean",default=false},
     umaBind={type="keybind",default="Unknown"},
     umaAvoidPlayers={type="boolean",default=true},
     umaPriority={type="string",default="emerald, diamond, gold, iron"},
-    fishGui={type="boolean",default=false},
-    fishLoot={type="boolean",default=false},
-    fishBlacklist={type="string",default="iron"},
-    fishReactionMin={type="number",min=0,max=1,step=0.01,default=0.06},
-    fishReactionMax={type="number",min=0,max=1,step=0.01,default=0.19},
-    fishClicksMin={type="number",min=3,max=20,step=1,default=8},
-    fishClicksMax={type="number",min=3,max=20,step=1,default=13},
-    fishDelayMin={type="number",min=0,max=5,step=0.1,default=0.3},
-    fishDelayMax={type="number",min=0,max=5,step=0.1,default=1.2},
     disableAnimations={type="boolean",default=false},
     detectEnabled={type="boolean",default=false},
     detectLevel={type="number",min=1,max=3,step=1,default=2},
@@ -1183,7 +1170,6 @@ return function(ctx, factories)
         local parent=feature.category=="Autokit" and ctx.runtime.autokitList or ctx.visualList
         local existing=name=="AutoFish" and ctx.runtime.fisherPanel
         local section=existing and existing.section or Instance.new("Frame",parent);section.Name=name.."Section"
-        if feature.BindSection then feature:BindSection(section) end
         section.Size=UDim2.new(1,0,0,32);section.BackgroundTransparency=1;section.ClipsDescendants=true
         local button=existing and existing.button or (name=="TargetScanner" and ctx.runtime.targetScannerButton) or Instance.new("TextButton",section)
         button.Parent=section;button.Size=UDim2.new(1,#options>0 and -36 or 0,0,32);button.Position=UDim2.new(0,0,0,0)
@@ -1324,7 +1310,7 @@ return function(ctx, factories)
     end
     host.controls.shortcut=function(key)
         local uma=host.features.UmaCorrector
-        if key==uma.settings.umaBind and uma:Available() then
+        if key==uma.settings.umaBind then
             host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
         end
     end
@@ -1353,8 +1339,6 @@ return function(ctx, factories)
     ctx.runtime:Connect(ctx.RunService.Heartbeat,function(dt)
         if os.clock()>=nextController then
             nextController=os.clock()+0.25
-            local uma=host.features.UmaCorrector
-            if uma.scope or ctx.menuOpen and ctx.menuOpen() then uma:Sync() end
             if next(ctx.aim.providers) then
                 ctx.aim:Refresh()
                 if not ctx.aim.pc then ctx.bridge:Discover() end
@@ -6643,19 +6627,6 @@ return function(ctx)
     local function ownValue(state)
         return state and state.Bedwars and state.Bedwars.kit
     end
-    -- Read-only menu check while no enabled module owns the registry.
-    function reg:HasLocalKit(id)
-        if self.root or self.ownKits[id] then return self.ownKits[id]==true end
-        local own={}
-        if not parse(ctx.player:GetAttribute("PlayingAsKits"),own) then
-            local store=ctx.bridge:KitStore()
-            if store then
-                local ok,state=pcall(store.getState,store)
-                if ok then parse(ownValue(state),own) end
-            end
-        end
-        return own[id]==true
-    end
     local function disconnect()
         local c=reg.storeConnection
         if c then (c.Disconnect or c.disconnect)(c) end
@@ -10020,7 +9991,6 @@ return function(ctx,f)
         return target
     end
     function f:LaunchTarget(origin,h,prediction,tool)
-        if not self.settings.fishAutoAim then return end
         -- Keep only scalar launch data, never retain the mutable game handler.
         self.launch={fromPositionOffset=h.fromPositionOffset or h.projectileSource and h.projectileSource.fromPositionOffset,
             velocityMultiplier=h.velocityMultiplier,gravityMultiplier=h.gravityMultiplier,tool=tool}
@@ -10035,12 +10005,7 @@ end
 return function(ctx)
     local bridge=ctx.bridge
     local f={category="Autokit",title="AutoFish",enabledKey="fisher",interval=0.025}
-    f.options={{"fisher","Enabled"},{"fishGame","Auto minigame"},{"fishGui","Pause in menus"},
-        {"fishReactionMin","Release min (s)"},{"fishReactionMax","Release max (s)"},
-        {"fishClicksMin","Min clicks / s"},{"fishClicksMax","Max clicks / s"},
-        {"fishAutoAim","Auto aim"},{"fishPondEsp","Fisher Pond ESP"},
-        {"fishCast","Auto cast"},{"fishDelayMin","Cast delay min (s)"},{"fishDelayMax","Cast delay max (s)"},
-        {"fishLoot","Show loot drops"},{"fishBlacklist","Skip loot (comma-separated)"}}
+    f.options={{"fisher","Enabled"}}
     local function range(a,b) return a+math.random()*(b-a) end
     local function visible(node,root)
         while node and node~=root do
@@ -10050,8 +10015,11 @@ return function(ctx)
         end
         return node==root
     end
+    local function menuBlocked()
+        return (ctx.runtime.menuClosing or 0)>0 or ctx.menuOpen and ctx.menuOpen()
+    end
     function f:Input(held)
-        if self.held==held then return end
+        if self.held==held or held and menuBlocked() then return end
         local ok=pcall(ctx.fishInput,held)
         if ok then self.held=held
         elseif not self.warned then
@@ -10078,7 +10046,7 @@ return function(ctx)
     end
     function f:UpdatePonds(now)
         if not self.scope or not ctx.overlay then return end
-        if not self.settings.fishPondEsp or not ctx.kits.ownKits.fisherman then
+        if not ctx.kits.ownKits.fisherman then
             if next(self.rows) then self:ClearPonds() end
             self.nextPond=0;return
         end
@@ -10103,25 +10071,13 @@ return function(ctx)
             end
         end
     end
-    function f:Changed()
-        self:Reset()
-        self.skip={}
-        for item in self.settings.fishBlacklist:lower():gmatch("[%w_%-]+") do self.skip[item]=true end
-        if not self.scope then return end
-        if self.settings.fishAutoAim then
-            if aim.providers.fish~=self then aim:Subscribe("fish",self) end
-        elseif aim.providers.fish then
-            aim:Subscribe("fish",nil);self:ResetTargets();self.launch=nil
-        end
-        self:UpdatePonds(os.clock())
-    end
     function f:Delay(name)
         local meta=bridge:ItemMetadata(name)
         local source=meta and meta.projectileSource
         return source and tonumber(source.fireDelaySec) or (name=="fishing_rod" and 0 or 1)
     end
     function f:StartCast(now,name)
-        self.state="CASTING";self.clickAt=now;self.hadFishFound=false;self.cancelled=false
+        self.state="CASTING";self.clickAt=now;self.hadFishFound=false
         self.readyAt=math.max(self.readyAt,now+self:Delay(name))
         self.shot=self.shot or self.chosen
         self.castAt=nil
@@ -10144,7 +10100,7 @@ return function(ctx)
         -- The rod can still be playing its normal animation during FishCaught.
         if self.hadFishFound then self.clickAt=nil end
         self.state="IDLE";self.spawnAt=nil;self.projectileId=nil;self.projectile=nil
-        self.hadFishFound=false;self.cancelled=false
+        self.hadFishFound=false
         self:Reset()
     end
     function f:Projectile(key,event)
@@ -10218,27 +10174,9 @@ return function(ctx)
         self.clickAt=nil;self.readyAt=math.max(self.readyAt,now+.30)
         return true
     end
-    function f:Loot(event)
+    function f:Loot()
         self.hadFishFound=true
         self:Remember()
-        local drops=type(event)=="table" and type(event.dropData)=="table" and event.dropData.drops
-        if type(drops)~="table" then return end
-        local all,items=true,{}
-        for _,drop in pairs(drops) do
-            if type(drop)~="table" or type(drop.itemType)~="string" then all=false
-            else
-                local key=drop.itemType
-                if not self.skip[key:lower()] then all=false end
-                table.insert(items,tostring(tonumber(drop.amount) or 1).." × "..key:gsub("_"," "))
-            end
-        end
-        if #items==0 then return end
-        if self.settings.fishLoot then ctx.notify("AutoFish",table.concat(items,", ")) end
-        if all and not self:Blocked() then
-            local char=ctx.player.Character
-            local hum=char and char:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health>0 then self:Reset();self.cancelled=true;hum.Jump=true end
-        end
     end
     local function fishSignal(key)
         local signal=bridge:Field(key)
@@ -10254,7 +10192,7 @@ return function(ctx)
     function f:BindLoot()
         local scope=self.scope
         local signal=fishSignal("FishFound")
-        if self.scope==scope and scope.active then self.bound=bridge:ConnectEvent(scope,signal,function(event) self:Loot(event) end) end
+        if self.scope==scope and scope.active then self.bound=bridge:ConnectEvent(scope,signal,function() self:Loot() end) end
     end
     function f:BindPonds()
         local scope=self.scope
@@ -10280,9 +10218,8 @@ return function(ctx)
         end
     end
     function f:Blocked()
+        if menuBlocked() then return true end
         if ctx.UIS.GetFocusedTextBox and ctx.UIS:GetFocusedTextBox() then return true end
-        if not self.settings.fishGui then return false end
-        if ctx.menuOpen and ctx.menuOpen() then return true end
         local app,layers=bridge:Controller("AppController"),bridge:Field("Layers")
         if app and layers and app.isLayerOpen then
             local ok,open=pcall(app.isLayerOpen,app,layers.MAIN)
@@ -10338,8 +10275,8 @@ return function(ctx)
         self.games={};self.bobbers={};self.rows={};self.signals={}
         self.params=aim:Params();self:ResetTargets()
         self:WatchGui()
-        bridge.wantTools=true;bridge:Discover()
-        self:Changed()
+        self:Reset()
+        aim:Subscribe("fish",self)
         self.unwatch=ctx.kits:OnChanged(self,function() self:UpdatePonds(os.clock()) end)
         self:BindEvents()
         local function bobber(obj)
@@ -10368,12 +10305,12 @@ return function(ctx)
         self.own=nil;self.projectile=nil;self.projectileId=nil;self.spawnAt=nil;self.clickAt=nil;self.signals=nil
         self.FishGroupSpawn=nil;self.FishGroupDespawn=nil
         self.gui=nil;self.games=nil;self.bobbers=nil;self.game=nil;self.marker=nil;self.zone=nil;self.bound=nil
-        self.state="IDLE";self.hadFishFound=false;self.cancelled=false;self.skip=nil
+        self.state="IDLE";self.hadFishFound=false
         if ctx.runtime.syncFisher then ctx.runtime.syncFisher(false) end
     end
     f.Dispose=f.Stop
     function f:Cast(now)
-        if self.recovery or self.own then return end
+        if self.recovery or self.own or menuBlocked() then return end
         local name,tool=aim:Hand()
         if not rod(name) then
             self:Reset()
@@ -10390,23 +10327,19 @@ return function(ctx)
         if self.state=="CASTING" and since and since>=1.2 or self.state=="WAITING" and self.spawnAt and now-self.spawnAt>=60 then
             self:EndCast(now,false)
         end
-        if not self.settings.fishCast or self.state~="IDLE" or self.held or now<self.readyAt then return end
-        local s=self.settings
-        self.castAt=self.castAt or now+range(s.fishDelayMin,s.fishDelayMax)
+        if self.state~="IDLE" or self.held or now<self.readyAt then return end
+        self.castAt=self.castAt or now+range(.3,1.2)
         if now<self.castAt then return end
-        if s.fishAutoAim then
-            local meta=bridge:ItemMetadata(name)
-            local h=self.launch and self.launch.tool==tool and self.launch or meta and meta.projectileSource
-            local origin=aim:Origin(tool,h)
-            if not origin or not self:PickTarget(origin,h,now) then return end
-        end
+        local meta=bridge:ItemMetadata(name)
+        local h=self.launch and self.launch.tool==tool and self.launch or meta and meta.projectileSource
+        local origin=aim:Origin(tool,h)
+        if not origin or not self:PickTarget(origin,h,now) then return end
         self.shot=self.chosen
         self:StartCast(now,name)
         self:Input(true);self.releaseAt=now+.18
     end
     function f:Update()
         if not self.scope then return end
-        local s=self.settings
         local now=os.clock()
         if self.releaseAt and now>=self.releaseAt then self:Input(false);self.releaseAt=nil end
         if self.recovery and now>=self.recovery.at then self:RestoreSlot() end
@@ -10440,11 +10373,11 @@ return function(ctx)
         if self.game~=active then self:Reset();self.game=active end
         if not active then
             if self.state=="MINIGAME" then self.state=self.spawnAt and "WAITING" or "IDLE" end
-            if s.fishCast or self.clickAt or self.spawnAt then self:Cast(now) else self:Reset() end
+            self:Cast(now)
             return
         end
         self.state="MINIGAME"
-        if self.cancelled or not s.fishGame or now<self.nextTap then return end
+        if now<self.nextTap then return end
         local marker,zone=self.marker,self.zone
         local width=marker.AbsoluteSize.X
         local delta=zone.AbsolutePosition.X+zone.AbsoluteSize.X/2-marker.AbsolutePosition.X-width/2
@@ -10452,9 +10385,9 @@ return function(ctx)
             self.releaseAt=nil;self:Input(true)
         elseif delta< -width*0.2 then
             self:Input(false);self.releaseAt=nil
-            self.nextTap=now+range(s.fishReactionMin,s.fishReactionMax)
+            self.nextTap=now+range(.06,.19)
         else
-            local period=1/range(s.fishClicksMin,s.fishClicksMax)
+            local period=1/range(8,13)
             self:Input(true);self.releaseAt=now+period*0.5;self.nextTap=now+period
         end
     end
@@ -10477,22 +10410,14 @@ return function(ctx)
             return bridge:Position(obj)
         end
     end
-    function f:Available()
-        return ctx.kits:HasLocalKit("spirit_summoner") or aim:Hand()=="spirit_staff"
-    end
     function f:Sync()
-        local active=self:Available()
-        if self.section.Visible~=active then self.section.Visible=active end
         if not self.scope then return end
+        local active=ctx.kits.ownKits.spirit_summoner
         if active and aim.providers.uma~=self then
             aim:Subscribe("uma",self)
         elseif not active and aim.providers.uma==self then
             aim:Subscribe("uma",nil);self.cache=nil
         end
-    end
-    function f:BindSection(section)
-        self.section=section
-        self:Sync()
     end
     function f:Changed()
         self.cache=nil
@@ -10593,7 +10518,7 @@ return function(ctx)
         end
     end
     function f:PickDropTarget(origin,h,prediction)
-        if not self.scope or not self:Available() or not next(self.rank) then return end
+        if not self.scope or not ctx.kits.ownKits.spirit_summoner or not next(self.rank) then return end
         local now=os.clock()
         local v=100*(h and h.velocityMultiplier or 1)
         local g=80*(h and h.gravityMultiplier or 1)
@@ -15974,6 +15899,10 @@ updateAllVisuals()
 
 -- === MENU ANIMATION ===
 toggleMenuWithAnimation = function(state)
+    -- Release the virtual button before a menu control can be underneath it.
+    local fisher=runtime.featureHost and runtime.featureHost.features.AutoFish
+    if state and fisher and fisher.scope then fisher:Reset() end
+    runtime.menuClosing=0
     runtime.menuHidden=not state
     menuAnimationSerial = menuAnimationSerial + 1
     local serial = menuAnimationSerial
@@ -16023,8 +15952,11 @@ toggleMenuWithAnimation = function(state)
                     })
                     menuTweens[frame] = tween
                     tween:Play()
+                    runtime.menuClosing=runtime.menuClosing+1
                     runtime:Delay(0.37, function()
-                        if runtime.active and serial == menuAnimationSerial and not isMenuOpen and frame and frame.Parent then
+                        if not runtime.active or serial~=menuAnimationSerial then return end
+                        runtime.menuClosing=runtime.menuClosing-1
+                        if not isMenuOpen and frame and frame.Parent then
                             frame.Visible = false
                             frame.Position = properPos
                         end
