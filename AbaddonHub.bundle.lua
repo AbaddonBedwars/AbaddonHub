@@ -478,6 +478,12 @@ return {
     fisher={type="boolean",default=false},
     fishGame={type="boolean",default=true},
     fishCast={type="boolean",default=false},
+    fishAutoAim={type="boolean",default=true},
+    fishPondEsp={type="boolean",default=true},
+    umaEnabled={type="boolean",default=false},
+    umaBind={type="keybind",default="Unknown"},
+    umaAvoidPlayers={type="boolean",default=true},
+    umaPriority={type="string",default="emerald, diamond, gold, iron"},
     fishGui={type="boolean",default=false},
     fishLoot={type="boolean",default=false},
     fishBlacklist={type="string",default="iron"},
@@ -977,7 +983,12 @@ return function(ctx, factories)
             if not self.active then return end
             self.active=false
             for c in pairs(self.connections) do
-                ctx.runtime:Clean(function() if c.Disconnect then c:Disconnect();ctx.runtime.connections[c]=nil else c:Destroy() end end)
+                ctx.runtime:Clean(function()
+                    if c.Disconnect then c:Disconnect()
+                    elseif c.disconnect then c:disconnect()
+                    else c:Destroy() end
+                    ctx.runtime.connections[c]=nil
+                end)
             end
             table.clear(self.connections)
             for object in pairs(self.objects) do ctx.runtime:Clean(function() object:Destroy() end) end
@@ -1058,18 +1069,21 @@ return function(ctx, factories)
         for index, option in ipairs(options) do
             local key,label=option[1],option[2]
             local rule=factories.Schema[key]
-            local height=rule.type=="number" and 36 or rule.type=="string" and 48 or 28
+            local height=rule.type=="number" and 36 or rule.type=="string" and 48 or rule.type=="keybind" and 32 or 28
             local row=Instance.new("Frame",parent);row.Size=UDim2.new(1,0,0,height)
             row.LayoutOrder=index
             table.insert(rows,{row=row,height=height,key=key})
             row.BackgroundTransparency=1
             if baseY then row.Position=UDim2.new(0,0,0,offset) end
-            if rule.type=="string" then
+            if rule.type=="keybind" then
+                self.controls:KeyRow(row,label,function() return Enum.KeyCode[feature.settings[key]] end,
+                    function(code) self:Set(feature,key,code.Name) end)
+            elseif rule.type=="string" then
                 local title=self:Text(row,"SettingLabel",label,UDim2.new(1,0,0,17),nil,11)
                 title.TextXAlignment=Enum.TextXAlignment.Left
                 local box=Instance.new("TextBox",row);box.Name=key;box.ClearTextOnFocus=false
                 box.Size=UDim2.new(1,0,0,28);box.Position=UDim2.new(0,0,0,19);box.BorderSizePixel=0
-                box.Font=Enum.Font.Gotham;box.TextSize=12;box.PlaceholderText="iron, wool ..."
+                box.Font=Enum.Font.Gotham;box.TextSize=12;box.PlaceholderText=option[3] or "iron, wool ..."
                 Instance.new("UICorner",box).CornerRadius=UDim.new(0,7)
                 local function refresh()
                     if ctx.UIS.GetFocusedTextBox==nil or ctx.UIS:GetFocusedTextBox()~=box then box.Text=feature.settings[key] end
@@ -1169,6 +1183,7 @@ return function(ctx, factories)
         local parent=feature.category=="Autokit" and ctx.runtime.autokitList or ctx.visualList
         local existing=name=="AutoFish" and ctx.runtime.fisherPanel
         local section=existing and existing.section or Instance.new("Frame",parent);section.Name=name.."Section"
+        if feature.BindSection then feature:BindSection(section) end
         section.Size=UDim2.new(1,0,0,32);section.BackgroundTransparency=1;section.ClipsDescendants=true
         local button=existing and existing.button or (name=="TargetScanner" and ctx.runtime.targetScannerButton) or Instance.new("TextButton",section)
         button.Parent=section;button.Size=UDim2.new(1,#options>0 and -36 or 0,0,32);button.Position=UDim2.new(0,0,0,0)
@@ -1285,6 +1300,7 @@ return function(ctx, factories)
         if self.ore then self.ore:Stop();ctx.runtime.oreESP=nil end
         if self.ui then self.ui:Dispose() end
         for _,feature in pairs(self.features) do ctx.runtime:Clean(function() feature:Stop() end) end
+        ctx.aim:Dispose()
         if self.info then self.info:Dispose() end
         for _,animation in pairs(self.animations) do if animation.tween then animation.tween:Cancel() end end
         table.clear(self.animations)
@@ -1294,6 +1310,7 @@ return function(ctx, factories)
         table.clear(self.windows);table.clear(self.refreshers)
     end
     ctx.bridge=factories.BedwarsBridge(ctx)
+    ctx.aim=factories.ProjectileAim(ctx)
     if ctx.runtime.espGui then
         ctx.overlay=factories.SharedESP(ctx,ctx.runtime.espGui);ctx.runtime.overlay=ctx.overlay
     end
@@ -1302,8 +1319,14 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector"}) do
         host:Register(name,factories[name](ctx))
+    end
+    host.controls.shortcut=function(key)
+        local uma=host.features.UmaCorrector
+        if key==uma.settings.umaBind and uma:Available() then
+            host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
+        end
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
     local visual={TeamHP=true,StorageESP=true,BedPlates=true,ItemESP=true,CropESP=true,BeehiveESP=true,DraftKitDisplay=true}
@@ -1326,7 +1349,17 @@ return function(ctx, factories)
             feature.elapsed=phase*(feature.interval or 0.2)
         end
     end
+    local nextController=0
     ctx.runtime:Connect(ctx.RunService.Heartbeat,function(dt)
+        if os.clock()>=nextController then
+            nextController=os.clock()+0.25
+            local uma=host.features.UmaCorrector
+            if uma.scope or ctx.menuOpen and ctx.menuOpen() then uma:Sync() end
+            if next(ctx.aim.providers) then
+                ctx.aim:Refresh()
+                if not ctx.aim.pc then ctx.bridge:Discover() end
+            end
+        end
         if ctx.runtime.uiRootsDirty or next(host.ui.dirty) or next(host.ui.invalid) then
             ctx.runtime.uiRootsDirty=nil
             local start=os.clock()
@@ -1516,6 +1549,7 @@ return function(ctx: any)
             end
             -- Paths verified against the supplied VapeMain.lua take precedence
             -- over similarly named modules elsewhere in the game tree.
+            local syncNode
             local known={
                 InventoryUtil={"shared","inventory","inventory-util"},ItemMeta={"shared","item","item-meta"},
                 BedwarsKitMeta={"shared","games","bedwars","kit","bedwars-kit-meta"},
@@ -1540,7 +1574,10 @@ return function(ctx: any)
                     local inventory=ts and ts:FindFirstChild("inventory")
                     node=inventory and inventory:FindFirstChild("inventory-util")
                 end
-                if node and node:IsA("ModuleScript") then candidates[key]={node} end
+                if node and node:IsA("ModuleScript") then
+                    candidates[key]={node}
+                    if key=="SyncEvents" then syncNode=node end
+                end
             end
             if self.wantBlocks then
                 local engine=ctx.ReplicatedStorage
@@ -1549,13 +1586,18 @@ return function(ctx: any)
             end
             for key,nodes in pairs(candidates) do
                 -- Ambiguous modules need an explicit adapter instead of a guessed require.
-                if #nodes==1 and not self.modules[key] and ctx.runtime.active then
+                local canonical=key=="SyncEvents" and syncNode
+                if #nodes==1 and (not self.modules[key] or canonical and canonical~=self.syncNode) and ctx.runtime.active then
                     local done=false
                     ctx.runtime:Spawn(function()
                         local ok,value=pcall(require,nodes[1])
                         self.moduleErrors[key]=not ok and tostring(value) or nil
                         if ctx.runtime.active and ok and type(value)=="table" then
-                            self.modules[key]=value[key] or (key=="SyncEvents" and value.ClientSyncEvents) or value.default or value
+                            if key=="SyncEvents" then
+                                if canonical then self.syncNode=canonical
+                                elseif self.syncNode then done=true;return end
+                            end
+                            self.modules[key]=(key=="SyncEvents" and value.ClientSyncEvents) or value[key] or value.default or value
                             if ctx.kits and (key=="BedwarsKitMeta" or key=="Store") then ctx.kits:Schedule() end
                             if key=="InventoryUtil" and type(self.modules[key])=="table" then
                                 local exported=self.modules[key]
@@ -1589,14 +1631,17 @@ return function(ctx: any)
                     while not done and ctx.runtime.active and os.clock()-start<0.25 do task.wait() end
                 end
             end
-            if self.wantTools and not self:Field("Knit") and not self.knitPending then
+            if self.wantTools and not self:Controller("ProjectileController") and not self.knitPending then
                 local module=ctx.ReplicatedStorage
                 for _,name in ipairs({"rbxts_include","node_modules","@easy-games","knit","src"}) do module=module and module:FindFirstChild(name) end
                 if module and module:IsA("ModuleScript") then
                     self.knitPending=true
                     ctx.runtime:Spawn(function()
                         local ok,value=pcall(require,module)
-                        if ok and ctx.runtime.active and type(value)=="table" then self.modules.Knit=value.KnitClient or value.default end
+                        if ok and ctx.runtime.active and type(value)=="table" then
+                            local knit=value.KnitClient or value.default or value
+                            if type(knit)=="table" and knit.Controllers then self.modules.Knit=knit end
+                        end
                         self.knitPending=false
                     end)
                 end
@@ -1609,7 +1654,8 @@ return function(ctx: any)
     function bridge:Controller(name)
         local controller=self:Field(name)
         if controller then return controller end
-        local knit=self:Field("Knit")
+        local knit=self:Field("KnitClient") or self:Field("Knit")
+        if type(knit)=="table" then knit=knit.KnitClient or knit end
         return type(knit)=="table" and type(knit.Controllers)=="table" and knit.Controllers[name] or nil
     end
     function bridge:PublicMatch()
@@ -1648,7 +1694,7 @@ return function(ctx: any)
         if type(legacy)=="table" and type(legacy.inventory)=="table" and type(legacy.inventory.hotbar)=="table" then
             return {hotbar=legacy.inventory.hotbar,slot=legacy.inventory.hotbarSlot,hand=legacy.inventory.inventory and legacy.inventory.inventory.hand,mining=legacy.breakTool,placer=legacy.blockPlacer}
         end
-        local store=self:Field("Store")
+        local store=self:Field("Store") or self:Field("ClientStore")
         if store and type(store.getState)=="function" then
             local ok,state=pcall(store.getState,store)
             local observed=ok and type(state)=="table" and state.Inventory and state.Inventory.observedInventory
@@ -1658,7 +1704,7 @@ return function(ctx: any)
     function bridge:SwitchHotbar(slot)
         local switch=self:Field("HotbarSwitch") or getgenv().hotbarSwitch
         if type(switch)=="function" then local ok,result=pcall(switch,slot);return ok and result~=false end
-        local store=self:Field("Store")
+        local store=self:Field("Store") or self:Field("ClientStore")
         if store and type(store.dispatch)=="function" then return pcall(store.dispatch,store,{type="InventorySelectHotbarSlot",slot=slot}) end
         return false
     end
@@ -2247,11 +2293,17 @@ return function(ctx: any)
             rank=rank,rankImage=player:GetAttribute("RankIcon") or type(rankMeta)=="table" and rankMeta.image,
             enchant=enchant,enchantImage=enchantImage}
     end
+    local function syncTable(value)
+        if type(value)~="table" then return nil end
+        local events=value.ClientSyncEvents or value.SyncEvents or value.default or value
+        if type(events)=="table" then return events.ClientSyncEvents or events end
+    end
     function bridge:ProjectileSignal(key)
         key=key or "ProjectileLaunched"
         local source=self:Source()
-        local events=source.SyncEvents or self.modules.SyncEvents
-        return source[key] or (type(events)=="table" and events[key])
+        local native=syncTable(self.modules.SyncEvents)
+        local supplied=syncTable(source.ClientSyncEvents or source.SyncEvents)
+        return native and native[key] or source[key] or supplied and supplied[key]
     end
     function bridge:ConnectEvent(scope,signal,fn)
         if not signal then return nil end
@@ -3751,7 +3803,9 @@ end
     end)()
     factories.BeehiveESP = (function()
 return function(ctx)
-    return ctx.host.factories.TaggedESP(ctx,{name="BeehiveESP",prefix="hive",kind="hive",tag="beehive"})
+    local feature=ctx.host.factories.TaggedESP(ctx,{name="BeehiveESP",prefix="hive",kind="hive",tag="beehive"})
+    feature.category="Autokit"
+    return feature
 end
     end)()
     factories.CropESP = (function()
@@ -3762,7 +3816,7 @@ return function(ctx)
     local seeds={pumpkin="rbxassetid://76755606247993",melon="rbxassetid://130798688328433",carrot="rbxassetid://104713238051964"}
     local counts={pumpkin=0,melon=0,carrot=0}
     local sample={pumpkin=2,melon=4,carrot=6}
-    local helper={eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
+    local helper={category="Autokit",eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
             {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"},{"cropLossAlert","Crop loss alerts"}}}
     local kits,cs=ctx.kits,ctx.CollectionService
@@ -6224,7 +6278,7 @@ local variants={
 }
 return function(ctx)
     local host,bridge,world,collection=ctx.host,ctx.bridge,ctx.workspace,ctx.CollectionService
-    local feature={title="Kit Resources ESP",enabledKey="kitEsp",
+    local feature={category="Autokit",title="Kit Resources ESP",enabledKey="kitEsp",
         options={{"kitEsp","Enabled"},{"kitDesertPot","Desert Pot"}}}
     local session,resources,signature,unsubscribe
     local records,active={},{}
@@ -6588,6 +6642,19 @@ return function(ctx)
     end
     local function ownValue(state)
         return state and state.Bedwars and state.Bedwars.kit
+    end
+    -- Read-only menu check while no enabled module owns the registry.
+    function reg:HasLocalKit(id)
+        if self.root or self.ownKits[id] then return self.ownKits[id]==true end
+        local own={}
+        if not parse(ctx.player:GetAttribute("PlayingAsKits"),own) then
+            local store=ctx.bridge:KitStore()
+            if store then
+                local ok,state=pcall(store.getState,store)
+                if ok then parse(ownValue(state),own) end
+            end
+        end
+        return own[id]==true
     end
     local function disconnect()
         local c=reg.storeConnection
@@ -7440,15 +7507,21 @@ return function(ctx)
         self:Refresh()
     end
     function ui:Dispose()
-        self.active=false;self.capture=nil;self.dragVolume=nil
+        self.active=false;self.capture=nil;self.dragVolume=nil;self.shortcut=nil
         for button in pairs(self.records) do self:Forget(button) end
         if self.rootConnection then self.rootConnection:Disconnect();ctx.runtime.connections[self.rootConnection]=nil end
         if self.inputConnection then self.inputConnection:Disconnect();ctx.runtime.connections[self.inputConnection]=nil end
         for _,connection in pairs({self.volumeMove,self.volumeEnd}) do connection:Disconnect();ctx.runtime.connections[connection]=nil end
     end
-    ui.inputConnection=ctx.runtime:Connect(ctx.UIS.InputBegan,function(input)
+    ui.inputConnection=ctx.runtime:Connect(ctx.UIS.InputBegan,function(input,processed)
+        if input.UserInputType~=Enum.UserInputType.Keyboard or not input.KeyCode or input.KeyCode==Enum.KeyCode.Unknown then return end
         local record=ui.capture
-        if not record or input.UserInputType~=Enum.UserInputType.Keyboard or input.KeyCode==Enum.KeyCode.Unknown then return end
+        if not record then
+            if ui.shortcut and not processed and not (ctx.UIS.GetFocusedTextBox and ctx.UIS:GetFocusedTextBox()) then
+                ui.shortcut(input.KeyCode.Name)
+            end
+            return
+        end
         ui.lastInput=input;ui.capture=nil
         if input.KeyCode~=Enum.KeyCode.Escape and input.KeyCode~=Enum.KeyCode.RightShift then
             record.write((input.KeyCode==Enum.KeyCode.Backspace or input.KeyCode==Enum.KeyCode.Delete) and Enum.KeyCode.Unknown or input.KeyCode)
@@ -9622,14 +9695,350 @@ return function(ctx)
     return drop
 end
     end)()
+    factories.ProjectileAim = (function()
+-- One reversible launch dispatcher. Providers only supply a direction, never camera or input.
+return function(ctx)
+    local bridge,world=ctx.bridge,ctx.workspace
+    local aim={providers={}}
+    local kinds={fishing_rod="fish",fishing_rod_1="fish",fishing_rod_2="fish",fishing_rod_3="fish",
+        fisherman_bobber="fish",spirit_staff="uma",attack_spirit="uma",heal_spirit="uma"}
+    local function nameOf(item)
+        if type(item)=="string" then return item end
+        if typeof(item)=="Instance" then return item.Name end
+        if type(item)=="table" then return item.itemType or item.Name or item.name end
+    end
+    function aim:Hand()
+        local char=ctx.player.Character
+        if not char then return end
+        local ref=char:FindFirstChild("HandInvItem")
+        local tool=ref and ref:IsA("ObjectValue") and ref.Value or char:FindFirstChildOfClass("Tool")
+        if tool then return tool.Name,tool end
+        local state=bridge:ToolState()
+        local hand=state and state.hand
+        return nameOf(hand),type(hand)=="table" and hand.tool or nil
+    end
+    -- An explicit contradictory or unrecognised projectile always vetoes the item match.
+    local function route(h,tool)
+        local projectile=nameOf(h.projectileType)
+        if h.projectileType and not projectile then return end
+        local item=nameOf(tool or h.tool)
+        local hand=nameOf(h.handItem)
+        local kind=kinds[projectile or item or hand or h.itemType]
+        if not kind or projectile and kinds[projectile]~=kind or item and kinds[item]~=kind
+            or hand and kinds[hand]~=kind or h.itemType and kinds[h.itemType]~=kind then return end
+        return kind
+    end
+    function aim:Origin(tool,h)
+        local pc=self.pc
+        if not pc or type(pc.getLaunchPosition)~="function" then return end
+        local ok,pos=pcall(pc.getLaunchPosition,pc,tool)
+        if not ok or typeof(pos)~="Vector3" then return end
+        local offset=h and (h.fromPositionOffset or h.projectileSource and h.projectileSource.fromPositionOffset)
+        if typeof(offset)=="Vector3" then pos=pos+offset end
+        return pos
+    end
+    function aim:Params()
+        local p=RaycastParams.new()
+        p.FilterType=Enum.RaycastFilterType.Exclude
+        p.RespectCanCollide=true
+        return p
+    end
+    -- Solve directly for the flight time. Also handles a pond vertically below the rod.
+    function aim:Solve(origin,point,v,g,high)
+        if v<=0 or g<=0 then return end
+        local d=point-origin
+        local vv=v*v
+        local disc=vv*vv-g*(g*(d.X*d.X+d.Z*d.Z)+2*d.Y*vv)
+        if disc<0 then return end
+        local q=vv-g*d.Y+math.sqrt(disc)
+        local t=high and math.sqrt(2*q)/g or math.sqrt(2*d:Dot(d)/q)
+        if t<1e-5 or t~=t then return end
+        return (d+Vector3.new(0,0.5*g*t*t,0)).Unit,t
+    end
+    local function sphereCast(start,radius,dir,params)
+        return world:Spherecast(start,radius,dir,params)
+    end
+    local sphere=sphereCast
+    function aim:Trace(origin,velocity,g,duration,params,radius,step)
+        local last=origin
+        step=step or 0.05
+        for i=1,math.ceil(duration/step) do
+            local t=math.min(duration,i*step)
+            local point=origin+velocity*t-Vector3.new(0,0.5*g*t*t,0)
+            local dir=point-last
+            local hit
+            if dir.Magnitude<1e-6 then last=point;continue end
+            if sphere then
+                local ok,value=pcall(sphere,last,radius,dir,params)
+                if ok then hit=value else sphere=nil end
+            end
+            if not sphere then hit=world:Raycast(last,dir,params) end
+            if hit then return hit end
+            last=point
+        end
+        return nil
+    end
+    local function pick(handler,prediction,tool)
+        if type(handler)~="table" or table.isfrozen(handler) then return end
+        local provider=aim.providers[route(handler,tool)]
+        if not provider then return end
+        local origin=aim:Origin(tool,handler)
+        if origin then return provider:LaunchTarget(origin,handler,prediction,tool) end
+    end
+    function aim:Detach()
+        local pc=self.pc
+        if pc and pc.calculateImportantLaunchValues==self.wrapper then
+            pc.calculateImportantLaunchValues=self.previous
+        end
+        self.pc=nil;self.wrapper=nil;self.previous=nil
+    end
+    function aim:Refresh()
+        if not next(self.providers) then self:Detach();return end
+        local pc=bridge:Controller("ProjectileController")
+        if self.pc==pc and pc then return end
+        self:Detach()
+        local original=pc and pc.calculateImportantLaunchValues
+        if type(original)~="function" or type(pc)~="table" or table.isfrozen(pc) then return end
+        local function wrapper(controller,handler,prediction,tool,...)
+            local ok,target=pcall(pick,handler,prediction,tool)
+            if not ok or typeof(target)~="Vector3" then
+                return original(controller,handler,prediction,tool,...)
+            end
+            local old,locked=rawget(handler,"targetPoint"),rawget(handler,"lockedAimPoint")
+            rawset(handler,"targetPoint",target);rawset(handler,"lockedAimPoint",nil)
+            local result=table.pack(pcall(original,controller,handler,prediction,tool,...))
+            rawset(handler,"targetPoint",old);rawset(handler,"lockedAimPoint",locked)
+            if not result[1] then error(result[2],0) end
+            return table.unpack(result,2,result.n)
+        end
+        self.previous=rawget(pc,"calculateImportantLaunchValues")
+        pc.calculateImportantLaunchValues=wrapper
+        self.pc=pc;self.wrapper=wrapper
+    end
+    function aim:Subscribe(kind,provider)
+        self.providers[kind]=provider
+        if provider then
+            bridge.wantTools=true
+            bridge:Discover()
+        end
+        self:Refresh()
+    end
+    function aim:Dispose()
+        table.clear(self.providers)
+        self:Detach()
+    end
+    return aim
+end
+    end)()
+    factories.FishTarget = (function()
+-- Pond data comes only from the kit controller. Keys identify a point AND its arc.
+return function(ctx,f)
+    local bridge,aim,world=ctx.bridge,ctx.aim,ctx.workspace
+    local V=Vector3.new
+    local rings={.55,.78,.30,.88}
+    local directions={}
+    for i=0,15 do
+        local a=math.pi*i/8
+        directions[i+1]=V(math.cos(a),0,math.sin(a))
+    end
+    local function ordered(vector)
+        local order={}
+        for i=1,16 do order[i]=i end
+        table.sort(order,function(a,b) return directions[a]:Dot(vector)>directions[b]:Dot(vector) end)
+        return order
+    end
+    function f:Ponds()
+        local kit=bridge:Controller("FishermanKitController")
+        return kit and type(kit.groupMap)=="table" and kit.groupMap or {}
+    end
+    function f:Tier(model)
+        local name=model.Name or ""
+        return (name:find("FishPondTwo",1,true) or name:find("PURPLE",1,true)
+            or model:GetAttribute("FishGroup")=="PURPLE") and 2 or 1
+    end
+    function f:ForgetGood()
+        self.lastGoodKey=nil;self.lastGoodPos=nil;self.lastGoodPond=nil;self.good=nil
+    end
+    function f:ResetTargets()
+        self:ForgetGood()
+        self.badPoints={};self.cache=nil;self.chosen=nil;self.shot=nil;self.anchor=nil
+    end
+    function f:CheckMovement()
+        local root=bridge:Alive(ctx.player)
+        if root then
+            if self.anchor and (self.anchor-root.Position).Magnitude>2 then self:ResetTargets() end
+            self.anchor=self.anchor or root.Position
+        end
+    end
+    function f:Remember()
+        self:CheckMovement()
+        local shot=self.shot
+        if not shot then return end
+        self.good=shot
+        self.lastGoodKey=shot.key;self.lastGoodPos=shot.point;self.lastGoodPond=shot.pond
+        self.badPoints[shot.key]=nil
+    end
+    function f:FinishTarget(now,lived)
+        self:CheckMovement()
+        if self.shot and lived then
+            if self.hadFishFound or lived>=1.5 then self:Remember()
+            else
+                self.badPoints[self.shot.key]=now+45
+                if self.lastGoodKey==self.shot.key then self:ForgetGood() end
+            end
+        end
+        self.cache=nil;self.chosen=nil;self.shot=nil
+    end
+    local function open(origin,pt,params)
+        return not world:Raycast(pt+V(0,2,0),V(0,math.max(12,origin.Y-pt.Y+4),0),params)
+    end
+    local function pondTarget(origin,pond,v,g,params,bad,good)
+        local center=pond.center
+        local function clear(pt,unit,t,key,high)
+            if t<=60 and not bad[key] and not aim:Trace(origin,unit*v,g,t,params,.9) then
+                return {unit=unit,point=pt,pond=pond.model,center=center,key=key,high=high,tier=pond.tier}
+            end
+        end
+        if good and good.pond==pond.model and good.center==center and open(origin,good.point,params) then
+            local u,t=aim:Solve(origin,good.point,v,g,good.high)
+            local hit=u and clear(good.point,u,t,good.key,good.high)
+            if hit then return hit end
+        end
+        local part=pond.model.PrimaryPart
+        local size=part and part.Size
+        local radius=size and math.max(6,math.min(size.Y,size.Z)/2-4) or 21
+        local flat=V(center.X-origin.X,0,center.Z-origin.Z)
+        local nearest=math.max(0,flat.Magnitude-radius)
+        if nearest*nearest+2*(center.Y-origin.Y)*v*v/g>(v*v/g)^2 then return end
+        local order=ordered(flat)
+        local prefix=tostring(center)..":"
+        local higher,high={},{}
+        -- First pass returns on the first clear LOW. Other arcs wait for this pond only.
+        for i=0,#rings*16 do
+            local pt=center
+            if i>0 then
+                local ring=rings[math.ceil(i/16)]
+                pt=center+directions[order[(i-1)%16+1]]*(radius*ring)
+            end
+            local unit,t=aim:Solve(origin,pt,v,g,false)
+            if not unit or not open(origin,pt,params) then continue end
+            local id=i==0 and "0" or tostring(math.ceil(i/16)).."."..order[(i-1)%16+1]
+            if unit.Y<=.45 then
+                local hit=clear(pt,unit,t,prefix.."LOW#"..id,false)
+                if hit then return hit end
+            else
+                table.insert(higher,{pt,unit,t,prefix.."MED#"..id})
+            end
+            table.insert(high,{pt,prefix.."HIGH#"..id})
+        end
+        for _,entry in ipairs(higher) do
+            local hit=clear(entry[1],entry[2],entry[3],entry[4],false)
+            if hit then return hit end
+        end
+        for _,entry in ipairs(high) do
+            local unit,t=aim:Solve(origin,entry[1],v,g,true)
+            if unit then
+                local hit=clear(entry[1],unit,t,entry[2],true)
+                if hit then return hit end
+            end
+        end
+    end
+    local pitches={-.15,.15,.38,.62}
+    local function voidTarget(origin,v,g,params,bad,good)
+        local cam=ctx.camera()
+        local look=cam and cam.CFrame.LookVector or V(0,0,-1)
+        local function attempt(i,j)
+            local key="void:"..i..":"..j
+            if bad[key] then return end
+            local unit=(directions[i]+V(0,pitches[j],0)).Unit
+            if not aim:Trace(origin,unit*v,g,2.5,params,.9,.1) then
+                return {key=key,unit=unit,point=origin+unit*50,i=i,j=j}
+            end
+        end
+        local function floor(i)
+            return world:Raycast(origin+directions[i]*15,V(0,-160,0),params)
+        end
+        if good and good.i and not floor(good.i) then
+            local hit=attempt(good.i,good.j)
+            if hit then return hit end
+        end
+        for _,i in ipairs(ordered(look)) do
+            if not floor(i) then
+                for j=1,#pitches do
+                    local hit=attempt(i,j)
+                    if hit then return hit end
+                end
+            end
+        end
+    end
+    function f:PickTarget(origin,h,now,prediction)
+        if not origin or not self.scope then return end
+        now=now or os.clock()
+        self:CheckMovement()
+        local v=25*(h and h.velocityMultiplier or 1)
+        local g=30*(h and h.gravityMultiplier or 1)
+        if v<=0 or g<=0 then return end
+        local map=self:Ponds()
+        local cache=self.cache
+        if prediction and cache and cache.v==v and cache.g==g and now-cache.at<.15
+            and (not cache.shot or not cache.shot.pond or map[cache.shot.center]==cache.shot.pond) then
+            return cache.shot and origin+cache.shot.unit*50
+        end
+        local list={}
+        local highest=0
+        for center,model in pairs(map) do
+            if typeof(center)=="Vector3" and model then
+                local tier=self:Tier(model)
+                highest=math.max(highest,tier)
+                table.insert(list,{center=center,model=model,tier=tier,distance=(center-origin).Magnitude})
+            end
+        end
+        if cache and now-cache.at<.25 and cache.highest==highest and cache.count==#list and cache.v==v and cache.g==g
+            and (cache.origin-origin).Magnitude<.05 and (not cache.shot or not cache.shot.pond or map[cache.shot.center]==cache.shot.pond) then
+            self.chosen=cache.shot
+            return cache.target
+        end
+        if self.good and self.good.pond and map[self.good.center]~=self.good.pond then self:ForgetGood() end
+        for key,expiry in pairs(self.badPoints) do if now>=expiry then self.badPoints[key]=nil end end
+        table.sort(list,function(a,b)
+            if a.tier~=b.tier then return a.tier>b.tier end
+            if a.model==self.lastGoodPond or b.model==self.lastGoodPond then return a.model==self.lastGoodPond and b.model~=a.model end
+            return a.distance<b.distance
+        end)
+        local ignore={ctx.player.Character}
+        for obj in pairs(self.bobbers) do table.insert(ignore,obj) end
+        self.params.FilterDescendantsInstances=ignore
+        local shot
+        for _,pond in ipairs(list) do
+            shot=pondTarget(origin,pond,v,g,self.params,self.badPoints,self.good)
+            if shot then break end
+        end
+        shot=shot or voidTarget(origin,v,g,self.params,self.badPoints,self.good)
+        self.chosen=shot
+        local target=shot and origin+shot.unit*50
+        self.cache={at=now,origin=origin,highest=highest,count=#list,v=v,g=g,shot=shot,target=target}
+        return target
+    end
+    function f:LaunchTarget(origin,h,prediction,tool)
+        if not self.settings.fishAutoAim then return end
+        -- Keep only scalar launch data, never retain the mutable game handler.
+        self.launch={fromPositionOffset=h.fromPositionOffset or h.projectileSource and h.projectileSource.fromPositionOffset,
+            velocityMultiplier=h.velocityMultiplier,gravityMultiplier=h.gravityMultiplier,tool=tool}
+        local target=self:PickTarget(origin,h,nil,prediction)
+        if not prediction then self.shot=self.chosen end
+        return target
+    end
+end
+    end)()
     factories.AutoFish = (function()
--- Event-driven fishing UI. No callbacks are replaced and no result is submitted here.
+-- Selective targetPoint for fisherman_bobber only. Read the minigame UI and use normal input.
 return function(ctx)
     local bridge=ctx.bridge
     local f={category="Autokit",title="AutoFish",enabledKey="fisher",interval=0.025}
     f.options={{"fisher","Enabled"},{"fishGame","Auto minigame"},{"fishGui","Pause in menus"},
         {"fishReactionMin","Release min (s)"},{"fishReactionMax","Release max (s)"},
         {"fishClicksMin","Min clicks / s"},{"fishClicksMax","Max clicks / s"},
+        {"fishAutoAim","Auto aim"},{"fishPondEsp","Fisher Pond ESP"},
         {"fishCast","Auto cast"},{"fishDelayMin","Cast delay min (s)"},{"fishDelayMax","Cast delay max (s)"},
         {"fishLoot","Show loot drops"},{"fishBlacklist","Skip loot (comma-separated)"}}
     local function range(a,b) return a+math.random()*(b-a) end
@@ -9653,12 +10062,165 @@ return function(ctx)
         self:Input(false)
         self.castAt=nil;self.releaseAt=nil;self.nextTap=0
     end
+    local aim=ctx.aim
+    local bobberName="fisherman_bobber"
+    local function rod(name)
+        return type(name)=="string" and (name=="fishing_rod" or name:match("^fishing_rod_[123]$"))
+    end
+    local colors={Color3.fromRGB(101,211,255),Color3.fromRGB(211,146,255)}
+    local pondBg=Color3.fromRGB(22,20,36)
+    ctx.host.factories.FishTarget(ctx,f)
+    function f:ClearPonds()
+        for model,row in pairs(self.rows or {}) do
+            ctx.overlay:Drop(row)
+            self.rows[model]=nil
+        end
+    end
+    function f:UpdatePonds(now)
+        if not self.scope or not ctx.overlay then return end
+        if not self.settings.fishPondEsp or not ctx.kits.ownKits.fisherman then
+            if next(self.rows) then self:ClearPonds() end
+            self.nextPond=0;return
+        end
+        if now<self.nextPond then return end
+        self.nextPond=now+.2
+        local map=self:Ponds()
+        local root=bridge:Alive(ctx.player)
+        if not root then self:ClearPonds();return end
+        for model,row in pairs(self.rows) do
+            if map[row.center]~=model then ctx.overlay:Drop(row);self.rows[model]=nil end
+        end
+        for center,model in pairs(map) do
+            if typeof(center)~="Vector3" or not model then continue end
+            local tier=self:Tier(model)
+            local meters=math.round((center-root.Position).Magnitude/3)
+            local row=self.rows[model] or {}
+            if row.center~=center or row.tier~=tier or row.meters~=meters then
+                self.rows[model]=row
+                row.center=center;row.tier=tier;row.meters=meters
+                ctx.overlay:Set(row,center+Vector3.new(0,6,0),4000,"POND T"..tier.." • "..meters.."m",
+                    colors[tier],pondBg,150,24)
+            end
+        end
+    end
     function f:Changed()
         self:Reset()
         self.skip={}
         for item in self.settings.fishBlacklist:lower():gmatch("[%w_%-]+") do self.skip[item]=true end
+        if not self.scope then return end
+        if self.settings.fishAutoAim then
+            if aim.providers.fish~=self then aim:Subscribe("fish",self) end
+        elseif aim.providers.fish then
+            aim:Subscribe("fish",nil);self:ResetTargets();self.launch=nil
+        end
+        self:UpdatePonds(os.clock())
+    end
+    function f:Delay(name)
+        local meta=bridge:ItemMetadata(name)
+        local source=meta and meta.projectileSource
+        return source and tonumber(source.fireDelaySec) or (name=="fishing_rod" and 0 or 1)
+    end
+    function f:StartCast(now,name)
+        self.state="CASTING";self.clickAt=now;self.hadFishFound=false;self.cancelled=false
+        self.readyAt=math.max(self.readyAt,now+self:Delay(name))
+        self.shot=self.shot or self.chosen
+        self.castAt=nil
+    end
+    function f:Launched(now,obj,id)
+        if not self.spawnAt then
+            self.spawnAt=now
+            self.shot=self.shot or self.chosen
+            local name=aim:Hand()
+            if rod(name) then self.readyAt=math.max(self.readyAt,now+self:Delay(name)) end
+        end
+        self.projectileId=id or self.projectileId
+        self.projectile=obj or self.projectile
+        if self.state~="MINIGAME" then self.state="WAITING" end
+        self.castAt=nil
+    end
+    function f:EndCast(now,death)
+        if death and self.spawnAt then self:FinishTarget(now,now-self.spawnAt)
+        else self.shot=nil;self.chosen=nil;self.cache=nil end
+        -- The rod can still be playing its normal animation during FishCaught.
+        if self.hadFishFound then self.clickAt=nil end
+        self.state="IDLE";self.spawnAt=nil;self.projectileId=nil;self.projectile=nil
+        self.hadFishFound=false;self.cancelled=false
+        self:Reset()
+    end
+    function f:Projectile(key,event)
+        if type(event)~="table" or event.cancelled then return end
+        local obj=event.projectile
+        local match=(obj and (obj==self.projectile or obj==self.own)) or (event.projectileId and event.projectileId==self.projectileId)
+        if event.projectileType~=bobberName and not (match and not event.projectileType) then return end
+        local owner=event.shooter or (typeof(obj)=="Instance" and obj:GetAttribute("ProjectileShooter"))
+        if owner and bridge:Player(owner)~=ctx.player then return end
+        local now=os.clock()
+        if key=="StartLaunchProjectile" then
+            local name=aim:Hand()
+            if not self.spawnAt and (owner or rod(name)) then self:StartCast(now,name) end
+        elseif key=="ProjectileLaunched" then
+            if owner or match or self.state=="CASTING" then self:Launched(now,obj,event.projectileId) end
+        elseif match or self.spawnAt and (
+            owner and not (event.projectileId and self.projectileId and event.projectileId~=self.projectileId)
+            or not owner and not obj and not event.projectileId and not self.own) then
+            if self.own then self.bobbers[self.own]=nil;self.own=nil end
+            self:EndCast(now,true)
+        end
+    end
+    function f:BindEvents()
+        local signals={}
+        local changed=false
+        for _,key in ipairs({"StartLaunchProjectile","ProjectileLaunched","ProjectileDestroy"}) do
+            signals[key]=bridge:ProjectileSignal(key)
+            if self.signals[key]~=signals[key] then changed=true end
+        end
+        if not changed then return end
+        if self.events then self.events:Close() end
+        self.events=ctx.host:Scope();self.signals={}
+        for key,signal in pairs(signals) do
+            local c=bridge:ConnectEvent(self.events,signal,function(e) self:Projectile(key,e) end)
+            if c then self.signals[key]=signal end
+        end
+    end
+    function f:CheckBobbers(now)
+        local mine
+        for obj in pairs(self.bobbers) do
+            if obj.Parent~=ctx.workspace then self.bobbers[obj]=nil
+            elseif tonumber(obj:GetAttribute("ProjectileShooter"))==ctx.player.UserId then mine=obj;break end
+        end
+        if mine~=self.own then
+            self.own=mine
+            if mine then self:Launched(now,mine) else self:EndCast(now,true) end
+        end
+        return mine
+    end
+    function f:RestoreSlot()
+        local r=self.recovery
+        self.recovery=nil
+        if not r or ctx.player.Character~=r.char then return end
+        local state=bridge:ToolState()
+        if state and state.slot==r.alt then bridge:SwitchHotbar(r.slot) end
+    end
+    function f:ReequipRod(now)
+        if self.own or self.recovery or now<self.recoverAt then return false end
+        local state=bridge:ToolState()
+        local slot=state and state.slot
+        if type(slot)~="number" or slot<0 or slot>8 then return false end
+        local alt=(slot+1)%9
+        for i=1,9 do
+            local entry=state.hotbar and state.hotbar[i]
+            if i-1~=slot and entry and entry.item and not rod(entry.item.itemType) then alt=i-1;break end
+        end
+        self.recoverAt=now+1
+        if not bridge:SwitchHotbar(alt) then return false end
+        self.recovery={char=ctx.player.Character,slot=slot,alt=alt,at=now+.14}
+        self:EndCast(now,false)
+        self.clickAt=nil;self.readyAt=math.max(self.readyAt,now+.30)
+        return true
     end
     function f:Loot(event)
+        self.hadFishFound=true
+        self:Remember()
         local drops=type(event)=="table" and type(event.dropData)=="table" and event.dropData.drops
         if type(drops)~="table" then return end
         local all,items=true,{}
@@ -9675,20 +10237,47 @@ return function(ctx)
         if all and not self:Blocked() then
             local char=ctx.player.Character
             local hum=char and char:FindFirstChildOfClass("Humanoid")
-            if hum and hum.Health>0 then self:Reset();hum.Jump=true end
+            if hum and hum.Health>0 then self:Reset();self.cancelled=true;hum.Jump=true end
         end
     end
-    function f:BindLoot()
-        local scope=self.scope
-        local signal=bridge:Field("FishFound")
+    local function fishSignal(key)
+        local signal=bridge:Field(key)
         local remotes=bridge:Field("Remotes")
         local client=bridge:Field("ClientScript") or bridge:Field("Client") or type(remotes)=="table" and remotes.Client
         if not signal and client then
-            local ok,event=pcall(function() return client:Get("FishFound") end)
+            local ok,event=pcall(function() return client:Get(key) end)
             if ok then signal=event end
         end
-        if not signal and ctx.runtime.FindRemote then signal=ctx.runtime:FindRemote("FishFound") end
+        if not signal and ctx.runtime.FindRemote then signal=ctx.runtime:FindRemote(key) end
+        return signal
+    end
+    function f:BindLoot()
+        local scope=self.scope
+        local signal=fishSignal("FishFound")
         if self.scope==scope and scope.active then self.bound=bridge:ConnectEvent(scope,signal,function(event) self:Loot(event) end) end
+    end
+    function f:BindPonds()
+        local scope=self.scope
+        for _,key in ipairs({"FishGroupSpawn","FishGroupDespawn"}) do
+            if self[key] then continue end
+            local signal=fishSignal(key)
+            if self.scope~=scope or not scope.active then return end
+            self[key]=bridge:ConnectEvent(scope,signal,function(e)
+                self.cache=nil
+                if key=="FishGroupDespawn" then
+                    local center=typeof(e)=="Vector3" and e or type(e)=="table" and (e.position or e.pos or e.center)
+                    local map=self:Ponds()
+                    for model,row in pairs(self.rows) do
+                        if row.center==center or map[row.center]~=model then
+                            ctx.overlay:Drop(row);self.rows[model]=nil
+                        end
+                    end
+                    if self.good and self.good.pond and (self.good.center==center or map[self.good.center]~=self.good.pond) then
+                        self:ForgetGood()
+                    end
+                end
+            end)
+        end
     end
     function f:Blocked()
         if ctx.UIS.GetFocusedTextBox and ctx.UIS:GetFocusedTextBox() then return true end
@@ -9701,35 +10290,32 @@ return function(ctx)
         end
         return false
     end
-    function f:Start()
-        if self.scope then return end
-        if ctx.runtime.syncFisher then ctx.runtime.syncFisher(true) end
-        self.scope=ctx.host:Scope()
-        self.held=false;self.warned=false;self.nextLoot=0;self.nextProbe=0
-        self.games={};self.bobbers={}
-        self:Changed()
+    function f:WatchGui()
         local function track(obj)
-            if obj.Name=="Minigame" then self.games[obj]=true
-            elseif obj.Parent and obj.Parent.Name=="Minigame" then self.games[obj.Parent]=true end
+            if obj.Name=="FishingMinigameApp" then obj=obj:FindFirstChild("Minigame",true)
+            elseif obj.Name=="Marker" or obj.Name=="FishZone" then obj=obj.Parent end
+            if obj and obj.Name=="Minigame" then self.games[obj]=true;self.nextProbe=0 end
         end
         self.gui=ctx.player:FindFirstChild("PlayerGui") or ctx.gui.Parent
         local screens={}
         local function removed(obj)
-            if obj.Name~="Minigame" and obj~=self.marker and obj~=self.zone then return end
             self.games[obj]=nil
             if obj==self.game or obj==self.marker or obj==self.zone then
                 self:Reset();self.game=nil;self.marker=nil;self.zone=nil
+                if self.state=="MINIGAME" then self.state=self.spawnAt and "WAITING" or "IDLE" end
             end
         end
         local function attach(obj)
             track(obj)
             if not obj:IsA("ScreenGui") or obj.Name:sub(1,7)=="Abaddon" or screens[obj] then return end
-            local mini=obj:FindFirstChild("Minigame",true)
             local name=obj.Name:lower()
-            if not mini and not name:find("fish",1,true) and not name:find("minigame",1,true) then return end
+            if name~="actionbarscreengui" and not name:find("fish",1,true) and not name:find("minigame",1,true)
+                and not obj:FindFirstChild("Minigame",true) then return end
             local scope=ctx.host:Scope();screens[obj]=scope
-            scope:Connect(obj.DescendantAdded,function(node) if node.Name=="Minigame" then track(node) end end)
+            scope:Connect(obj.DescendantAdded,track)
             scope:Connect(obj.DescendantRemoving,removed)
+            local app=obj:FindFirstChild("FishingMinigameApp",true)
+            local mini=(app or obj):FindFirstChild("Minigame",true)
             if mini then track(mini) end
         end
         self.scope:Connect(self.gui.ChildAdded,attach)
@@ -9742,57 +10328,109 @@ return function(ctx)
         end)
         self.scope:Own({Destroy=function() for _,scope in pairs(screens) do scope:Close() end end})
         for _,obj in ipairs(self.gui:GetChildren()) do attach(obj) end
+    end
+    function f:Start()
+        if self.scope then return end
+        if ctx.runtime.syncFisher then ctx.runtime.syncFisher(true) end
+        self.scope=ctx.host:Scope()
+        self.held=false;self.warned=false;self.state="IDLE"
+        self.nextLoot=0;self.nextProbe=0;self.nextEvents=0;self.nextGroups=0;self.nextPond=0;self.readyAt=0;self.recoverAt=0
+        self.games={};self.bobbers={};self.rows={};self.signals={}
+        self.params=aim:Params();self:ResetTargets()
+        self:WatchGui()
+        bridge.wantTools=true;bridge:Discover()
+        self:Changed()
+        self.unwatch=ctx.kits:OnChanged(self,function() self:UpdatePonds(os.clock()) end)
+        self:BindEvents()
         local function bobber(obj)
-            if obj.Name=="fisherman_bobber" then self.bobbers[obj]=true end
+            if obj and obj.Name==bobberName then self.bobbers[obj]=true;self:CheckBobbers(os.clock()) end
         end
         self.scope:Connect(ctx.workspace.ChildAdded,bobber)
-        self.scope:Connect(ctx.workspace.ChildRemoved,function(obj) self.bobbers[obj]=nil end)
-        for _,obj in ipairs(ctx.workspace:GetChildren()) do bobber(obj) end
-        self.scope:Connect(ctx.player.CharacterAdded,function() self:Reset() end)
-        bridge:Discover()
+        self.scope:Connect(ctx.workspace.ChildRemoved,function(obj)
+            if not self.bobbers[obj] then return end
+            self.bobbers[obj]=nil
+            if obj==self.own then self.own=nil;self:EndCast(os.clock(),true) end
+        end)
+        bobber(ctx.workspace:FindFirstChild(bobberName))
+        self.scope:Connect(ctx.player.CharacterAdded,function()
+            self:EndCast(os.clock(),false);self:ResetTargets()
+            self.recovery=nil;self.clickAt=nil;self.launch=nil;self.own=nil;table.clear(self.bobbers)
+        end)
     end
     function f:Stop()
-        if self.scope then self:Reset();self.scope:Close();self.scope=nil end
+        if not self.scope then return end
+        aim:Subscribe("fish",nil)
+        self:Reset();self:RestoreSlot()
+        if self.events then self.events:Close();self.events=nil end
+        self.scope:Close();self.scope=nil
+        self.unwatch();self.unwatch=nil;self:ClearPonds()
+        self:ResetTargets();self.badPoints=nil;self.params=nil;self.rows=nil;self.launch=nil
+        self.own=nil;self.projectile=nil;self.projectileId=nil;self.spawnAt=nil;self.clickAt=nil;self.signals=nil
+        self.FishGroupSpawn=nil;self.FishGroupDespawn=nil
         self.gui=nil;self.games=nil;self.bobbers=nil;self.game=nil;self.marker=nil;self.zone=nil;self.bound=nil
+        self.state="IDLE";self.hadFishFound=false;self.cancelled=false;self.skip=nil
         if ctx.runtime.syncFisher then ctx.runtime.syncFisher(false) end
     end
-    function f:Cast(now,char)
+    f.Dispose=f.Stop
+    function f:Cast(now)
+        if self.recovery or self.own then return end
+        local name,tool=aim:Hand()
+        if not rod(name) then
+            self:Reset()
+            if self.state=="CASTING" then self:EndCast(now,false) end
+            self.clickAt=nil;return
+        end
+        local since=self.clickAt and now-self.clickAt
+        if since and since>=.7 and not self.hadFishFound then
+            local ctrl=bridge:Controller("FishingRodController")
+            if ctrl and (ctrl.activeFishing or ctrl.idleAnimation and ctrl.idleAnimation.IsPlaying) then
+                self:ReequipRod(now);return
+            end
+        end
+        if self.state=="CASTING" and since and since>=1.2 or self.state=="WAITING" and self.spawnAt and now-self.spawnAt>=60 then
+            self:EndCast(now,false)
+        end
+        if not self.settings.fishCast or self.state~="IDLE" or self.held or now<self.readyAt then return end
         local s=self.settings
-        local ref=char:FindFirstChild("HandInvItem")
-        local tool=ref and ref:IsA("ObjectValue") and ref.Value or char:FindFirstChildOfClass("Tool")
-        local name=tool and tool.Name
-        if not name then
-            local state=bridge:ToolState()
-            name=state and state.hand and state.hand.itemType
-        end
-        if type(name)~="string" or not (name=="fishing_rod" or name:match("^fishing_rod_[123]$")) then self:Reset();return end
-        for obj in pairs(self.bobbers) do
-            if obj:GetAttribute("ProjectileShooter")==ctx.player.UserId then self:Reset();return end
-        end
         self.castAt=self.castAt or now+range(s.fishDelayMin,s.fishDelayMax)
-        if now>=self.castAt then
-            self:Input(true);self.releaseAt=now+0.18
-            self.castAt=now+2.5+range(s.fishDelayMin,s.fishDelayMax)
+        if now<self.castAt then return end
+        if s.fishAutoAim then
+            local meta=bridge:ItemMetadata(name)
+            local h=self.launch and self.launch.tool==tool and self.launch or meta and meta.projectileSource
+            local origin=aim:Origin(tool,h)
+            if not origin or not self:PickTarget(origin,h,now) then return end
         end
+        self.shot=self.chosen
+        self:StartCast(now,name)
+        self:Input(true);self.releaseAt=now+.18
     end
     function f:Update()
         if not self.scope then return end
         local s=self.settings
         local now=os.clock()
         if self.releaseAt and now>=self.releaseAt then self:Input(false);self.releaseAt=nil end
-        if not self.bound and now>=self.nextLoot and (s.fishLoot or next(self.skip)) then
+        if self.recovery and now>=self.recovery.at then self:RestoreSlot() end
+        if now>=self.nextEvents then self.nextEvents=now+1;self:BindEvents() end
+        local scope=self.scope
+        if not self.bound and now>=self.nextLoot then
             self.nextLoot=now+5;self:BindLoot()
-            return
+            if self.scope~=scope then return end
         end
+        if now>=self.nextGroups and (not self.FishGroupSpawn or not self.FishGroupDespawn) then
+            self.nextGroups=now+5;self:BindPonds()
+            if self.scope~=scope then return end
+        end
+        self:UpdatePonds(now)
         if not self.game and not self.held and now<self.nextProbe then return end
-        self.nextProbe=now+0.1
-        local char=ctx.player.Character
-        local hum=char and char:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health<=0 or self:Blocked() then self:Reset();return end
+        self.nextProbe=now+.08
+        self:CheckBobbers(now)
+        if self.anchor then self:CheckMovement() end
+        local root=bridge:Alive(ctx.player)
+        if not root or self:Blocked() then self:Reset();return end
         local active
         for node in pairs(self.games) do
             if visible(node,self.gui) then
-                local marker,zone=node:FindFirstChild("Marker"),node:FindFirstChild("FishZone")
+                local marker,zone=node:FindFirstChild("Marker",true),node:FindFirstChild("FishZone",true)
                 if marker and zone and marker.AbsoluteSize.X>0 and zone.AbsoluteSize.X>0
                     and visible(marker,node) and visible(zone,node) then
                     active=node;self.marker=marker;self.zone=zone;break
@@ -9801,10 +10439,12 @@ return function(ctx)
         end
         if self.game~=active then self:Reset();self.game=active end
         if not active then
-            if s.fishCast then self:Cast(now,char) else self:Reset() end
+            if self.state=="MINIGAME" then self.state=self.spawnAt and "WAITING" or "IDLE" end
+            if s.fishCast or self.clickAt or self.spawnAt then self:Cast(now) else self:Reset() end
             return
         end
-        if not s.fishGame or now<self.nextTap then return end
+        self.state="MINIGAME"
+        if self.cancelled or not s.fishGame or now<self.nextTap then return end
         local marker,zone=self.marker,self.zone
         local width=marker.AbsoluteSize.X
         local delta=zone.AbsolutePosition.X+zone.AbsoluteSize.X/2-marker.AbsolutePosition.X-width/2
@@ -9818,6 +10458,185 @@ return function(ctx)
             self:Input(true);self.releaseAt=now+period*0.5;self.nextTap=now+period
         end
     end
+    return f
+end
+    end)()
+    factories.UmaCorrector = (function()
+-- Only tagged resources can be candidates. The staff deploys on the first surface hit.
+return function(ctx)
+    local bridge,aim,cs,world=ctx.bridge,ctx.aim,ctx.CollectionService,ctx.workspace
+    local f={category="Autokit",enabledKey="umaEnabled",title="Uma Corrector"}
+    f.options={{"umaEnabled","Enabled"},{"umaBind","Toggle key"},{"umaAvoidPlayers","Skip near players and entities"},
+        {"umaPriority","Resources in priority order","emerald, diamond, gold, iron"}}
+    local resources={emerald=true,diamond=true,gold=true,iron=true}
+    local V=Vector3.new
+    local lifetime=2.8
+    local function position(obj)
+        if obj:IsA("Model") or obj:IsA("BasePart") then
+            if obj.GetPivot then return obj:GetPivot().Position end
+            return bridge:Position(obj)
+        end
+    end
+    function f:Available()
+        return ctx.kits:HasLocalKit("spirit_summoner") or aim:Hand()=="spirit_staff"
+    end
+    function f:Sync()
+        local active=self:Available()
+        if self.section.Visible~=active then self.section.Visible=active end
+        if not self.scope then return end
+        if active and aim.providers.uma~=self then
+            aim:Subscribe("uma",self)
+        elseif not active and aim.providers.uma==self then
+            aim:Subscribe("uma",nil);self.cache=nil
+        end
+    end
+    function f:BindSection(section)
+        self.section=section
+        self:Sync()
+    end
+    function f:Changed()
+        self.cache=nil
+        self.rank={}
+        local rank=0
+        for item in self.settings.umaPriority:lower():gmatch("[%w_]+") do
+            if resources[item] and not self.rank[item] then rank+=1;self.rank[item]=rank end
+        end
+    end
+    function f:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.params=aim:Params()
+        self:Changed()
+        self.unwatch=ctx.kits:OnChanged(self,function() self:Sync() end)
+    end
+    function f:Stop()
+        if not self.scope then return end
+        aim:Subscribe("uma",nil)
+        self.unwatch();self.unwatch=nil
+        self.scope:Close();self.scope=nil
+        self.params=nil;self.cache=nil;self.rank=nil
+    end
+    f.Dispose=f.Stop
+    local function entityHit(obj)
+        while obj and obj~=world do
+            if obj:IsA("Model") and obj:FindFirstChildOfClass("Humanoid") or cs:HasTag(obj,"entity")
+                or cs:HasTag(obj,"Entity") then return true end
+            obj=obj.Parent
+        end
+        return false
+    end
+    local function nearbyEntities()
+        local out={}
+        for _,p in ipairs(ctx.Players:GetPlayers()) do
+            local root=bridge:Alive(p)
+            if root and p~=ctx.player then table.insert(out,root.Position) end
+        end
+        for _,tag in ipairs({"entity","Entity"}) do
+            for _,obj in ipairs(cs:GetTagged(tag)) do
+                if obj~=ctx.player.Character then
+                    local pos=position(obj)
+                    if pos then table.insert(out,pos) end
+                end
+            end
+        end
+        return out
+    end
+    local function crowded(pos,entities)
+        for _,point in ipairs(entities) do
+            if (point-pos).Magnitude<=15 then return true end
+        end
+        return false
+    end
+    local angles={0,math.pi/2,-math.pi/2,math.pi/4,-math.pi/4,3*math.pi/4,-3*math.pi/4,math.pi}
+    local function findImpact(origin,drop,v,g,params)
+        local pos=drop.pos
+        local toward=V(origin.X-pos.X,0,origin.Z-pos.Z)
+        local r=math.max(0,toward.Magnitude-14)
+        if r*r+2*(pos.Y-14-origin.Y)*v*v/g>(v*v/g)^2 then return end
+        local function try(point,high,direct)
+            if (point-pos).Magnitude>14 then return end
+            local unit,t=aim:Solve(origin,point,v,g,high)
+            if not unit or t>lifetime then return end
+            -- A free point in mid-air isn't a deploy surface. Check through contact,
+            -- including the last short part of the flight past a drop's pivot.
+            local hit=aim:Trace(origin,unit*v,g,math.min(lifetime,t+.35),params,.35)
+            if not hit or (hit.Position-pos).Magnitude>14 or entityHit(hit.Instance) then return end
+            if direct and (hit.Position-point).Magnitude>2 and (hit.Position-point):Dot(point-origin)<0 then return end
+            return {target=origin+unit*50,impact=hit.Position,drop=drop.obj,high=high,point=point}
+        end
+        local function both(point,direct)
+            return try(point,false,direct) or try(point,true,direct)
+        end
+        local shot=both(pos+V(0,.5,0),true)
+        if shot then return shot end
+        local wall=world:Raycast(origin,pos-origin,params)
+        if wall and (wall.Position-pos).Magnitude<=14 and not entityHit(wall.Instance) then
+            local face=wall.Position
+            if wall.Normal and (face+wall.Normal*.08-pos).Magnitude<=14 then face=face+wall.Normal*.08 end
+            shot=both(face)
+            if shot then return shot end
+        end
+        local axis=toward.Magnitude>.001 and toward.Unit or V(1,0,0)
+        local side=V(-axis.Z,0,axis.X)
+        for _,y in ipairs({0,4,8}) do
+            local base=pos+V(0,y,0)
+            if y>0 then
+                shot=both(base)
+                if shot then return shot end
+            end
+            for _,radius in ipairs(y==0 and {5,9,13} or {7,11}) do
+                for _,a in ipairs(angles) do
+                    local point=base+axis*(math.cos(a)*radius)+side*(math.sin(a)*radius)
+                    shot=both(point)
+                    if shot then return shot end
+                end
+            end
+        end
+    end
+    function f:PickDropTarget(origin,h,prediction)
+        if not self.scope or not self:Available() or not next(self.rank) then return end
+        local now=os.clock()
+        local v=100*(h and h.velocityMultiplier or 1)
+        local g=80*(h and h.gravityMultiplier or 1)
+        if v<=0 or g<=0 then return end
+        local cache=self.cache
+        if prediction and cache and now-cache.at<.1 and v==cache.v and g==cache.g then
+            local shot=cache.shot
+            if not shot then return end
+            if shot.drop.Parent and not shot.drop:GetAttribute("SpiritTargetted") and cs:HasTag(shot.drop,"ItemDrop") then
+                return shot.target,shot
+            end
+        end
+        local ignore={ctx.player.Character}
+        for _,obj in ipairs(cs:GetTagged("spirit")) do table.insert(ignore,obj) end
+        local list={}
+        local entities=self.settings.umaAvoidPlayers and nearbyEntities() or {}
+        for _,obj in ipairs(cs:GetTagged("ItemDrop")) do
+            table.insert(ignore,obj)
+            local rank=self.rank[obj.Name]
+            if not rank or not obj:IsDescendantOf(world) or obj:GetAttribute("SpiritTargetted") then continue end
+            local pos=position(obj)
+            if not pos then continue end
+            local distance=(pos-origin).Magnitude
+            local amount=tonumber(obj:GetAttribute("Amount")) or 1
+            if amount>0 and distance<=v*lifetime*.95 and not crowded(pos,entities) then
+                table.insert(list,{obj=obj,pos=pos,distance=distance,rank=rank,amount=amount})
+            end
+        end
+        self.params.FilterDescendantsInstances=ignore
+        table.sort(list,function(a,b)
+            if a.rank~=b.rank then return a.rank<b.rank end
+            if a.amount~=b.amount then return a.amount>b.amount end
+            return a.distance<b.distance
+        end)
+        local shot
+        for _,drop in ipairs(list) do
+            shot=findImpact(origin,drop,v,g,self.params)
+            if shot then break end
+        end
+        self.cache=prediction and {at=now,v=v,g=g,shot=shot} or nil
+        return shot and shot.target,shot
+    end
+    f.LaunchTarget=f.PickDropTarget
     return f
 end
     end)()
@@ -14596,14 +15415,16 @@ local function validateState(input)
         taliyahBase={0,100000000}, taliyahMax={0,1200}, primeModeVol={0,10}, primeModeShake={0,3},
         wcR={0,255}, wcG={0,255}, wcB={0,255}, wcIntensity={0,1}, strategicBoxTr={0,0.9},
     }
+    local strings = {theme=true, targetEspName=true, friendNick1=true, friendNick2=true, friendNick3=true}
+    local binds = {espBind=true, friendBind=true, primeBind=true}
     if featureFactories and featureFactories.Schema then
         for key,rule in pairs(featureFactories.Schema) do
             if rule.type=="boolean" then booleans[key]=true
+            elseif rule.type=="string" then strings[key]=true
+            elseif rule.type=="keybind" then binds[key]=true
             elseif rule.type=="number" then ranges[key]={rule.min,rule.max} end
         end
     end
-    local strings = {fishBlacklist=true,theme=true, targetEspName=true, friendNick1=true, friendNick2=true, friendNick3=true}
-    local binds = {espBind=true, friendBind=true, primeBind=true}
     local sounds = {hitSoundId=true, bedAlarmSoundId=true}
     local blocks = {pumpkin=true, melon=true, carrot=true, chicken_egg_block=true, soulvine_flower=true,
         crystalheart_flower=true, tearbloom_flower=true, beehive=true, pinata=true, satellite_dish=true, tesla_trap=true}
@@ -15368,7 +16189,13 @@ do
         visualList=visualWin:FindFirstChild("List"),makeDraggable=makeDraggable,applyLayoutPos=applyLayoutPos,
         camera=function() return workspace.CurrentCamera end,
         menuOpen=function() return isMenuOpen end,
-        fishInput=function(held) VirtualInputManager:SendMouseButtonEvent(0,0,0,held,game,1) end,
+        fishInput=function(held)
+            local camera=workspace.CurrentCamera
+            local size=camera and camera.ViewportSize
+            local x,y=640,360
+            if size and size.X>0 and size.Y>0 then x,y=size.X/2,size.Y/2 end
+            VirtualInputManager:SendMouseButtonEvent(x,y,0,held,game,1)
+        end,
         closeMenu=function()
             if not isMenuOpen then return end
             isMenuOpen=false
