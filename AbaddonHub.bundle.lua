@@ -3930,7 +3930,7 @@ return function(ctx)
         r.pos=r.inWorld and part.Position
         r.name=obj.Name
         r.stage=obj:GetAttribute("CropStage")
-        r.ownerId=obj:GetAttribute("PlacedByUserId")
+        r.ownerId=tonumber(obj:GetAttribute("PlacedByUserId"))
         local s=self.settings
         local valid=seeds[r.name] and type(r.stage)=="number" and (r.stage==1 or r.stage==2 or r.stage>=3)
         local ready=valid and (r.stage>=3 or cs:HasTag(obj,"HarvestableCrop"))
@@ -3941,8 +3941,10 @@ return function(ctx)
                 if not next(losses) then cancelLosses() end
             end
         end
-        local included=valid and (not s.cropOwn or r.ownerId==ctx.player.UserId) and obj:IsDescendantOf(ctx.workspace)
-        countAs(r,included and r.name or nil)
+        local planted=valid and obj:IsDescendantOf(ctx.workspace)
+        local own=r.ownerId==ctx.player.UserId
+        countAs(r,planted and own and r.name or nil)
+        local included=planted and (not s.cropOwn or own)
         r.nextGrowthTime=not ready and obj:GetAttribute("CropNextGrowthTime") or nil
         local timed=s.cropTimer and type(r.nextGrowthTime)=="number" and math.abs(r.nextGrowthTime)<math.huge
         r.seconds=nil
