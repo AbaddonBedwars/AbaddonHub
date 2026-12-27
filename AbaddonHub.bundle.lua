@@ -1337,11 +1337,6 @@ return function(ctx, factories)
         for name,feature in pairs(host.features) do
             if feature.eventDriven or not feature.Update then continue end
             if not feature.alwaysTick and feature.enabledKey and not feature.settings[feature.enabledKey] then continue end
-            if name=="BedAlarm" and not feature.alarmOn and (not feature.settings.pearlTrackerEnabled or feature.bound) then
-                if ctx.alarm.enabled then
-                    if not ctx.alarm.enabled() then continue end
-                elseif not ctx.alarm.state().enabled then continue end
-            end
             local interval=feature.interval or 0.2
             if ctx.runtime.lowFPS and visual[name] then interval=interval*1.35 end
             feature.elapsed=(feature.elapsed or 0)+dt
@@ -2454,8 +2449,12 @@ return function(ctx)
         end
     end
     function feature:Impact(event)
-        local obj=type(event)=="table" and typeof(event)~="Instance" and event.projectile or event
-        local id=type(event)=="table" and typeof(event)~="Instance" and event.projectileId
+        local obj,id=event,nil
+        if type(event)=="table" and typeof(event)~="Instance" then
+            if event.projectileType and not pearlTypes[event.projectileType] then return end
+            if type(event.isCancelled)=="function" and event:isCancelled() then return end
+            obj,id=event.projectile,event.projectileId
+        end
         for i=#tracks,1,-1 do
             local r=tracks[i]
             if (obj and obj==r.obj) or (id and id==r.id) or (r.id and r.id==event) then
@@ -2540,12 +2539,49 @@ return function(ctx)
     function feature:Start()
         if self.scope then return end
         self.scope=ctx.host:Scope();bridge:Discover()
-        self.lastBind=-math.huge
+        self.lastBind=-math.huge;self.bindAttempts=0
+    end
+    local function resetEvents(self)
+        if self.events then self.events:Close();self.events=nil end
+        self.bound=nil;self.localImpact=nil;self.destroy=nil
+        self.bindSource=nil;self.syncEvents=nil;self.lastBind=-math.huge;self.bindAttempts=0
+    end
+    local function missingOptional(self)
+        return (self.bindAttempts or 0)<5 and (not self.localImpact or not self.destroy)
+    end
+    function feature:NeedsBind()
+        if not self.bound or missingOptional(self) or self.bindSource~=bridge:Source() then return true end
+        -- Source() is a stable view even when discovery replaces the event table.
+        return self.syncEvents~=bridge:Field("SyncEvents")
+    end
+    -- FeatureHost checks this only at the normal alarm interval, never on every frame.
+    function feature:NeedsPoll()
+        if self.alarmOn then return true end
+        if ctx.alarm.enabled then
+            if ctx.alarm.enabled() then return true end
+        elseif ctx.alarm.state().enabled then return true end
+        return self.settings.pearlTrackerEnabled and self:NeedsBind()
+    end
+    local function impact(event) feature:Impact(event) end
+    local function bindEvents(self,now)
+        local source=bridge:Source()
+        local events=bridge:Field("SyncEvents")
+        if source~=self.bindSource or events~=self.syncEvents then
+            resetEvents(self);self.bindSource=source;self.syncEvents=events
+        end
+        if now-self.lastBind<1 then return end
+        self.lastBind=now
+        self.events=self.events or ctx.host:Scope()
+        self.bound=self.bound or bridge:ConnectEvent(self.events,bridge:ProjectileSignal(),function(e) self:OnProjectile(e) end)
+        if missingOptional(self) then
+            self.bindAttempts+=1
+            self.localImpact=self.localImpact or bridge:ConnectEvent(self.events,bridge:ProjectileSignal("LocalProjectileImpact"),impact)
+            self.destroy=self.destroy or bridge:ConnectEvent(self.events,bridge:ProjectileSignal("ProjectileDestroy"),impact)
+        end
     end
     function feature:ClearFlight()
         for i=#tracks,1,-1 do remove(i) end
-        if self.events then self.events:Close();self.events=nil end
-        self.bound=nil;self.impact=nil;self.warning=nil;self.lastBind=-math.huge
+        resetEvents(self);self.warning=nil
     end
     function feature:Stop()
         self:ClearFlight()
@@ -2562,12 +2598,7 @@ return function(ctx)
         local now=os.clock()
         if not (s.pearlTrackerEnabled or s.bedAlarmPearls or s.bedAlarmPlayerPearl) then
             if self.events then self:ClearFlight() end
-        elseif (not self.bound or not self.impact) and now-self.lastBind>1 then
-            self.lastBind=now
-            self.events=self.events or ctx.host:Scope()
-            self.bound=self.bound or bridge:ConnectEvent(self.events,bridge:ProjectileSignal(),function(e) self:OnProjectile(e) end)
-            self.impact=self.impact or bridge:ConnectEvent(self.events,bridge:ProjectileSignal("ProjectileImpact"),function(e) self:Impact(e) end)
-        end
+        elseif self:NeedsBind() then bindEvents(self,now) end
         local position=state.enabled and self:Position() or nil
         if state.enabled or self.alarmOn then ctx.alarm.position(position) end
         local active=state.enabled and not state.cooldown and bridge:Alive(ctx.player)
@@ -6104,7 +6135,10 @@ local KIT_ESP_MAP = {
 	beekeeper = {
 		DisplayName = "Beekeeper Beatrix",
 		Tags = {
-			{ Tag = "bee", Label = "Bee", Icon = "bee" },
+			{ Tag = "bee", Label = "Bee", Icon = "bee", Filter = function(obj)
+                local id=tonumber(obj:GetAttribute("BeeId"))
+                return id~=nil and id>=0
+            end },
 			{ Tag = "beehive", Label = "Beehive", Icon = "beehive" },
 		},
 	},
@@ -6251,13 +6285,14 @@ return function(ctx)
             meta={KitId=id,Tag=info.Tag,Label=info.Label,Icon=variants[obj.Name] or info.Icon}}
         records[obj]=r
         local function sync()
-            local part=obj:IsDescendantOf(world) and bridge:Part(obj) or nil
+            local part=(not info.Filter or info.Filter(obj)) and obj:IsDescendantOf(world) and bridge:Part(obj) or nil
             if part==r.part then return end
             if r.gui and part then r.gui.Adornee=part;r.part=part;return end
             if r.gui then recycle(r.gui);r.gui=nil end
             r.part=part
             if part then r.gui=draw(part,r.meta) end
         end
+        if info.Tag=="bee" then scope:Connect(obj:GetAttributeChangedSignal("BeeId"),sync) end
         scope:Connect(obj.AncestryChanged,sync)
         if obj:IsA("Model") then
             scope:Connect(obj:GetPropertyChangedSignal("PrimaryPart"),sync)
@@ -6317,6 +6352,7 @@ return function(ctx)
     local function clear()
         if resources then resources:Close();resources=nil end
         for obj,r in pairs(records) do if not r.sources.desert_pot then remove(obj) end end
+        for _,gui in ipairs(pool) do gui:Destroy() end;table.clear(pool)
         signature=nil
         active={}
     end
@@ -6386,7 +6422,6 @@ return function(ctx)
         lastNotice=nil
         if unsubscribe then unsubscribe();unsubscribe=nil end
         clear()
-        for _,gui in ipairs(pool) do gui:Destroy() end;table.clear(pool)
     end
     return feature
 end
@@ -13457,7 +13492,7 @@ local function createVisualWindow()
         local c = Instance.new("Frame", s); c.Name="BedAlarmContainer"; c.Size=UDim2.new(1,0,0,32); c.BackgroundTransparency=1; c.ClipsDescendants=true
         local top = Instance.new("Frame", c); top.Size=UDim2.new(1,0,0,32); top.BackgroundTransparency=1
         
-        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,-36,1,0); main.Text="Alerts"; main.Font=Enum.Font.Gotham; main.TextSize=14; main.AutoButtonColor=false
+        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,-36,1,0); main.Text="Alerts / Pearl Tracker"; main.Font=Enum.Font.Gotham; main.TextSize=14; main.AutoButtonColor=false
         main.BackgroundTransparency = 0.6
         Instance.new("UICorner",main).CornerRadius=UDim.new(0,12)
         
