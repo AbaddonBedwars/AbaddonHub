@@ -1310,7 +1310,7 @@ return function(ctx, factories)
     end
     host.controls.shortcut=function(key)
         local uma=host.features.UmaCorrector
-        if key==uma.settings.umaBind then
+        if key==uma.settings.umaBind and ctx.kits:HasLocalKit("spirit_summoner") then
             host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
         end
     end
@@ -6627,6 +6627,18 @@ return function(ctx)
     local function ownValue(state)
         return state and state.Bedwars and state.Bedwars.kit
     end
+    -- A shortcut can be pressed before the first subscriber or a deferred kit refresh.
+    function reg:HasLocalKit(id)
+        local own={}
+        if not parse(ctx.player:GetAttribute("PlayingAsKits"),own) then
+            local store=ctx.bridge:KitStore()
+            if store then
+                local ok,state=pcall(store.getState,store)
+                if ok then parse(ownValue(state),own) end
+            end
+        end
+        return own[id]==true
+    end
     local function disconnect()
         local c=reg.storeConnection
         if c then (c.Disconnect or c.disconnect)(c) end
@@ -9690,8 +9702,11 @@ return function(ctx)
     end
     -- An explicit contradictory or unrecognised projectile always vetoes the item match.
     local function route(h,tool)
-        local projectile=nameOf(h.projectileType)
-        if h.projectileType and not projectile then return end
+        -- Native beam previews omit the tool. ProjectileHandler stores its meta key in projectile.
+        local native=type(h.projectile)=="string" and h.projectile or nil
+        local declared=nameOf(h.projectileType)
+        if h.projectileType and not declared or native and declared and native~=declared then return end
+        local projectile=declared or native
         local item=nameOf(tool or h.tool)
         local hand=nameOf(h.handItem)
         local kind=kinds[projectile or item or hand or h.itemType]
@@ -9699,11 +9714,16 @@ return function(ctx)
             or hand and kinds[hand]~=kind or h.itemType and kinds[h.itemType]~=kind then return end
         return kind
     end
-    function aim:Origin(tool,h)
+    function aim:Origin(tool,h,launchPosition)
         local pc=self.pc
-        if not pc or type(pc.getLaunchPosition)~="function" then return end
-        local ok,pos=pcall(pc.getLaunchPosition,pc,tool)
-        if not ok or typeof(pos)~="Vector3" then return end
+        local pos=launchPosition
+        if pos==nil then
+            if not pc or type(pc.getLaunchPosition)~="function" then return end
+            local ok,value=pcall(pc.getLaunchPosition,pc,tool)
+            if not ok then return end
+            pos=value
+        end
+        if typeof(pos)~="Vector3" then return end
         local offset=h and (h.fromPositionOffset or h.projectileSource and h.projectileSource.fromPositionOffset)
         if typeof(offset)=="Vector3" then pos=pos+offset end
         return pos
@@ -9749,11 +9769,11 @@ return function(ctx)
         end
         return nil
     end
-    local function pick(handler,prediction,tool)
+    local function pick(handler,prediction,tool,launchPosition)
         if type(handler)~="table" or table.isfrozen(handler) then return end
         local provider=aim.providers[route(handler,tool)]
         if not provider then return end
-        local origin=aim:Origin(tool,handler)
+        local origin=aim:Origin(tool,handler,typeof(launchPosition)=="Vector3" and launchPosition or nil)
         if origin then return provider:LaunchTarget(origin,handler,prediction,tool) end
     end
     function aim:Detach()
@@ -9771,7 +9791,7 @@ return function(ctx)
         local original=pc and pc.calculateImportantLaunchValues
         if type(original)~="function" or type(pc)~="table" or table.isfrozen(pc) then return end
         local function wrapper(controller,handler,prediction,tool,...)
-            local ok,target=pcall(pick,handler,prediction,tool)
+            local ok,target=pcall(pick,handler,prediction,tool,...)
             if not ok or typeof(target)~="Vector3" then
                 return original(controller,handler,prediction,tool,...)
             end
@@ -10528,7 +10548,9 @@ return function(ctx)
             local shot=cache.shot
             if not shot then return end
             if shot.drop.Parent and not shot.drop:GetAttribute("SpiritTargetted") and cs:HasTag(shot.drop,"ItemDrop") then
-                return shot.target,shot
+                -- Reuse the selected impact candidate, but follow the live beam origin.
+                local unit,t=aim:Solve(origin,shot.point,v,g,shot.high)
+                if unit and t<=lifetime then return origin+unit*50,shot end
             end
         end
         local ignore={ctx.player.Character}
