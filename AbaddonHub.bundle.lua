@@ -503,6 +503,12 @@ return {
     cropWidget={type="boolean",default=true},
     cropTimer={type="boolean",default=true},
     cropEnabled={type="boolean",default=false},
+    taliyah={type="boolean",default=false},
+    taliyahWidget={type="boolean",default=true},
+    taliyahCounter={type="boolean",default=true},
+    taliyahAuto={type="boolean",default=false},
+    taliyahReach={type="number",min=6,max=9,step=.5,default=9},
+    taliyahDelay={type="number",min=.05,max=2,step=.05,default=.2},
     cropAuto={type="boolean",default=false},
     cropReach={type="number",min=6,max=9,step=.5,default=9},
     cropDelay={type="number",min=.05,max=2,step=.05,default=.2},
@@ -1308,7 +1314,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -3826,10 +3832,14 @@ end
 -- The same model can survive several harvests. Its stage parts may not.
 return function(ctx)
     local order={"pumpkin","melon","carrot"}
+    local slots={"pumpkin","melon","carrot","egg","chicken"}
     local secondStage={pumpkin=15,melon=50,carrot=40}
     local seeds={pumpkin="rbxassetid://76755606247993",melon="rbxassetid://130798688328433",carrot="rbxassetid://104713238051964"}
+    -- Counter-only entries owned by TaliyahHelper: the inventory egg and the shop's chicken.
+    local eggItems={egg="chicken_egg",chicken="chicken_shop_item"}
+    local eggIcons={egg="rbxassetid://75744349771872",chicken="rbxassetid://87935013539908"}
     local counts={pumpkin=0,melon=0,carrot=0}
-    local sample={pumpkin=2,melon=4,carrot=6}
+    local sample={pumpkin=2,melon=4,carrot=6,egg=3,chicken=5}
     local helper={category="Autokit",eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
             {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"},{"cropLossAlert","Crop loss alerts"},
@@ -3843,21 +3853,27 @@ return function(ctx)
         frame.Position=(ctx.widgetPosition and ctx.widgetPosition(frame.Name)) or UDim2.new(.5,-108,.75,0)
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10)
         helper.window=frame;helper.counterScope=scope;helper.slots={}
-        for _,key in ipairs(order) do
+        for _,key in ipairs(slots) do
             local icon=Instance.new("ImageLabel",frame)
-            icon.Name=key.."_seeds";icon.BackgroundTransparency=1;icon.ZIndex=3
+            icon.Name=eggItems[key] or key.."_seeds";icon.BackgroundTransparency=1;icon.ZIndex=3
             icon.Size=UDim2.new(0,30,0,30);icon.ScaleType=Enum.ScaleType.Fit
             local image=ctx.bridge:ItemImage(icon.Name)
-            icon.Image=image and image~="" and image or seeds[key]
+            icon.Image=image and image~="" and image or seeds[key] or eggIcons[key]
             local label=ctx.host:Text(icon,"Count","",UDim2.new(0,38,1,0),UDim2.new(1,0,0,0),16)
             label.ZIndex=4
             helper.slots[key]={icon=icon,label=label}
         end
         frame.Parent=ctx.gui
     end
+    function helper:SetEggs(values)
+        if not values and not self.eggs then return end
+        self.eggs=values
+        self:RenderCounter()
+    end
     function helper:RenderCounter(theme)
         local editing=ctx.runtime.widgetEditing==true
-        if not editing and not (self.watch and self.settings.cropEnabled and self.settings.cropWidget and kits.ownKits.farmer_cletus) then
+        local farming=self.watch and self.settings.cropEnabled and self.settings.cropWidget and kits.ownKits.farmer_cletus
+        if not editing and not farming and not self.eggs then
             if self.counterScope then
                 self.counterScope:Close()
                 self.window=nil;self.slots=nil;self.counterScope=nil
@@ -3867,9 +3883,13 @@ return function(ctx)
         end
         if editing and self.preview and not theme then return end
         self.preview=editing
-        local values=editing and sample or counts
+        local function amount(key)
+            if editing then return sample[key] end
+            if eggItems[key] then return self.eggs and self.eggs[key] or 0 end
+            return farming and counts[key] or 0
+        end
         local visible=0
-        for _,key in ipairs(order) do if values[key]>0 then visible+=1 end end
+        for _,key in ipairs(slots) do if amount(key)>0 then visible+=1 end end
         if visible==0 and not self.window then return end
         if not self.window then createCounter();theme=true end
         local frame=self.window
@@ -3884,8 +3904,8 @@ return function(ctx)
             return
         end
         local x=6
-        for _,key in ipairs(order) do
-            local slot,n=self.slots[key],values[key]
+        for _,key in ipairs(slots) do
+            local slot,n=self.slots[key],amount(key)
             if slot.icon.Visible~=(n>0) then slot.icon.Visible=n>0 end
             if n>0 then
                 if slot.value~=n then slot.value=n;slot.label.Text=tostring(n) end
@@ -3915,11 +3935,11 @@ return function(ctx)
     end
     -- The game's own prompt handler plays the punch and harvest sound, then calls the server.
     -- Its prompts exist only on crops this player may harvest. The server refuses beyond about 9 studs.
-    local function harvest(now)
+    local function harvest(records,reach,now)
         local root=ctx.bridge:Alive(ctx.player)
         if not root then return end
-        local best,prompt,nearest=nil,nil,helper.settings.cropReach
-        for obj,r in pairs(helper.records) do
+        local best,prompt,nearest=nil,nil,reach
+        for obj,r in pairs(records) do
             if r.harvestable and r.pos and now>=(r.retry or 0) then
                 local distance=(r.pos-root.Position).Magnitude
                 if distance<=nearest then
@@ -3933,22 +3953,28 @@ return function(ctx)
         helper.firePrompt(prompt)
         return true
     end
+    -- Shared with TaliyahHelper. limits() returns the current range and delay.
+    function helper:StartHarvest(records,limits)
+        self.firePrompt=ctx.firePrompt or fireproximityprompt
+        if type(self.firePrompt)~="function" then
+            if not self.warned then self.warned=true;ctx.notify("Auto harvest","Requires fireproximityprompt") end
+            return
+        end
+        local scope=ctx.host:Scope()
+        local ready=0
+        -- Clock time, not frame time: a long frame must not shorten the pause.
+        scope:Connect(ctx.RunService.Heartbeat,function()
+            local now=clock()
+            if now<ready then return end
+            local reach,delay=limits()
+            ready=now+(harvest(records,reach,now) and delay or .1)
+        end)
+        return scope
+    end
     function helper:SyncAuto()
         local on=self.watch and self.settings.cropAuto
         if on and not self.auto then
-            self.firePrompt=ctx.firePrompt or fireproximityprompt
-            if type(self.firePrompt)~="function" then
-                if not self.warned then self.warned=true;ctx.notify("Farmer Helper","Auto harvest needs fireproximityprompt") end
-                return
-            end
-            self.auto=ctx.host:Scope()
-            local ready=0
-            -- Clock time, not frame time: a long frame must not shorten the pause.
-            self.auto:Connect(ctx.RunService.Heartbeat,function()
-                local now=clock()
-                if now<ready then return end
-                ready=now+(harvest(now) and self.settings.cropDelay or .1)
-            end)
+            self.auto=self:StartHarvest(self.records,function() return self.settings.cropReach,self.settings.cropDelay end)
         elseif not on and self.auto then
             self.auto:Close();self.auto=nil
         end
@@ -4116,6 +4142,111 @@ return function(ctx)
         if self.unsubscribe then self.unsubscribe();self.unsubscribe=nil end
         self:Unwatch()
         if self.scope then self.scope:Close();self.scope=nil end
+    end
+    return helper
+end
+    end)()
+    factories.TaliyahHelper = (function()
+-- Own eggs and hatched chickens. The counter window and the harvest loop belong to CropESP.
+return function(ctx)
+    local EGG="chicken_egg_block"
+    local helper={category="Autokit",eventDriven=true,title="Taliyah Helper",enabledKey="taliyah",records={},
+        options={{"taliyah","Enabled"},{"taliyahWidget","Price predictor widget"},{"taliyahCounter","Egg / chicken counter"},
+            {"taliyahAuto","Auto collect eggs"},{"taliyahReach","Collect range (studs)"},{"taliyahDelay","Collect delay (s)"}}}
+    local kits,cs=ctx.kits,ctx.CollectionService
+    local counts={egg=0,chicken=0}
+    local function crops() return ctx.host.features.CropESP end
+    local function render()
+        if helper.batch then return end
+        crops():SetEggs(helper.watch and helper.settings.taliyahCounter and counts or nil)
+    end
+    local function countAs(r,key)
+        if r.counted==key then return end
+        if r.counted then counts[r.counted]-=1 end
+        r.counted=key
+        if key then counts[key]+=1 end
+        render()
+    end
+    function helper:Refresh(obj,r)
+        if self.records[obj]~=r then return end
+        local part=obj:IsDescendantOf(ctx.workspace) and ctx.bridge:Part(obj)
+        r.pos=part and part.Position or nil
+        local own=r.pos and tonumber(obj:GetAttribute("PlacedByUserId"))==ctx.player.UserId
+        local stage=obj:GetAttribute("CropStage")
+        -- Eggs have four stages. Stage three is ripe for crops but not for eggs.
+        local hatched=cs:HasTag(obj,"HarvestableCrop") or type(stage)=="number" and stage>=4
+        r.harvestable=own and hatched
+        countAs(r,own and (hatched and "chicken" or "egg") or nil)
+    end
+    function helper:Add(obj)
+        if self.records[obj] then return end
+        local scope=ctx.host:Scope()
+        local r={scope=scope}
+        self.records[obj]=r
+        r.changed=function() self:Refresh(obj,r) end
+        for _,key in ipairs({"CropStage","PlacedByUserId"}) do
+            scope:Connect(obj:GetAttributeChangedSignal(key),r.changed)
+        end
+        scope:Connect(obj.AncestryChanged,r.changed)
+        r.changed()
+    end
+    function helper:Remove(obj)
+        local r=self.records[obj]
+        if not r then return end
+        self.records[obj]=nil
+        countAs(r,nil)
+        r.scope:Close()
+    end
+    function helper:Sync()
+        local on=self.watch and self.settings.taliyahAuto
+        if on and not self.auto then
+            self.auto=crops():StartHarvest(self.records,function() return self.settings.taliyahReach,self.settings.taliyahDelay end)
+        elseif not on and self.auto then
+            self.auto:Close();self.auto=nil
+        end
+        local widget=self.scope~=nil and self.settings.taliyahWidget
+        if ctx.taliyahWidget and widget~=self.widget then self.widget=widget;ctx.taliyahWidget(widget) end
+        render()
+    end
+    function helper:VisibleSetting(key)
+        return (key~="taliyahReach" and key~="taliyahDelay") or self.settings.taliyahAuto
+    end
+    function helper:Changed() self:Sync() end
+    function helper:Unwatch()
+        self.batch=true
+        local watch=self.watch;self.watch=nil
+        if watch then watch:Close() end
+        for obj in pairs(self.records) do self:Remove(obj) end
+        self.batch=nil
+    end
+    function helper:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope()
+        local function accepts(obj) return obj.Name==EGG end
+        local function changed(obj)
+            local r=self.records[obj]
+            if r then r.changed() end
+        end
+        self.unsubscribe=kits:OnChanged(self,function()
+            if not kits.ownKits.taliyah then
+                if self.watch then self:Unwatch();self:Sync() end
+                return
+            end
+            if self.watch then return end
+            self.watch=ctx.host:Scope()
+            self.batch=true
+            kits:Watch(self.watch,"Crop",2,accepts,function(obj) self:Add(obj) end,function(obj) self:Remove(obj) end,true)
+            kits:Watch(self.watch,"HarvestableCrop",2,accepts,changed,changed,true)
+            self.batch=nil
+            self:Sync()
+        end)
+        self:Sync()
+    end
+    function helper:Stop()
+        if self.unsubscribe then self.unsubscribe();self.unsubscribe=nil end
+        self:Unwatch()
+        if self.scope then self.scope:Close();self.scope=nil end
+        self:Sync()
     end
     return helper
 end
@@ -6333,7 +6464,7 @@ local KIT_ESP_MAP = {
 	taliyah = {
 		DisplayName = "Taliyah",
 		Tags = {
-			{ Tag = "HarvestableCrop", FilterName = "chicken_egg_block", Label = "Taliyah Egg", Icon = "chicken_egg_block" },
+			{ Tag = "HarvestableCrop", FilterName = "chicken_egg_block", Label = "Taliyah Egg", Icon = "chicken_egg" },
 		},
 	},
 }
@@ -12183,7 +12314,6 @@ local function updateAllVisuals()
         {"strategicEsp", function() return isStrategicEspEnabled end},
         {"targetScanner",function() return isTargetScannerEnabled end},
         {"fisher",       function() return isFisherEnabled end},
-        {"taliyah",      function() return isTaliyahEnabled end},
         {"primeMode",    function() return isPrimeModeEnabled end},
         {"crosshairHp",  function() return isCrosshairHpEnabled end},
         {"espEnabled",   function() return isPlayerEspEnabled end},
@@ -13380,32 +13510,6 @@ local function createAutokitWindow()
     end
     
     createSectionFisher()
-
-    -- Taliyah Predictor toggle inside Autokit window
-    local taliyahBtn = Instance.new("TextButton", s)
-    taliyahBtn.Size = UDim2.new(1, 0, 0, 32)
-    taliyahBtn.Font = Enum.Font.Gotham
-    taliyahBtn.TextSize = 14
-    taliyahBtn.AutoButtonColor = false
-    taliyahBtn.BorderSizePixel = 0
-    Instance.new("UICorner", taliyahBtn).CornerRadius = UDim.new(0, 12)
-    taliyahBtn.Text = "Taliyah Predictor"
-    local function updTaliyahBtn()
-        taliyahBtn.BackgroundColor3 = isTaliyahEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
-        taliyahBtn.BackgroundTransparency = isTaliyahEnabled and 0.3 or 0.6
-        taliyahBtn.TextColor3 = isTaliyahEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
-        activeButtonStates[taliyahBtn] = isTaliyahEnabled
-    end
-    activeButtonStates[taliyahBtn] = isTaliyahEnabled
-    updTaliyahBtn()
-    buttonSyncFns["taliyah"] = function(st)
-        isTaliyahEnabled = st  -- visual only; _hubSetState calls toggleTaliyah
-        updTaliyahBtn()
-    end
-    runtime:Connect(taliyahBtn.MouseButton1Click, function()
-        toggleTaliyah(not isTaliyahEnabled)
-        updTaliyahBtn()
-    end)
 
     -- AutoVoidDrop section
     local vdSec = Instance.new("Frame", s)
@@ -15748,8 +15852,7 @@ pcall(function()
             voidDrop       = isVoidDropEnabled,
             voidDropDelay  = voidDropDelay,
             voidDropOwlCheck = voidDropOwlCheck,
-            -- Taliyah Predictor
-            taliyah     = isTaliyahEnabled,
+            -- Taliyah Predictor. The helper itself is saved by FeatureHost.
             taliyahWave = taliyahWave,
             taliyahBase = taliyahBasePriceIdx,
             taliyahMax  = taliyahMaxIdx,
@@ -15907,7 +16010,7 @@ pcall(function()
                 if d.taliyahWave then taliyahWave         = d.taliyahWave end
                 if d.taliyahBase then taliyahBasePriceIdx = d.taliyahBase end
                 if d.taliyahMax  then taliyahMaxIdx       = d.taliyahMax  end
-                if d.taliyah~=nil then toggleTaliyah(d.taliyah) end
+                if taliyahGui and not runtime.widgetEditing then taliyahRefreshRows() end
             end
 
             -- ── Toggles з активацією ─────────────────────────────────────
@@ -16031,7 +16134,6 @@ pcall(function()
                 abaddonHud   = isAbaddonHudEnabled,
                 espEnabled   = isPlayerEspEnabled,
                 espHp        = isEspHpEnabled,
-                taliyah      = isTaliyahEnabled,
                 primeMode    = isPrimeModeEnabled,
                 crosshairHp  = isCrosshairHpEnabled,
                 bedAlarm     = isBedAlarmEnabled,
@@ -16325,6 +16427,7 @@ do
         visualList=visualWin:FindFirstChild("List"),makeDraggable=makeDraggable,applyLayoutPos=applyLayoutPos,
         camera=function() return workspace.CurrentCamera end,
         menuOpen=function() return isMenuOpen end,
+        taliyahWidget=function(on) toggleTaliyah(on) end,
         fishInput=function(held)
             local camera=workspace.CurrentCamera
             local size=camera and camera.ViewportSize
