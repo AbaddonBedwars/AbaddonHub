@@ -503,6 +503,9 @@ return {
     cropWidget={type="boolean",default=true},
     cropTimer={type="boolean",default=true},
     cropEnabled={type="boolean",default=false},
+    cropAuto={type="boolean",default=false},
+    cropReach={type="number",min=6,max=9,step=.5,default=9},
+    cropDelay={type="number",min=.05,max=2,step=.05,default=.2},
     itemEnabled={type="boolean",default=false},
     itemPots={type="boolean",default=false},itemTraps={type="boolean",default=false},
     itemMaxDistance={type="number",min=32,max=500,step=1,default=180},
@@ -2447,7 +2450,7 @@ return function(ctx)
     local function point(origin,v,g,t)
         return origin+v*t+Vector3.new(0,-.5*g*t*t,0)
     end
-    function feature:Landing(origin,v,g,lifetime,shooter,projectile)
+    function feature:Landing(origin,v,g,lifetime,shooter,projectile,path)
         if not params then
             params=RaycastParams.new()
             params.RespectCanCollide=true;params.FilterType=Enum.RaycastFilterType.Exclude
@@ -2462,6 +2465,7 @@ return function(ctx)
             local finish=point(origin,v,g,t)
             local delta=finish-previous
             local hit=ctx.workspace:Raycast(previous,delta,params)
+            if path and (hit or step%4==0) then table.insert(path,hit and hit.Position or finish) end
             if hit then
                 local fraction=math.clamp((hit.Position-previous).Magnitude/math.max(delta.Magnitude,1e-8),0,1)
                 return hit.Position,start+(t-start)*fraction
@@ -2470,12 +2474,33 @@ return function(ctx)
         end
     end
     local tracks=feature.pearls
+    -- One static arc per throw, coloured by the thrower's team and removed with the track.
+    local function drawArc(r,path)
+        local shooter=r.shooter
+        local team=shooter and shooter.Team and shooter.Team.TeamColor or shooter and shooter.TeamColor
+        local color=team and team.Color or ctx.style().accent
+        r.arc={}
+        for index=2,#path do
+            local a,b=path[index-1],path[index]
+            local distance=(b-a).Magnitude
+            if distance>.001 then
+                local part=Instance.new("Part");part.Name="PearlArc"
+                part.Anchored=true;part.CanCollide=false;part.CanTouch=false;part.CanQuery=false;part.CastShadow=false
+                part.Material=Enum.Material.Neon;part.Color=color;part.Transparency=.35
+                part.Size=Vector3.new(.15,.15,distance)
+                part.CFrame=CFrame.lookAt((a+b)*.5,b)
+                part.Parent=ctx.workspace
+                table.insert(r.arc,part)
+            end
+        end
+    end
     local function closeNotice(r)
         if r.notice then r.notice(nil);r.notice=nil end
     end
     local function remove(index)
         local r=table.remove(tracks,index)
         if r.scope then r.scope:Close() end
+        for _,part in ipairs(r.arc) do part:Destroy() end
         if ctx.overlay then ctx.overlay:Drop(r);ctx.overlay:Drop(r.marker) end
         closeNotice(r)
         if #tracks==0 then
@@ -2534,13 +2559,15 @@ return function(ctx)
         if type(event)~="table" or event.cancelled or event.ServerProjectile or not pearlTypes[event.projectileType] then return end
         if typeof(event.origin)~="Vector3" or typeof(event.launchVelocity)~="Vector3" then return end
         local obj=typeof(event.projectile)=="Instance" and event.projectile or nil
-        if obj and (obj:IsA("Accessory") or obj:GetAttribute("ServerProjectile")==true) then return end
+        if obj and obj:IsA("Accessory") then return end
         for _,r in ipairs(tracks) do
             if (obj and obj==r.obj) or (event.projectileId and event.projectileId==r.id) then return end
         end
         local now=os.clock()
         local state,s=ctx.alarm.state(),self.settings
         local shooter=bridge:Player(event.shooter)
+        -- Other players' pearls are always server-made models. Only our own server copy is a duplicate.
+        if obj and obj:GetAttribute("ServerProjectile")==true and shooter==ctx.player then return end
         local playerRoot=state.enabled and not state.cooldown and (s.bedAlarmPearls or s.bedAlarmPlayerPearl)
             and shooter~=ctx.player and bridge:Enemy(shooter) and bridge:Alive(ctx.player)
         if not s.pearlTrackerEnabled and not playerRoot then return end
@@ -2548,7 +2575,8 @@ return function(ctx)
         local meta=type(metadata)=="table" and metadata[event.projectileType]
         local g=type(meta)=="table" and tonumber(meta.gravitationalAcceleration) or 70
         local life=math.clamp(type(meta)=="table" and tonumber(meta.lifetimeSec) or 5,.05,5)
-        local landing,duration=self:Landing(event.origin,event.launchVelocity,g,life,shooter,obj)
+        local path={event.origin}
+        local landing,duration=self:Landing(event.origin,event.launchVelocity,g,life,shooter,obj,path)
         local bed=playerRoot and s.bedAlarmPearls and landing and self:Position()
         local nearBed=bed and (landing-bed).Magnitude<=state.range
         local personal=playerRoot and s.bedAlarmPlayerPearl and landing and (landing-playerRoot.Position).Magnitude<=14
@@ -2560,6 +2588,7 @@ return function(ctx)
         local evicted=#tracks>=16 and tracks[1].kind
         if #tracks>=16 then remove(1) end
         table.insert(tracks,r)
+        drawArc(r,path)
         if obj then
             r.scope=ctx.host:Scope()
             r.scope:Connect(obj.Destroying,function() self:Impact(obj) end)
@@ -3803,8 +3832,10 @@ return function(ctx)
     local sample={pumpkin=2,melon=4,carrot=6}
     local helper={category="Autokit",eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
-            {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"},{"cropLossAlert","Crop loss alerts"}}}
+            {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"},{"cropLossAlert","Crop loss alerts"},
+            {"cropAuto","Auto harvest"},{"cropReach","Harvest range (studs)"},{"cropDelay","Harvest delay (s)"}}}
     local kits,cs=ctx.kits,ctx.CollectionService
+    local function clock() return ctx.cropClock and ctx.cropClock() or os.clock() end
     local function createCounter()
         local scope=ctx.host:Scope()
         local frame=scope:Own(Instance.new("Frame"))
@@ -3882,8 +3913,52 @@ return function(ctx)
         end
         table.clear(losses)
     end
+    -- The game's own prompt handler plays the punch and harvest sound, then calls the server.
+    -- Its prompts exist only on crops this player may harvest. The server refuses beyond about 9 studs.
+    local function harvest(now)
+        local root=ctx.bridge:Alive(ctx.player)
+        if not root then return end
+        local best,prompt,nearest=nil,nil,helper.settings.cropReach
+        for obj,r in pairs(helper.records) do
+            if r.harvestable and r.pos and now>=(r.retry or 0) then
+                local distance=(r.pos-root.Position).Magnitude
+                if distance<=nearest then
+                    local found=obj:FindFirstChildOfClass("ProximityPrompt")
+                    if found and found.Enabled~=false then best,prompt,nearest=r,found,distance end
+                end
+            end
+        end
+        if not best then return end
+        best.retry=now+1;best.harvestedAt=now
+        helper.firePrompt(prompt)
+        return true
+    end
+    function helper:SyncAuto()
+        local on=self.watch and self.settings.cropAuto
+        if on and not self.auto then
+            self.firePrompt=ctx.firePrompt or fireproximityprompt
+            if type(self.firePrompt)~="function" then
+                if not self.warned then self.warned=true;ctx.notify("Farmer Helper","Auto harvest needs fireproximityprompt") end
+                return
+            end
+            self.auto=ctx.host:Scope()
+            local ready=0
+            -- Clock time, not frame time: a long frame must not shorten the pause.
+            self.auto:Connect(ctx.RunService.Heartbeat,function()
+                local now=clock()
+                if now<ready then return end
+                ready=now+(harvest(now) and self.settings.cropDelay or .1)
+            end)
+        elseif not on and self.auto then
+            self.auto:Close();self.auto=nil
+        end
+    end
+    function helper:VisibleSetting(key)
+        return (key~="cropReach" and key~="cropDelay") or self.settings.cropAuto
+    end
     function helper:Changed()
         if not self.settings.cropLossAlert then cancelLosses() end
+        self:SyncAuto()
     end
     local function flushLosses()
         helper.lossTask=nil
@@ -3899,6 +3974,7 @@ return function(ctx)
     end
     local function queueLoss(r)
         if not helper.watch or not helper.settings.cropLossAlert or not r.cell or r.ownerId~=ctx.player.UserId or not seeds[r.name] then return end
+        if r.harvestedAt and clock()-r.harvestedAt<3 then return end
         losses[r.cell]=r.name
         if not helper.lossTask then helper.lossTask=ctx.runtime:Delay(.5,flushLosses) end
     end
@@ -3945,6 +4021,7 @@ return function(ctx)
         local own=r.ownerId==ctx.player.UserId
         countAs(r,planted and own and r.name or nil)
         local included=planted and (not s.cropOwn or own)
+        r.harvestable=included and ready
         r.nextGrowthTime=not ready and obj:GetAttribute("CropNextGrowthTime") or nil
         local timed=s.cropTimer and type(r.nextGrowthTime)=="number" and math.abs(r.nextGrowthTime)<math.huge
         r.seconds=nil
@@ -4008,6 +4085,7 @@ return function(ctx)
     function helper:Unwatch()
         self.batch=true
         local watch=self.watch;self.watch=nil
+        self:SyncAuto()
         cancelLosses()
         if watch then watch:Close() end
         for obj in pairs(self.records) do self:Remove(obj) end
@@ -4031,6 +4109,7 @@ return function(ctx)
             kits:Watch(self.watch,"Crop",2,accepts,function(obj) self:Add(obj) end,function(obj) self:Remove(obj) end,true)
             kits:Watch(self.watch,"HarvestableCrop",2,accepts,changed,changed,true)
             self.batch=nil;self:RenderCounter()
+            self:SyncAuto()
         end)
     end
     function helper:Stop()
