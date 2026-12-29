@@ -508,6 +508,9 @@ return {
     taliyahCounter={type="boolean",default=true},
     taliyahAuto={type="boolean",default=false},
     taliyahReach={type="number",min=6,max=9,step=.5,default=9},
+    taliyahAim={type="boolean",default=false},
+    taliyahAimAngle={type="number",min=10,max=180,step=5,default=60},
+    taliyahVoid={type="boolean",default=true},
     taliyahDelay={type="number",min=.05,max=2,step=.05,default=.2},
     cropAuto={type="boolean",default=false},
     cropReach={type="number",min=6,max=9,step=.5,default=9},
@@ -1306,6 +1309,7 @@ return function(ctx, factories)
     end
     ctx.bridge=factories.BedwarsBridge(ctx)
     ctx.aim=factories.ProjectileAim(ctx)
+    ctx.chickenAim=factories.ChickenAim(ctx)
     if ctx.runtime.espGui then
         ctx.overlay=factories.SharedESP(ctx,ctx.runtime.espGui);ctx.runtime.overlay=ctx.overlay
     end
@@ -4152,7 +4156,8 @@ return function(ctx)
     local EGG="chicken_egg_block"
     local helper={category="Autokit",eventDriven=true,title="Taliyah Helper",enabledKey="taliyah",records={},
         options={{"taliyah","Enabled"},{"taliyahWidget","Price predictor widget"},{"taliyahCounter","Egg / chicken counter"},
-            {"taliyahAuto","Auto collect eggs"},{"taliyahReach","Collect range (studs)"},{"taliyahDelay","Collect delay (s)"}}}
+            {"taliyahAuto","Auto collect eggs"},{"taliyahReach","Collect range (studs)"},{"taliyahDelay","Collect delay (s)"},
+            {"taliyahAim","Aim chicken throws"},{"taliyahAimAngle","Aim angle (degrees)"},{"taliyahVoid","Block throws into the void"}}}
     local kits,cs=ctx.kits,ctx.CollectionService
     local counts={egg=0,chicken=0}
     local function crops() return ctx.host.features.CropESP end
@@ -4204,11 +4209,13 @@ return function(ctx)
         elseif not on and self.auto then
             self.auto:Close();self.auto=nil
         end
+        ctx.chickenAim:Sync(self.watch and self.settings or nil)
         local widget=self.scope~=nil and self.settings.taliyahWidget
         if ctx.taliyahWidget and widget~=self.widget then self.widget=widget;ctx.taliyahWidget(widget) end
         render()
     end
     function helper:VisibleSetting(key)
+        if key=="taliyahAimAngle" then return self.settings.taliyahAim end
         return (key~="taliyahReach" and key~="taliyahDelay") or self.settings.taliyahAuto
     end
     function helper:Changed() self:Sync() end
@@ -9918,7 +9925,8 @@ return function(ctx)
     local bridge,world=ctx.bridge,ctx.workspace
     local aim={providers={}}
     local kinds={fishing_rod="fish",fishing_rod_1="fish",fishing_rod_2="fish",fishing_rod_3="fish",
-        fisherman_bobber="fish",spirit_staff="uma",attack_spirit="uma",heal_spirit="uma"}
+        fisherman_bobber="fish",spirit_staff="uma",attack_spirit="uma",heal_spirit="uma",
+        chicken_deploy="chicken",deploy_chicken="chicken"}
     local function nameOf(item)
         if type(item)=="string" then return item end
         if typeof(item)=="Instance" then return item.Name end
@@ -10024,17 +10032,25 @@ return function(ctx)
         self:Detach()
         local original=pc and pc.calculateImportantLaunchValues
         if type(original)~="function" or type(pc)~="table" or table.isfrozen(pc) then return end
+        -- A provider may veto the computed launch. An error in its check also stops a real throw.
+        local function finish(handler,prediction,tool,value,...)
+            local provider=type(handler)=="table" and aim.providers[route(handler,tool)]
+            if not provider or not provider.Filter or value==nil then return value,... end
+            local ok,filtered=pcall(provider.Filter,provider,value,handler,prediction)
+            if ok then return filtered end
+            return prediction and value or nil
+        end
         local function wrapper(controller,handler,prediction,tool,...)
             local ok,target=pcall(pick,handler,prediction,tool,...)
             if not ok or typeof(target)~="Vector3" then
-                return original(controller,handler,prediction,tool,...)
+                return finish(handler,prediction,tool,original(controller,handler,prediction,tool,...))
             end
             local old,locked=rawget(handler,"targetPoint"),rawget(handler,"lockedAimPoint")
             rawset(handler,"targetPoint",target);rawset(handler,"lockedAimPoint",nil)
             local result=table.pack(pcall(original,controller,handler,prediction,tool,...))
             rawset(handler,"targetPoint",old);rawset(handler,"lockedAimPoint",locked)
             if not result[1] then error(result[2],0) end
-            return table.unpack(result,2,result.n)
+            return finish(handler,prediction,tool,table.unpack(result,2,result.n))
         end
         self.previous=rawget(pc,"calculateImportantLaunchValues")
         pc.calculateImportantLaunchValues=wrapper
@@ -10053,6 +10069,196 @@ return function(ctx)
         self:Detach()
     end
     return aim
+end
+    end)()
+    factories.ChickenAim = (function()
+-- Chicken throws for Taliyah Helper: direction to the enemy nearest the crosshair and a void check for every throw.
+return function(ctx)
+    local bridge,aim,cs,world=ctx.bridge,ctx.aim,ctx.CollectionService,ctx.workspace
+    local V=Vector3.new
+    local down=V(0,-1,0)
+    local chicken={settings={}}
+    local lifetime,drop=3,40
+    -- ProjectileUtil spawns the model beside the launch point, relative to its direction.
+    local function spawnPoint(origin,unit)
+        local flat=math.sqrt(unit.X*unit.X+unit.Z*unit.Z)
+        if flat<1e-4 then return origin end
+        local right=V(-unit.Z/flat,0,unit.X/flat)
+        local up=V(-unit.Y*unit.X/flat,flat,-unit.Y*unit.Z/flat)
+        return origin+right*.8-up*.6
+    end
+    -- Everything that can walk away is left out of the rays, so a miss is checked as well.
+    local function bodies()
+        local list,ignore={},{ctx.player.Character}
+        local camera=ctx.camera()
+        if camera then table.insert(ignore,camera) end
+        local blockers=world:FindFirstChild("Blockers")
+        if blockers then table.insert(ignore,blockers) end
+        for _,player in ipairs(ctx.Players:GetPlayers()) do
+            local root=bridge:Alive(player)
+            if player~=ctx.player then
+                if player.Character then table.insert(ignore,player.Character) end
+                if root then table.insert(list,{root=root,enemy=bridge:Enemy(player)}) end
+            end
+        end
+        local own=bridge:Team(ctx.player)
+        for _,tag in ipairs({"entity","Monster"}) do
+            for _,obj in ipairs(cs:GetTagged(tag)) do
+                if obj~=ctx.player.Character and not ctx.Players:GetPlayerFromCharacter(obj) then
+                    table.insert(ignore,obj)
+                    local root=obj:IsDescendantOf(world) and bridge:Part(obj)
+                    local health=tonumber(obj:GetAttribute("Health"))
+                    if root and (not health or health>0) then
+                        local team=obj:GetAttribute("Team")
+                        table.insert(list,{root=root,
+                            enemy=cs:HasTag(obj,"trainingRoomDummy") and team~=nil and tostring(team)~=own})
+                    end
+                end
+            end
+        end
+        local params=aim:Params()
+        params.FilterDescendantsInstances=ignore
+        return list,params
+    end
+    local function solid(hit)
+        local part=hit and hit.Instance
+        return hit~=nil and (not part or (part.Transparency or 0)<1 or cs:HasTag(part,"block"))
+    end
+    -- One missing side means an edge the chicken could slide over.
+    local function ground(point,params)
+        for _,side in ipairs({V(0,0,0),V(1,0,0),V(-1,0,0),V(0,0,1),V(0,0,-1)}) do
+            if not solid(world:Raycast(point+side+V(0,.5,0),down*drop,params)) then return false end
+        end
+        return true
+    end
+    function chicken:Landing(start,velocity,g,params,radius)
+        local hit=aim:Trace(start,velocity,g,lifetime,params,radius,.1)
+        if not solid(hit) then return end
+        -- Step off a wall before looking down, otherwise the rays start inside it.
+        local flat=hit.Normal and V(hit.Normal.X,0,hit.Normal.Z) or V(-velocity.X,0,-velocity.Z)
+        local away=flat.Magnitude>.3 and flat.Unit*1.6 or V(0,0,0)
+        return ground(hit.Position+away,params) and hit or nil
+    end
+    -- True only when the whole flight ends above land, whether or not it hits somebody on the way.
+    function chicken:Safe(origin,velocity,g,list,params)
+        if velocity.Magnitude<=0 or g<=0 then return false end
+        local unit=velocity.Unit
+        local start=spawnPoint(origin,unit)
+        -- The body and its centre line may meet different blocks at an edge. Both must end on land.
+        local hit=self:Landing(start,velocity,g,params,.6)
+        if not hit or not self:Landing(start,velocity,g,params,.05) then return false end
+        local reach=(hit.Position-start).Magnitude
+        for _,body in ipairs(list) do
+            local pos=body.root.Position
+            if (pos-start).Magnitude<=reach+4 and not ground(pos,params) then
+                for i=1,lifetime/.05 do
+                    local t=i*.05
+                    local point=start+velocity*t-V(0,.5*g*t*t,0)
+                    if (point-start).Magnitude>reach then break end
+                    if (point-pos).Magnitude<=5 then return false end
+                end
+            end
+        end
+        return true,hit,start
+    end
+    local function numbers(handler)
+        local all=bridge:Field("ProjectileMeta")
+        local meta=type(all)=="table" and all.deploy_chicken or {}
+        return (tonumber(meta.launchVelocity) or 60)*(tonumber(handler.velocityMultiplier) or 1),
+            (tonumber(meta.gravitationalAcceleration) or 50)*(tonumber(handler.gravityMultiplier) or 1)
+    end
+    local function solve(origin,body,v,g,high)
+        local pos=body.root.Position
+        local speed=body.root.AssemblyLinearVelocity
+        local lead=typeof(speed)=="Vector3" and V(speed.X,0,speed.Z) or V(0,0,0)
+        local start,point,unit,t=origin,pos,nil,nil
+        for _=1,4 do
+            unit,t=aim:Solve(start,point,v,g,high)
+            if not unit or t>lifetime then return end
+            start=spawnPoint(origin,unit)
+            point=pos+lead*t
+        end
+        return unit,point
+    end
+    function chicken:Shot(origin,body,v,g,list,params)
+        for _,high in ipairs({false,true}) do
+            local unit,point=solve(origin,body,v,g,high)
+            if unit and ground(point,params) then
+                local safe,hit,start=self:Safe(origin,unit*v,g,list,params)
+                if safe then
+                    local wanted=V(point.X-start.X,0,point.Z-start.Z).Magnitude
+                    local flown=V(hit.Position.X-start.X,0,hit.Position.Z-start.Z).Magnitude
+                    -- A wall in front of the target ends the flight early.
+                    if flown>=wanted-1.5 or (hit.Position-point).Magnitude<=4 then return unit end
+                end
+            end
+        end
+    end
+    function chicken:LaunchTarget(origin,handler,prediction)
+        if not self.settings.taliyahAim then return end
+        local camera=ctx.camera()
+        if not camera then return end
+        local v,g=numbers(handler)
+        if v<=0 or g<=0 then return end
+        local now=os.clock()
+        local cache=self.cache
+        if prediction and cache and now-cache.at<.05 and (cache.origin-origin).Magnitude<.05
+            and cache.v==v and cache.look==camera.CFrame.LookVector then
+            return cache.unit and origin+cache.unit*50
+        end
+        local list,params=bodies()
+        local eye,look=camera.CFrame.Position,camera.CFrame.LookVector
+        local limit=math.cos(math.rad(self.settings.taliyahAimAngle/2))
+        local targets={}
+        for _,body in ipairs(list) do
+            local away=body.root.Position-eye
+            if body.enemy and away.Magnitude>.1 then
+                body.dot=away.Unit:Dot(look)
+                if body.dot>=limit then table.insert(targets,body) end
+            end
+        end
+        table.sort(targets,function(a,b) return a.dot>b.dot end)
+        local unit
+        for index,body in ipairs(targets) do
+            if index>6 then break end
+            unit=self:Shot(origin,body,v,g,list,params)
+            if unit then break end
+        end
+        self.cache={at=now,origin=origin,look=look,v=v,unit=unit}
+        return unit and origin+unit*50
+    end
+    -- Runs after the game computed the launch, for aimed and manual throws alike.
+    function chicken:Filter(result,_,prediction)
+        if not self.settings.taliyahVoid or type(result)~="table" then return result end
+        local origin,velocity,g=result.positionFrom,result.initialVelocity,result.gravitationalAcceleration
+        local now=os.clock()
+        local old=self.checked
+        local safe
+        if prediction and old and now-old.at<.05 and (old.origin-origin).Magnitude<.05 and (old.velocity-velocity).Magnitude<.05 then
+            safe=old.safe
+        else
+            local list,params=bodies()
+            safe=self:Safe(origin,velocity,g,list,params)
+            self.checked={at=now,origin=origin,velocity=velocity,safe=safe}
+        end
+        if safe then return result end
+        if prediction then
+            -- Returning nil would switch the preview off for good. A zero-length one comes back by itself.
+            local hidden=table.clone(result);hidden.deltaT=.001
+            return hidden
+        end
+        if now-(self.noticeAt or -9)>1.5 then
+            self.noticeAt=now;ctx.notify("Taliyah Helper","Throw blocked: the chicken could fall into the void")
+        end
+    end
+    function chicken:Sync(settings)
+        self.cache,self.checked=nil,nil
+        if settings then self.settings=settings end
+        local on=settings and (settings.taliyahAim or settings.taliyahVoid)
+        if on and aim.providers.chicken~=self then aim:Subscribe("chicken",self)
+        elseif not on and aim.providers.chicken==self then aim:Subscribe("chicken",nil) end
+    end
+    return chicken
 end
     end)()
     factories.FishTarget = (function()
