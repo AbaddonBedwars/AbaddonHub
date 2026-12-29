@@ -517,7 +517,9 @@ return {
     cropDelay={type="number",min=.05,max=2,step=.05,default=.2},
     itemEnabled={type="boolean",default=false},
     itemPots={type="boolean",default=false},itemTraps={type="boolean",default=false},
-    itemMaxDistance={type="number",min=32,max=500,step=1,default=180},
+    itemMaxDistance={type="number",min=32,max=1500,step=1,default=600},
+    itemDistanceUpdated={type="boolean",default=false},
+    farLabels={type="boolean",default=true},
     itemTesla={type="boolean",default=true},itemYourTraps={type="boolean",default=true},
     espInfoName={type="boolean",default=true}, espInfoHand={type="boolean",default=true},
     espInfoArmor={type="boolean",default=true}, espInfoKit={type="boolean",default=true},
@@ -1246,6 +1248,7 @@ return function(ctx, factories)
     end
     function host:Collect(state)
         state.kitPotDefaultsUpdated=true
+        state.itemDistanceUpdated=true
         state.disableAnimations=ctx.runtime.disableAnimations==true
         for _,feature in pairs(self.features) do for key,value in pairs(feature.settings) do state[key]=self:Normalize(key,value) end end
     end
@@ -1254,6 +1257,11 @@ return function(ctx, factories)
         if state.kitPotDefaultsUpdated~=true and state.kitEsp~=nil and state.kitDesertPot==false then
             state=table.clone(state)
             state.kitDesertPot=true
+        end
+        -- Saves made under the old 180-stud default keep the same proportion of the new range.
+        if state.itemDistanceUpdated~=true and type(state.itemMaxDistance)=="number" then
+            state=table.clone(state)
+            state.itemMaxDistance=state.itemMaxDistance*10/3
         end
         if type(state.disableAnimations)=="boolean" then self:SetAnimationsDisabled(state.disableAnimations) end
         local changes,errors={},{}
@@ -1318,7 +1326,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector","FarLabels"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -1436,6 +1444,8 @@ return function(ctx, factories)
             end
         end)
     end
+    -- On by default, so it runs without waiting for a config.
+    host.features.FarLabels:Start()
     host:RefreshTheme()
     host.presence:Start()
     return host
@@ -2784,7 +2794,7 @@ return function(ctx)
     function feature:Create(chest,entry,part)
         entry.scope=ctx.host:Scope()
         local billboard=entry.scope:Own(Instance.new("BillboardGui",self.folder))
-        billboard.MaxDistance=180;billboard.Name="StorageESP";billboard.AlwaysOnTop=true;billboard.Adornee=part;billboard.Enabled=false
+        billboard.MaxDistance=600;billboard.Name="StorageESP";billboard.AlwaysOnTop=true;billboard.Adornee=part;billboard.Enabled=false
         billboard.StudsOffsetWorldSpace=Vector3.new(0,3,0);billboard.Size=UDim2.new(0,239,0,44)
         local container=Instance.new("Frame",billboard);container.Name="Container";container.Size=UDim2.new(1,0,1,0)
         container.BorderSizePixel=0;Instance.new("UICorner",container).CornerRadius=UDim.new(0,8)
@@ -3640,7 +3650,7 @@ return function(ctx,spec)
             self.records[object]={billboard=billboard,slot=slot,order=self.serial}
             return
         end
-        billboard.MaxDistance=spec.kind=="hive" and 4000 or 180
+        billboard.MaxDistance=spec.kind=="hive" and 4000 or 600
         local label=Instance.new("TextLabel")
         label.Name="WorldLabel";label:SetAttribute("ExplicitTextColor",true)
         label.Size=UDim2.new(1,0,1,0);label.BorderSizePixel=0;label.Font=Enum.Font.GothamBold
@@ -3791,7 +3801,7 @@ return function(ctx,spec)
                     widths[text]=math.min(width,600)
                 end
                 record.pos=position
-                ctx.overlay:Set(record,position+Vector3.new(0,1,0),bee and 4000 or 180,text,color,style.background,
+                ctx.overlay:Set(record,position+Vector3.new(0,1,0),bee and 4000 or 600,text,color,style.background,
                     bee and math.max(38,widths[text]) or widths[text],bee and 48 or 22,bee)
                 continue
             end
@@ -4010,7 +4020,7 @@ return function(ctx)
     end
     local offset=Vector3.new(0,1,0)
     local function draw(r)
-        ctx.overlay:Set(r,r.pos+offset,180,r.text,r.fg,r.bg,r.width,22)
+        ctx.overlay:Set(r,r.pos+offset,600,r.text,r.fg,r.bg,r.width,22)
     end
     local function tickCrop(r)
         local seconds=math.max(0,math.ceil(r.nextGrowthTime-ctx.workspace:GetServerTimeNow()))
@@ -5003,16 +5013,16 @@ return function(ctx)
             if not pos then continue end
             local dx,dy,dz=pos.X-origin.X,pos.Y-origin.Y,pos.Z-origin.Z
             r.distance=dx*dx+dy*dy+dz*dz
-            if r.distance>180*180 then continue end
+            if r.distance>600*600 then continue end
             local i=#nearest+1
             while i>1 and nearest[i-1].distance>r.distance do i-=1 end
-            if i<=16 then
+            if i<=48 then
                 table.insert(nearest,i,r)
-                if #nearest>16 then table.remove(nearest) end
+                if #nearest>48 then table.remove(nearest) end
             end
         end
         for _,r in ipairs(nearest) do selected[r]=true end
-        -- Release before acquiring so disjoint top-16 sets never need 32 boxes.
+        -- Release before acquiring so disjoint top-48 sets never need 96 boxes.
         for _,r in pairs(self.records) do
             if r.box and not selected[r] then release(r) end
         end
@@ -6501,7 +6511,7 @@ return function(ctx)
             end
         end
         local gui=Instance.new("BillboardGui")
-        gui.MaxDistance=180;gui:SetAttribute("ResourceToken",token)
+        gui.MaxDistance=600;gui:SetAttribute("ResourceToken",token)
         gui.Name="KitResource"
         gui.Adornee=part
         gui.Size=UDim2.new(0,32,0,32)
@@ -11027,6 +11037,68 @@ return function(ctx)
     return f
 end
     end)()
+    factories.FarLabels = (function()
+-- The game hides its own world labels (names, bed HP, shops, generators) at 90-150 studs.
+return function(ctx)
+    local factor,minimum=6,90
+    local feature={title="Far game labels",enabledKey="farLabels",options={{"farLabels","Enabled"}},records={}}
+    local records=feature.records
+    local function restore(gui)
+        local r=records[gui]
+        if not r then return end
+        records[gui]=nil
+        r.scope:Close()
+        if gui.MaxDistance==r.wide then gui.MaxDistance=r.base end
+    end
+    local function widen(gui)
+        local r=records[gui]
+        local value=gui.MaxDistance
+        if value==r.wide then return end
+        -- Short limits are deliberate proximity hints; infinite ones need nothing.
+        if value<minimum or value==math.huge then r.base,r.wide=nil,nil;return end
+        r.base,r.wide=value,value*factor
+        gui.MaxDistance=r.wide
+    end
+    local function inWorld(gui)
+        return gui:IsDescendantOf(ctx.workspace) or (feature.playerGui~=nil and gui.Parent==feature.playerGui)
+    end
+    local function track(gui)
+        if not feature.scope or records[gui] or not inWorld(gui) then return end
+        local value=gui.MaxDistance
+        if value<minimum or value==math.huge then return end
+        local r={scope=ctx.host:Scope()};records[gui]=r
+        r.scope:Connect(gui:GetPropertyChangedSignal("MaxDistance"),function() widen(gui) end)
+        r.scope:Connect(gui.AncestryChanged,function() if not inWorld(gui) then restore(gui) end end)
+        widen(gui)
+    end
+    function feature:Start()
+        if self.scope then return end
+        local scope=ctx.host:Scope();self.scope=scope
+        self.playerGui=ctx.player:FindFirstChild("PlayerGui")
+        local function added(object)
+            if object.ClassName~="BillboardGui" then return end
+            -- Some game labels receive their limit only after being parented.
+            ctx.runtime:Defer(function() if self.scope==scope then track(object) end end)
+        end
+        scope:Connect(ctx.workspace.DescendantAdded,added)
+        if self.playerGui then
+            scope:Connect(self.playerGui.ChildAdded,added)
+            for _,object in ipairs(self.playerGui:GetChildren()) do
+                if object.ClassName=="BillboardGui" then track(object) end
+            end
+        end
+        for _,object in ipairs(ctx.workspace:GetDescendants()) do
+            if object.ClassName=="BillboardGui" then track(object) end
+        end
+    end
+    function feature:Stop()
+        if self.scope then self.scope:Close();self.scope=nil end
+        for gui in pairs(records) do restore(gui) end
+        self.playerGui=nil
+    end
+    return feature
+end
+    end)()
     factories.Presence = (function()
 -- Match-local automatic badges. Only two opaque digests go into an outbound request.
 return function(ctx)
@@ -12118,7 +12190,7 @@ local function createStrategicAdornment(targetPart,color,customSize,customCFrame
                 local visible=false
                 if origin and strategicBlockEnabled[e.key]~=false then
                     local dx,dy,dz=origin.X-pos.X,origin.Y-pos.Y,origin.Z-pos.Z
-                    if dx*dx+dy*dy+dz*dz<=160*160 then
+                    if dx*dx+dy*dy+dz*dz<=600*600 then
                         local _,onScreen=cam:WorldToViewportPoint(pos)
                         visible=onScreen
                     end
