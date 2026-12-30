@@ -373,7 +373,7 @@ return function(runtime, tweens)
         local node,card=entry.node,entry.card
         entry.holder.ZIndex=5;card.ZIndex=3
         local header=node:IsA("TextButton") and node or node:FindFirstChildWhichIsA("TextButton",true)
-        if not header or node.Name=="DisableAnimations" or node.Name=="LateGameHide" then return end
+        if not header or node.Name=="DisableAnimations" then return end
         -- Existing controllers publish their visual state as .3/.6. Consume the
         -- signal, then leave the real button transparent over the card.
         local function sync()
@@ -550,6 +550,12 @@ return {
     umaPriority={type="string",default="emerald, diamond, gold, iron"},
     disableAnimations={type="boolean",default=false},
     lateGameHide={type="boolean",default=true},
+    lateItems={type="boolean",default=true},
+    lateOres={type="boolean",default=true},
+    lateGuards={type="boolean",default=true},
+    lateTab={type="boolean",default=true},
+    lateChests={type="boolean",default=true},
+    lateSigns={type="boolean",default=true},
     detectEnabled={type="boolean",default=false},
     detectLevel={type="number",min=1,max=3,step=1,default=2},
     detectSpeed={type="boolean",default=true},
@@ -1063,12 +1069,16 @@ return function(ctx)
 end
     end)()
     factories.LateGame = (function()
--- Late game: the match clock passed 20:00 and no bed is left. Hides what no longer matters;
+-- Late game: the match clock passed 20:00 and no bed is left. Hides the chosen clutter;
 -- the features themselves stay switched on and come back with the next match.
 return function(ctx)
-    local late={settings={},options={{"lateGameHide","Hide extras in late game"}},headless=true,alwaysTick=true,interval=1,active=false}
+    local late={settings={},title="Late game",enabledKey="lateGameHide",headless=true,interval=1,active=false,alwaysTick=true}
+    late.options={{"lateGameHide","Enabled"},{"lateItems","Hide ground items"},{"lateOres","Hide ores"},
+        {"lateGuards","Hide guardians ESP"},{"lateTab","Hide tab beds and chests"},{"lateChests","Hide chest labels"},
+        {"lateSigns","Hide shop and generator signs"},{"farLabels","Far game labels"}}
     local START=20*60
     function late:NeedsPoll() return self.settings.lateGameHide or self.active end
+    function late:Hides(key) return self.active and self.settings[key]==true end
     function late:Detect()
         local started=tonumber(ctx.bridge:MatchGame().startTime)
         if not started or started<=0 or ctx.workspace:GetServerTimeNow()-started<START then return false end
@@ -1077,26 +1087,75 @@ return function(ctx)
         end
         return true
     end
-    function late:Apply(active)
-        if self.active==active then return end
-        self.active=active
+    -- Signs of the game itself: shops and generators. Player names and boss health stay.
+    local signs={"Generator","BedwarsItemShop","TeamUpgradeShopkeeper"}
+    local hidden,scope={},nil
+    local function hide(gui)
+        if not gui:IsA("BillboardGui") or hidden[gui]~=nil then return end
+        hidden[gui]=false
+        local function off() if gui.Enabled then hidden[gui]=true;gui.Enabled=false end end
+        scope:Connect(gui:GetPropertyChangedSignal("Enabled"),off)
+        scope:Connect(gui.Destroying,function() hidden[gui]=nil end)
+        off()
+    end
+    local function owner(object)
+        scope:Connect(object.ChildAdded,hide)
+        for _,child in ipairs(object:GetChildren()) do hide(child) end
+    end
+    function late:Signs(active)
+        if active==(scope~=nil) then return end
+        if not active then
+            scope:Close();scope=nil
+            for gui,was in pairs(hidden) do if was then gui.Enabled=true end end
+            table.clear(hidden)
+            return
+        end
+        scope=ctx.host:Scope()
+        for _,tag in ipairs(signs) do
+            scope:Connect(ctx.CollectionService:GetInstanceAddedSignal(tag),owner)
+            for _,object in ipairs(ctx.CollectionService:GetTagged(tag)) do owner(object) end
+        end
+    end
+    -- Chest labels keep updating in a detached folder.
+    function late:Chests()
+        local storage=ctx.host.features.StorageESP
+        local folder=storage and storage.scope and storage.folder
+        if not folder then return end
+        local parent=not self:Hides("lateChests") and ctx.gui or nil
+        if folder.Parent~=parent then folder.Parent=parent end
+    end
+    function late:Refresh()
         local features,runtime=ctx.host.features,ctx.runtime
+        self:Signs(self:Hides("lateSigns"))
+        self:Chests()
         if features.ItemESP then features.ItemESP.dirty=true end
         if ctx.host.ore then ctx.host.ore.dirty=true end
         if features.CustomTab then features.CustomTab.nextScan=nil end
-        if active then
+        if self:Hides("lateGuards") then
             -- Drop the running ESP batch: its roster still lists the guardians.
             runtime.espBatch=nil
             for _,boss in ipairs(runtime.bosses and runtime.bosses.list or {}) do
                 if boss.kind=="DiamondGuardian" and runtime.playerLeft then runtime.playerLeft(boss) end
             end
-            ctx.notify("Late game","Ground items, ores, guardians and tab beds/chests are hidden")
         end
     end
-    function late:Update() self:Apply(self.settings.lateGameHide==true and self:Detect()) end
-    function late:Changed() self:Update() end
-    function late:Start() end
-    function late:Stop() self.active=false end
+    function late:Apply(active)
+        if self.active==active then return end
+        self.active=active
+        self:Refresh()
+        if active then ctx.notify("Late game","Clutter is hidden. Choose what in Main → Settings → Late game") end
+    end
+    function late:Update()
+        self:Apply(self.settings.lateGameHide==true and self:Detect())
+        self:Chests()
+    end
+    function late:Changed()
+        local far=ctx.host.features.FarLabels
+        if far then ctx.host:Set(far,"farLabels",self.settings.farLabels) end
+        self:Update();self:Refresh()
+    end
+    function late:Start() self:Changed() end
+    function late:Stop() self:Apply(false) end
     return late
 end
     end)()
@@ -1475,9 +1534,12 @@ return function(ctx, factories)
             end
             return
         end
+        self:Section(name,feature)
+    end
+    function host:Section(name,feature,target)
         local options={}
         for _,option in ipairs(feature.options) do if option[1]~=feature.enabledKey then table.insert(options,option) end end
-        local parent=feature.category=="Autokit" and ctx.runtime.autokitList or ctx.visualList
+        local parent=target or feature.category=="Autokit" and ctx.runtime.autokitList or ctx.visualList
         local existing=name=="AutoFish" and ctx.runtime.fisherPanel
         local section=existing and existing.section or Instance.new("Frame",parent);section.Name=name.."Section"
         section.Size=UDim2.new(1,0,0,32);section.BackgroundTransparency=1;section.ClipsDescendants=true
@@ -4660,7 +4722,7 @@ return function(ctx)
 
     local function updateItems(feature,style,color)
         feature.dirty=false;feature.moving=false
-        if ctx.late and ctx.late.active then
+        if ctx.late and ctx.late:Hides("lateItems") then
             for obj,r in pairs(feature.records) do
                 if not obj.Parent then feature:Remove(obj)
                 elseif ctx.overlay then ctx.overlay:Drop(r) elseif r.billboard.Enabled then r.billboard.Enabled=false end
@@ -5731,7 +5793,7 @@ return function(ctx)
     end
     function ore:Update(tick)
         if not self.scope then return end
-        if ctx.late and ctx.late.active then
+        if ctx.late and ctx.late:Hides("lateOres") then
             if self.dirty or not tick then for _,r in pairs(self.records) do release(r) end end
             self.dirty=false
             return
@@ -7011,7 +7073,7 @@ return function(ctx)
         local seen,blocks={},{}
         local style=ctx.style()
         local beds,chests,index
-        if (self.settings.tabBeds or self.settings.tabChests) and not (ctx.late and ctx.late.active) then beds,chests=self:Teams(state) end
+        if (self.settings.tabBeds or self.settings.tabChests) and not (ctx.late and ctx.late:Hides("lateTab")) then beds,chests=self:Teams(state) end
         for _,node in ipairs(self:Nodes(frame)) do
             if node.Name=="MatchEventCountdown" and self.events.settings.tabEvents and self.liveEvents and node:IsA("Frame") and node.Visible then
                 self.hidden[node]=true;node.Visible=false
@@ -7991,14 +8053,7 @@ return function(ctx)
             host:SetAnimationsDisabled(not ctx.runtime.disableAnimations)
             host.controls:Paint(host.controls.records[toggle])
         end)
-        local late=Instance.new("TextButton",settings)
-        late.Name="LateGameHide";late.Text="Hide extras in late game";late.Size=UDim2.new(1,0,0,32)
-        late:SetAttribute("ControlRowHeight",32);late:SetAttribute("ControlTextSize",13)
-        host.controls:Choice(late,"check",function() return ctx.late.settings.lateGameHide==true end)
-        self.scope:Connect(late.MouseButton1Click,function()
-            host:Set(ctx.late,"lateGameHide",not ctx.late.settings.lateGameHide)
-            host.controls:Paint(host.controls.records[late])
-        end)
+        host:Section("LateGame",ctx.late,settings)
         if ctx.menuSections then
             self.main=host.factories.MainMenu(ctx);ctx.runtime.mainMenu=self.main;self.main:Start(settings)
         end
@@ -11858,7 +11913,7 @@ end
 -- The game hides its own world labels (names, bed HP, shops, generators) at 90-150 studs.
 return function(ctx)
     local factor,minimum=6,90
-    local feature={title="Far game labels",enabledKey="farLabels",options={{"farLabels","Enabled"}},records={}}
+    local feature={headless=true,enabledKey="farLabels",options={{"farLabels","Enabled"}},records={}}
     local records=feature.records
     local function restore(gui)
         local r=records[gui]
@@ -12639,7 +12694,7 @@ runtime.Targets=function()
     roster=table.clone(roster)
     local late=runtime.featureHost and runtime.featureHost.ctx.late
     for _,boss in ipairs(bosses.list) do
-        if not (late and late.active and boss.kind=="DiamondGuardian") then table.insert(roster,boss) end
+        if not (late and late:Hides("lateGuards") and boss.kind=="DiamondGuardian") then table.insert(roster,boss) end
     end
     return roster
 end
