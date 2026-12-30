@@ -864,7 +864,8 @@ return function(ctx)
     function manager:Update()
         for player,record in pairs(self.records) do
             local hum=record.character:FindFirstChildOfClass("Humanoid")
-            if (player.boss and player.visual or player.Character)~=record.character or not record.character.Parent or (hum and hum.Health<=0) then self:Remove(player)
+            local boss=ctx.runtime.bosses and ctx.runtime.bosses.proxies[player]
+            if (boss and boss.visual or player.Character)~=record.character or not record.character.Parent or (hum and hum.Health<=0) then self:Remove(player)
             else self:Render(player,record) end
         end
     end
@@ -1013,7 +1014,8 @@ end
 -- Match bosses (Titan, Diamond Guardian, Bhaa) for Player ESP and Target Scanner only.
 -- The server model is an invisible hitbox with the health; the visible body is a separate client model.
 return function(ctx)
-    local bosses={list={},models={}}
+    -- Real Player objects throw on unknown fields: ask proxies[player], never player.boss.
+    local bosses={list={},models={},proxies={}}
     local cs,runtime=ctx.CollectionService,ctx.runtime
     local colors={GolemBoss=Color3.fromRGB(255,140,60),DiamondGuardian=Color3.fromRGB(90,215,255),Bhaa=Color3.fromRGB(255,205,70)}
     local created=0
@@ -1044,7 +1046,7 @@ return function(ctx)
     function bosses:Remove(model)
         local proxy=self.models[model]
         if not proxy then return end
-        self.models[model]=nil
+        self.models[model]=nil;self.proxies[proxy]=nil
         table.remove(self.list,table.find(self.list,proxy))
         proxy.Parent=nil
         if runtime.playerLeft then runtime.playerLeft(proxy) end
@@ -1053,11 +1055,11 @@ return function(ctx)
     function bosses:Add(model,kind)
         if self.models[model] or not model:IsA("Model") or not model:IsDescendantOf(ctx.workspace) then return end
         created+=1
-        local proxy={boss=true,kind=kind,Name=model.Name.." !"..created,DisplayName=kind=="Bhaa" and "Bhaa" or model.Name,
+        local proxy={kind=kind,Name=model.Name.." !"..created,DisplayName=kind=="Bhaa" and "Bhaa" or model.Name,
             UserId=-5000-created,Character=model,Parent=ctx.workspace,TeamColor={Color=colors[kind]},Root=root,Visual=visual}
         function proxy:GetAttribute(key) return model:GetAttribute(key) end
         function proxy:FindFirstChild() return nil end
-        self.models[model]=proxy
+        self.models[model]=proxy;self.proxies[proxy]=proxy
         table.insert(self.list,proxy)
     end
     for kind in pairs(colors) do
@@ -3464,7 +3466,7 @@ return function(ctx)
     end
     local none={}
     function info:Items(player,scanner)
-        if player.boss then return none end
+        if ctx.runtime.bosses and ctx.runtime.bosses.proxies[player] then return none end
         local feature=ctx.host.features[scanner and "TargetScanner" or "ESPInfo"]
         local mask=maskFor(feature and feature.settings,scanner)
         local cached=self.cache[player]
@@ -13665,8 +13667,8 @@ local function updatePlayerEsp(dt)
         if targetPlayer ~= player and (not dt or targetPlayer.Parent) then
             local char = targetPlayer.Character
             local hum=char and char:FindFirstChild("Humanoid")
-            local boss=targetPlayer.boss
-            local root=char and (boss and targetPlayer:Root() or char:FindFirstChild("HumanoidRootPart"))
+            local boss=runtime.bosses and runtime.bosses.proxies[targetPlayer]
+            local root=char and (boss and boss:Root() or char:FindFirstChild("HumanoidRootPart"))
             if root and hum and hum.Health>0 then
                 runtime.espInactive[targetPlayer]=nil
                     local teamColor=targetPlayer.Team and targetPlayer.Team.TeamColor.Color
@@ -13704,7 +13706,7 @@ local function updatePlayerEsp(dt)
                     elseif currentEspMode == "Outline" then
                         local oldBox=boxRef
                         if oldBox then oldBox:Destroy();boxRef=nil end
-                        runtime.playerEspHighlights[targetPlayer]=runtime.highlights:Set(targetPlayer,"esp",boss and targetPlayer:Visual() or char,{
+                        runtime.playerEspHighlights[targetPlayer]=runtime.highlights:Set(targetPlayer,"esp",boss and boss:Visual() or char,{
                             fillColor=teamColor,outlineColor=teamColor,fillTransparency=0.5,outlineTransparency=0,
                         })
                     else
@@ -14590,7 +14592,7 @@ local function updateScanner(skipSearch)
             scannerIsSpinning = false
             scannerRotation = 0
             -- The Titan and Diamond Guardians get the card without the crosshair frame.
-            local boss=runtime.TargetOf(currentTarget.Parent)
+            local boss=runtime.bosses and runtime.bosses.models[currentTarget.Parent]
             if boss and (boss.kind=="DiamondGuardian" or boss.kind=="GolemBoss") then destroyLockVisuals() else createScanner(currentTarget) end
         end
         if not bestTarget and currentTarget and (not runtime.scannerLastSeen or os.clock()-runtime.scannerLastSeen>=15) then
