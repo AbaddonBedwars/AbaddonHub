@@ -482,7 +482,7 @@ return function(runtime, tweens)
         self:Typography(s.title,"title");s.title.TextSize=20
         self:Card(s.drawer,"lit");self:Card(s.tools,"surface");self:Card(s.spectateHUD,"surface")
         self:Switch(s.detectorButton,s.tools,s.detector.settings.detectEnabled)
-        for _,b in ipairs({s.toggleTools,s.level,s.stopHudButton,s.spectateButton,s.inventoryDiagnostics,s.close}) do
+        for _,b in ipairs({s.toggleTools,s.level,s.stopHudButton,s.spectateButton,s.close}) do
             self:Button(b,"button")
         end
         if not s.close:FindFirstChild("GlassIcon") then
@@ -494,7 +494,7 @@ return function(runtime, tweens)
         end
     end
     local panels={HudFrame=true,StaffStats_Main=true,TaliyahPredictor_Main=true,TargetInfoFrame=true,
-        InventoryESP_Window=true,TeamHp_HUD=true,FarmerCrops_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
+        TeamHp_HUD=true,FarmerCrops_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
         Notification=true,NotificationBadge=true,Confirmation=true,SpectateHUD=true,Timings=true}
     local counts={FpsVal=true,PingVal=true,HWID=true,Count=true,Time=true}
     function skin:Observe(o)
@@ -613,7 +613,6 @@ return {
     bedAlarmHighlight={type="boolean", default=true},
     storageEspEnabled={type="boolean", default=false}, storageShowAmount={type="boolean", default=true},
     storageBackground={type="boolean", default=true},
-    inventoryEspEnabled={type="boolean", default=false}, inventoryArmor={type="boolean", default=true},
 }
     end)()
     factories.ColorContrast = (function()
@@ -1707,7 +1706,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","InventoryESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector","FarLabels"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector","FarLabels"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -2521,27 +2520,6 @@ return function(ctx: any)
         return "AbaddonHub inventory reader v3 - @"..tostring(player and player.Name or "unknown").."\n"
             ..state..(self.inventoryDiagnostics[player] or "No inventory read has completed yet")
     end
-    function bridge:InventoryItems(inventory)
-        local items,worn,wornTypes={},{},{}
-        for _,item in pairs(inventory and inventory.armor or {}) do
-            if item.tool then worn[item.tool]=true else wornTypes[item.itemType]=true end
-        end
-        local backpack=inventory and inventory.backpack
-        if backpack then
-            if backpack.tool then worn[backpack.tool]=true else wornTypes[backpack.itemType]=true end
-        end
-        for _,item in ipairs(self:NormalizeItems(inventory and inventory.items or {},true) or {}) do
-            if self:DisplayItem(item) and not worn[item.tool] and not wornTypes[item.itemType] then
-                table.insert(items,item)
-            end
-        end
-        table.sort(items,function(a,b)
-            local first,second=a.addedToBackpackTime or 0,b.addedToBackpackTime or 0
-            if first~=second then return first<second end
-            return a.itemType<b.itemType
-        end)
-        return items
-    end
     function bridge:Inventory(player,compact)
         if ctx.dummies and ctx.dummies:Is(player) then return ctx.dummies:Inventory(player) end
         local cache=compact and self.equipmentCache or self.inventoryCache
@@ -3341,121 +3319,6 @@ return function(ctx)
         for chest in pairs(self.records) do self:Remove(chest) end
         if self.scope then self.scope:Close();self.scope=nil end
         self.folder=nil;self.records={}
-    end
-    return feature
-end
-    end)()
-    factories.InventoryESP = (function()
-return function(ctx)
-    local feature={settings={},enabledKey="inventoryEspEnabled",interval=0.15,slots={},armorSlots={},spare={}}
-    feature.options={{"inventoryEspEnabled","Enabled"},{"inventoryArmor","Chestplate and hand"}}
-    local bridge=ctx.bridge
-    function feature:Clear()
-        if self.cleared then return end
-        self.cleared=true;self.lastSnapshot=nil
-        for _,slot in ipairs(self.slots) do ctx.host:Item(slot,nil,true);slot.Frame.Visible=false end
-        for _,slot in ipairs(self.armorSlots) do ctx.host:Item(slot,nil,false);slot.Frame.Visible=false end
-        self.headshot.Image="";self.name.Text=""
-        self.grid.Visible=false;self.armor.Visible=false
-        self.status.Visible=false;self.status.Text=""
-        ctx.host:HUD(self.window,false,180,0)
-    end
-    function feature:Start()
-        if self.scope then return end
-        self.cleared=false;self.scope=ctx.host:Scope();bridge:Discover()
-        self.window=ctx.host:Window(self.scope,"InventoryESP_Window","Inventory ESP",180,0,UDim2.new(0.75,0,0.58,0))
-        self.headshot=Instance.new("ImageLabel",self.window);self.headshot.Size=UDim2.new(0,28,0,28)
-        self.headshot.Position=UDim2.new(0,10,0,32);self.headshot.BackgroundTransparency=1;self.headshot.Image=""
-        self.name=ctx.host:Text(self.window,"TargetName","",UDim2.new(1,-54,0,28),UDim2.new(0,46,0,32),12)
-        self.name.TextXAlignment=Enum.TextXAlignment.Left;self.name.TextTruncate=Enum.TextTruncate.AtEnd
-        self.status=ctx.host:Text(self.window,"InventoryStatus","",UDim2.new(1,-20,0,32),UDim2.new(0,10,0,68),12)
-        self.status.TextWrapped=true;self.status.Visible=false
-        self.grid=Instance.new("Frame",self.window);self.grid.Name="InventoryGrid"
-        self.grid.Position=UDim2.new(0,10,0,68);self.grid.BackgroundTransparency=1
-        local layout=Instance.new("UIGridLayout",self.grid);layout.CellSize=UDim2.new(0,32,0,32)
-        layout.CellPadding=UDim2.new(0,4,0,4);layout.FillDirectionMaxCells=6;layout.SortOrder=Enum.SortOrder.LayoutOrder
-        self.layout=layout;self.slots={}
-        self.armor=Instance.new("Frame",self.window);self.armor.Name="ChestplateAndHand"
-        self.armor.Size=UDim2.new(1,-20,0,28);self.armor.BackgroundTransparency=1
-        local armorLayout=Instance.new("UIListLayout",self.armor);armorLayout.FillDirection=Enum.FillDirection.Horizontal;armorLayout.Padding=UDim.new(0,4);armorLayout.SortOrder=Enum.SortOrder.LayoutOrder
-        self.armorSlots={}
-        for index=1,2 do local slot=ctx.host:Slot(self.armor,28);slot.Frame.LayoutOrder=index;table.insert(self.armorSlots,slot) end
-        self:Clear()
-    end
-    function feature:Target()
-        local target=ctx.scannerTarget()
-        return target and bridge:Alive(target) and target or nil
-    end
-    function feature:Update()
-        if not self.scope then return end
-        local editing=ctx.runtime.widgetEditing
-        local player=editing and ctx.runtime.widgetSamples.players[1] or self:Target()
-        if player~=self.target then self:Clear();self.target=player end
-        if not player then self:Clear();return end
-        local inventory,available
-        if editing then inventory,available=ctx.runtime.widgetSamples.inventory,true
-        else inventory,available=bridge:Inventory(player) end
-        if not available or not inventory then self:Clear();return end
-        -- Only reuse an actual bridge snapshot, never an arbitrary mutable adapter table.
-        local snapshot=not editing and bridge.inventoryCache and bridge.inventoryCache[player]
-        if snapshot and snapshot.data==inventory and self.lastSnapshot==snapshot
-            and self.lastArmor==self.settings.inventoryArmor and self.name.Text==player.DisplayName then return end
-        self.cleared=false
-        local items=bridge:InventoryItems(inventory)
-        local statusHeight=inventory.equipmentOnly and 36 or 0
-        self.status.Text=statusHeight>0 and "Full inventory unavailable" or ""
-        self.status.Visible=statusHeight>0
-        self.grid.Position=UDim2.new(0,10,0,68+statusHeight)
-        -- Create only occupied slots, including inventories larger than 24 items.
-        for index=#self.slots,#items+1,-1 do
-            local slot=table.remove(self.slots)
-            if index<=24 then
-                slot.Frame.Visible=false;self.spare[index]=slot
-            else slot.Frame:Destroy() end
-        end
-        for index,item in ipairs(items) do
-            local slot=self.slots[index]
-            if not slot then
-                slot=self.spare[index] or ctx.host:Slot(self.grid,32)
-                self.spare[index]=nil;slot.Frame.LayoutOrder=index;self.slots[index]=slot
-            end
-            ctx.host:Item(slot,item,true);slot.Frame.Visible=true
-            local hand=inventory.hand
-            local held=hand and ((item.tool and hand.tool and item.tool==hand.tool)
-                or ((not item.tool or not hand.tool) and item.itemType==hand.itemType))
-            slot.Frame.BackgroundTransparency=held and 0.2 or 0.5
-            slot.Frame:SetAttribute("HeldItem",held==true)
-        end
-        local equipment={}
-        if self.settings.inventoryArmor then
-            local chestplate=bridge:DisplayItem(inventory.armor and inventory.armor[2])
-            local hand=bridge:HeldItem(player,inventory)
-            if chestplate then table.insert(equipment,chestplate) end
-            if hand then table.insert(equipment,hand) end
-        end
-        for index,slot in ipairs(self.armorSlots) do
-            ctx.host:Item(slot,equipment[index],false);slot.Frame.Visible=equipment[index]~=nil
-        end
-        if #items==0 and #equipment==0 then self:Clear();return end
-        local id=editing and ctx.player.UserId or player.UserId
-        self.headshot.Image=id>0 and "rbxthumb://type=AvatarHeadShot&id="..id.."&w=420&h=420" or ""
-        self.name.Text=player.DisplayName
-        local columns=math.min(6,#items)
-        local rows=columns>0 and math.ceil(#items/columns) or 0
-        local gridHeight=rows>0 and rows*36-4 or 0
-        local width=math.max(180,columns*36-4+20)
-        self.layout.FillDirectionMaxCells=math.max(1,columns)
-        self.grid.Size=UDim2.new(0,width-20,0,gridHeight);self.grid.Visible=rows>0
-        local armorY=68+statusHeight+gridHeight+(rows>0 and 6 or 0)
-        self.armor.Position=UDim2.new(0,10,0,armorY);self.armor.Visible=#equipment>0
-        local height=#equipment>0 and armorY+28+8 or 68+statusHeight+gridHeight+8
-        ctx.host:HUD(self.window,true,width,height)
-        self.lastSnapshot=snapshot;self.lastArmor=self.settings.inventoryArmor
-    end
-    function feature:Changed() if self.scope then self:Update() end end
-    function feature:Stop()
-        if self.scope then self.scope:Close();self.scope=nil end
-        self.slots={};self.spare={};self.armorSlots={};self.target=nil;self.window=nil;self.lastSnapshot=nil
     end
     return feature
 end
@@ -6147,24 +6010,15 @@ return function(ctx)
         self.spectateButton=self:Button(detail,"Spectate",UDim2.new(1,-4,0,34),nil,function() self:ToggleSpectate() end);self.spectateButton.LayoutOrder=5
         self.metadata=Instance.new("Frame",detail);self.metadata.BackgroundTransparency=1;self.metadata.LayoutOrder=6
         local ml=Instance.new("UIListLayout",self.metadata);ml.FillDirection=Enum.FillDirection.Horizontal;ml.Padding=UDim.new(0,5)
-        self.inventoryTitle=self:Label(detail,"InventoryTitle","Inventory",24);self.inventoryTitle.LayoutOrder=7
-        self.inventory=Instance.new("Frame",detail);self.inventory.BackgroundTransparency=1;self.inventory.LayoutOrder=8
-        local grid=Instance.new("UIGridLayout",self.inventory);grid.CellSize=UDim2.new(0,46,0,58);grid.CellPadding=UDim2.new(0,5,0,5);grid.SortOrder=Enum.SortOrder.LayoutOrder
-        self.inventoryLayout=grid
+        self.equipmentTitle=self:Label(detail,"EquipmentTitle","Equipment",24);self.equipmentTitle.LayoutOrder=7
+        self.equipment=Instance.new("Frame",detail);self.equipment.BackgroundTransparency=1;self.equipment.LayoutOrder=8
+        local grid=Instance.new("UIGridLayout",self.equipment);grid.CellSize=UDim2.new(0,46,0,58);grid.CellPadding=UDim2.new(0,5,0,5);grid.SortOrder=Enum.SortOrder.LayoutOrder
+        self.equipmentLayout=grid
         self.historyTitle=self:Label(detail,"HistoryTitle","Previous match kits",24);self.historyTitle.LayoutOrder=10
         self.history=Instance.new("Frame",detail);self.history.BackgroundTransparency=1;self.history.LayoutOrder=11
         local hg=Instance.new("UIGridLayout",self.history);hg.CellSize=UDim2.new(0,46,0,58);hg.CellPadding=UDim2.new(0,5,0,5);hg.SortOrder=Enum.SortOrder.LayoutOrder
         self.historyLayout=hg
         self.historyStatus=self:Label(detail,"HistoryStatus","",32,12);self.historyStatus.TextWrapped=true;self.historyStatus.LayoutOrder=12
-        self.inventoryDiagnostics=self:Button(detail,"Copy inventory diagnostics",UDim2.new(1,0,0,30),nil,function()
-            if not self.selected then return end
-            local report=bridge:InventoryDiagnostics(self.selected)
-            local copy=setclipboard or toclipboard
-            local copied=type(copy)=="function" and pcall(copy,report)
-            if not copied then warn("[AbaddonHub Inventory]\n"..report) end
-            ctx.notify("Inventory",copied and "Diagnostics copied" or "Diagnostics printed to Output")
-        end)
-        self.inventoryDiagnostics.Name="CopyInventoryDiagnostics";self.inventoryDiagnostics.LayoutOrder=9;self.inventoryDiagnostics.Visible=false
         -- This ScreenGui remains available when the menu's own ScreenGui is disabled.
         self.spectateScreen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
         self.spectateScreen.Name="Abaddon_SpectateHUD";self.spectateScreen.ResetOnSpawn=false
@@ -6360,27 +6214,16 @@ return function(ctx)
         if not seen[self.selected] then self.selected=nil end
         self:Drawer(self.selected~=nil)
     end
-    function stats:InventoryItems(inventory)
-        local items,byType,seen={},{},{}
-        local function add(raw,equipped)
+    function stats:EquipmentItems(equipment)
+        local items,seen={},{}
+        local function add(raw)
             local item=bridge:DisplayItem(raw)
-            if not item then return end
-            local identity=item.tool or item
-            if seen[identity] then return end
-            seen[identity]=true
-            local key=item.itemType:lower()
-            local previous=byType[key]
-            if previous then
-                if not equipped then previous.amount=previous.amount+(item.amount or 1) end
-                return
-            end
-            local slot={itemType=item.itemType,amount=item.amount or 1,image=item.image,label=item.label}
-            byType[key]=slot
-            table.insert(items,slot)
+            if not item or seen[item.itemType:lower()] then return end
+            seen[item.itemType:lower()]=true
+            table.insert(items,{itemType=item.itemType,amount=item.amount or 1,image=item.image,label=item.label})
         end
-        for _,item in ipairs(inventory and inventory.items or {}) do add(item,false) end
-        for _,item in pairs(inventory and inventory.armor or {}) do add(item,true) end
-        if inventory then add(inventory.hand,true) end
+        for _,item in pairs(equipment and equipment.armor or {}) do add(item) end
+        if equipment then add(equipment.hand) end
         return items
     end
     function stats:Slots(parent,slots,items,counts)
@@ -6422,9 +6265,9 @@ return function(ctx)
             self.profileFilled=false
             self.name.Text="";self.health.Text="";self.facts.Text=""
             self.bar.Visible=false
-            self:Slots(self.inventory,self.slots,{},true);self:Slots(self.history,self.historySlots,{},false)
+            self:Slots(self.equipment,self.slots,{},true);self:Slots(self.history,self.historySlots,{},false)
             self:Slots(self.metadata,self.metadataSlots,{},false)
-            self.inventoryTitle.Text="Inventory";self.historyStatus.Text="";self.inventoryDiagnostics.Visible=false
+            self.equipmentTitle.Text="Equipment";self.historyStatus.Text=""
             return
         end
         self.profileFilled=true
@@ -6452,14 +6295,12 @@ return function(ctx)
         end
         self:Slots(self.metadata,self.metadataSlots,metadata,false)
         self.metadata.Size=UDim2.new(1,0,0,#metadata>0 and 58 or 0)
-        local inventory,available=bridge:Inventory(player)
+        local equipment,available=bridge:Inventory(player,true)
         if self.revision~=revision or not self.open or self.selected~=player or not player.Parent then return end
-        if not available or (inventory and inventory.equipmentOnly) then bridge:Discover() end
-        local items=self:InventoryItems(inventory)
-        self.inventoryTitle.Text=inventory and inventory.equipmentOnly and "Equipment only"
-            or not available and "Inventory unavailable" or #items==0 and "Inventory empty" or "Inventory ("..#items..")"
-        self.inventoryDiagnostics.Visible=not available or (inventory and inventory.equipmentOnly)==true
-        self:Slots(self.inventory,self.slots,items,true)
+        if not available then bridge:Discover() end
+        local items=self:EquipmentItems(equipment)
+        self.equipmentTitle.Text=#items>0 and "Equipment" or "Equipment unavailable"
+        self:Slots(self.equipment,self.slots,items,true)
         history:UpdateRequests();history:RequestHistory(player)
         local cache=history.histories[player.UserId];local kits={}
         for _,item in ipairs(cache and cache.kits or {}) do table.insert(kits,{itemType=item.kit,label=item.kit,image=history:KitImage(item.kit),order=item.order,amount=1}) end
@@ -6503,7 +6344,7 @@ return function(ctx)
             panel.count.TextColor3=host:Contrast(panel.card);panel.tag.TextColor3=panel.title.TextColor3
         end
         self.bar.BackgroundColor3=host.health.Rail(style.accent)
-        for _,button in ipairs({self.stopHudButton,self.spectateButton,self.inventoryDiagnostics}) do button.BackgroundColor3=style.accent;button.BackgroundTransparency=0.25;button.TextColor3=host:Contrast(style.accent) end
+        for _,button in ipairs({self.stopHudButton,self.spectateButton}) do button.BackgroundColor3=style.accent;button.BackgroundTransparency=0.25;button.TextColor3=host:Contrast(style.accent) end
         self.spectateHUD.BackgroundColor3=style.background;self.spectateHUD.BackgroundTransparency=style.transparency
         self.spectateName.TextColor3=host:Contrast(style.background)
         for player,row in pairs(self.rows) do
@@ -8433,8 +8274,7 @@ return function(ctx)
     samples.staff[1].StaffKind="moderator"
     samples.team={player("Friend_1",-5,blue,76,20),player("Teammate_1",-6,blue,48,0),player("Teammate_2",-7,blue,100,0)}
     samples.origin=player("Local",-8,blue,100).Character:FindFirstChild("HumanoidRootPart")
-    samples.inventory={items={{itemType="emerald_sword",amount=1},{itemType="iron",amount=137},{itemType="telepearl",amount=2}},
-        armor={[2]={itemType="emerald_chestplate",amount=1}},hand={itemType="emerald_sword",amount=1}}
+    samples.equipment={armor={[2]={itemType="emerald_chestplate",amount=1}},hand={itemType="emerald_sword",amount=1}}
     function samples:Scanner()
         local kit="builder";local kits=ctx.bridge:Field("BedwarsKitMeta") or {}
         if not kits[kit] then for name,meta in pairs(kits) do if type(meta)=="table" and (meta.renderImage or meta.image) then kit=name;break end end end
@@ -8443,7 +8283,7 @@ return function(ctx)
             if type(meta)=="table" and tostring(meta.tier or meta.name):lower():find("nightmare",1,true) then rankImage=meta.image;break end
         end
         return {name="player",character=self.players[1].Character,items={
-            self.inventory.hand,self.inventory.armor[2],{itemType="rank",label="Nightmare",image=rankImage,amount=1},
+            self.equipment.hand,self.equipment.armor[2],{itemType="rank",label="Nightmare",image=rankImage,amount=1},
             {itemType="kit",label=kit,image=kits[kit] and (kits[kit].renderImage or kits[kit].image),amount=1}},
             categories={"scannerHand","scannerArmor","scannerRank","scannerKit"}}
     end
@@ -10510,7 +10350,7 @@ return function(ctx)
         local tool=c and c:FindFirstChildOfClass("Tool")
         local name=tool and tool.Name
         if not name then
-            local snapshot=bridge.inventoryCache[p]
+            local snapshot=bridge.inventoryCache[p] or bridge.equipmentCache[p]
             local inv=snapshot and snapshot.character==c and snapshot.expires>now() and snapshot.data
             name=inv and inv.hand and inv.hand.itemType
         end
@@ -14581,8 +14421,6 @@ runtime.updateTargetHUD=function(tick)
             end
             if host.scannerPlayer~=target then
                 host.scannerPlayer=target
-                local inventory=host.features.InventoryESP
-                if inventory.scope then inventory:Update() end
             end
         else
             targetInfoGui.Visible=false
@@ -16927,7 +16765,7 @@ local function validateState(input)
             local positions = {}
             local supported={StaffStats_Main=true,TargetInfoFrame_Center=true,TargetInfoFrame=true,
                 TaliyahPredictor_Main=true,HudFrame=true,RadarBg=true,CrosshairHP_Label=true,AlertFrame=true,
-                InventoryESP_Window=true,TeamHp_HUD=true,FarmerCrops_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
+                TeamHp_HUD=true,FarmerCrops_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
                 Visuals_Main=true,Autokit_Main=true}
             local count = 0
             for name, position in pairs(value) do
@@ -17727,8 +17565,6 @@ do
             if missing(crosshairHpGui) then createCrosshairHpGui();session.crosshair=true end
             if missing(bedAlarmGui) then createBedAlarmAlert();session.alarm=true end
             runtime.ensureTargetInfoUI()
-            local inv=runtime.featureHost.features.InventoryESP
-            if not inv.scope then inv:Start();session.inventory=true end
         end,
         renderWidgets=function()
             if not runtime.widgetEditing then return end
@@ -17737,7 +17573,6 @@ do
             local host=runtime.featureHost
             if not host.features.CropESP.preview then host.features.CropESP:RenderCounter() end
             host.info:Scanner(nil,runtime.ensureTargetInfoUI(),runtime.widgetSamples:Scanner())
-            host.features.InventoryESP:Update()
             host.features.TeamHP:Update()
             local main=mainHudGui and mainHudGui:FindFirstChild("HudFrame")
             if main then
@@ -17776,9 +17611,7 @@ do
             end
             local host=runtime.featureHost
             if host then
-                local inv=host.features.InventoryESP
                 host.features.CropESP:RenderCounter(true)
-                if session.inventory and not inv.settings.inventoryEspEnabled then inv:Stop() else inv:Update() end
                 host.features.TeamHP:Update()
             end
             runtime.updateTargetHUD()
@@ -17797,7 +17630,6 @@ do
             add("CrosshairHP_Label","Crosshair HP",crosshairHpGui and crosshairHpGui:FindFirstChild("CrosshairHP_Label"))
             add("AlertFrame","Alerts",bedAlarmGui and bedAlarmGui:FindFirstChild("AlertFrame"))
             local host=runtime.featureHost
-            add("InventoryESP_Window","Inventory ESP",host and host.features.InventoryESP.window)
             add("TeamHp_HUD","Team HP",host and host.features.TeamHP.window)
             add("FarmerCrops_HUD","Farmer Crops",host and host.features.CropESP.window)
             return result
