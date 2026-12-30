@@ -1311,11 +1311,16 @@ return function(ctx, factories)
             end
         end
     end
-    function host:Tween(frame, properties)
+    -- Set properties at once, stopping a running animation that would overwrite them.
+    function host:Snap(frame, properties)
+        local animation=self.animations[frame]
+        if animation and animation.tween then animation.tween:Cancel();animation.tween=nil end
+        for key,value in pairs(properties) do frame[key]=value end
+    end
+    function host:Tween(frame, properties, seconds)
         local animation=self.animations[frame]
         if ctx.runtime.disableAnimations then
-            if animation and animation.tween then animation.tween:Cancel();animation.tween=nil end
-            for key,value in pairs(properties) do frame[key]=value end
+            self:Snap(frame,properties)
             return
         end
         if not animation then
@@ -1327,7 +1332,7 @@ return function(ctx, factories)
         end
         if animation.tween then animation.tween:Cancel() end
         animation.goal=properties
-        animation.tween=ctx.TweenService:Create(frame,TweenInfo.new(0.18,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),properties)
+        animation.tween=ctx.TweenService:Create(frame,TweenInfo.new(seconds or 0.18,Enum.EasingStyle.Quad,Enum.EasingDirection.Out),properties)
         animation.tween:Play()
     end
     function host:HUD(frame, visible, width, height)
@@ -6486,12 +6491,12 @@ return function(ctx)
         host:Register("MatchEvents",self.events)
         local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
         screen.Name="Abaddon_MatchEvents";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true
+        -- The rising card overlaps the others, so each card must be drawn as one piece.
+        screen.ZIndexBehavior=Enum.ZIndexBehavior.Sibling
         screen.DisplayOrder=ui.screen.DisplayOrder-2
         local stack=Instance.new("Frame",screen);self.stack=stack
         stack.Name="MatchEventsHUD";stack.BackgroundTransparency=1;stack.Visible=false
         stack.Position=ctx.widgetPosition and ctx.widgetPosition(stack.Name) or UDim2.new(1,-226,0,80)
-        local list=Instance.new("UIListLayout",stack);list.Padding=UDim.new(0,6)
-        list.FillDirection=Enum.FillDirection.Vertical;list.SortOrder=Enum.SortOrder.LayoutOrder
         self:Theme()
     end
     -- Coalesce native tree construction into one lightweight mount, without waiting for the HUD poll.
@@ -7107,23 +7112,80 @@ return function(ctx)
         self:PlaceAll()
     end
     local warningColor=Color3.fromRGB(255,176,48)
-    -- The game never announces ores. The server places a wave every 3 minutes of the match clock.
-    local ORE_PERIOD=180
-    function tab:OreEvent(state)
-        local started=tonumber(state.startTime)
-        if not self.events.settings.tabOres or state.matchState~=1 or not started or started<=0 then return end
-        if ctx.late and ctx.late:Hides("lateOres") then return end
-        local elapsed=ctx.workspace:GetServerTimeNow()-started
-        if elapsed<0 then return end
-        return {name="Ores",time=started+(math.floor(elapsed/ORE_PERIOD)+1)*ORE_PERIOD,image=bridge:ItemImage("iron")}
+    -- The server places an ore wave every 3 minutes of the match clock, whether or not the game announces it.
+    local ORE_TAG,ORE_ICON="iron_ore_mesh_block","rbxassetid://101660169606946"
+    local ORE_PERIOD={overpowered=120}
+    local function isOre(id,name)
+        for _,text in ipairs({tostring(id):lower(),tostring(name):lower()}) do
+            if text:find("%f[%a]ores?%f[%A]") or text:find("^ores?spawn") then return true end
+        end
+        return false
     end
-    function tab:Events(events,ore)
-        local entries={}
+    -- Some maps and modes have no waves. A block placed on the wave clock proves that this match does;
+    -- ore from a comet or another item appears at any moment and does not count.
+    function tab:OreWaves(state,started,period)
+        if self.oreMatch~=started then self.oreMatch=started;self.oreSeen=nil end
+        if self.oreSeen then return true end
+        for _,block in ipairs(ctx.CollectionService:GetTagged(ORE_TAG)) do
+            local placed=tonumber(block:GetAttribute("PlacedAt"))
+            if placed and placed>=started-5 and (placed-started+5)%period<=10 then self.oreSeen=true;return true end
+        end
+        return false
+    end
+    -- official is the game's own ore event, if it has one. Both describe the same thing, so one card is shown.
+    function tab:OreEvent(state,official)
+        local started=tonumber(state.startTime)
+        if official then self.oreImage=type(official.image)=="string" and official.image~="" and official.image or self.oreImage end
+        local hidden=not self.events.settings.tabOres or ctx.late and ctx.late:Hides("lateOres")
+        if hidden or state.matchState~=1 or not started or started<=0 then return official end
+        local period=ORE_PERIOD[state.queueType] or 180
+        local elapsed=ctx.workspace:GetServerTimeNow()-started
+        if elapsed<0 or not self:OreWaves(state,started,period) then return official end
+        local wave=started+(math.floor(elapsed/period)+1)*period
+        local time=official and official.time
+        if time and time>started+elapsed then wave=math.min(wave,time) end
+        return {key="ores",name=official and official.name or "Ores",time=wave,image=self.oreImage or ORE_ICON}
+    end
+    local FLASH=1.8
+    -- The nearest event stands apart above the others. A new one rises to the top and flashes there.
+    local function place(card,index,animate)
+        local lead=index==1
+        local goal={Position=UDim2.new(0,lead and 0 or 8,0,lead and 0 or 62+(index-2)*52),
+            Size=UDim2.new(1,lead and 0 or -16,0,lead and 50 or 46)}
+        if card.index==index then return end
+        card.index=index
+        card.frame.ZIndex=lead and 3 or 1
+        if animate and card.placed then host:Tween(card.frame,goal,lead and .45 or .3)
+        else host:Snap(card.frame,goal) end
+        card.placed=true
+    end
+    local function flash(card)
+        if card.pulse then card.pulse:Cancel();card.pulse=nil end
+        card.flashUntil=os.clock()+FLASH
+        card.flash.BackgroundTransparency=ctx.runtime.disableAnimations and .6 or .25
+        if ctx.runtime.disableAnimations then return end
+        -- Three pulses. The tick below hides the overlay when they are over.
+        card.pulse=ctx.TweenService:Create(card.flash,TweenInfo.new(.3,Enum.EasingStyle.Sine,Enum.EasingDirection.InOut,2,true),{BackgroundTransparency=1})
+        card.pulse:Play()
+    end
+    function tab:DropCard(key)
+        local card=self.byKey[key]
+        if not card then return end
+        if card.pulse then card.pulse:Cancel() end
+        card.frame:Destroy();self.byKey[key]=nil
+    end
+    function tab:Events(events,state)
+        local entries,official={},nil
         for id,event in pairs(type(events)=="table" and events or {}) do
             if type(event)=="table" then
-                table.insert(entries,{name=tostring(event.name or id),time=tonumber(event.time),image=event.image})
+                local entry={key="event:"..tostring(id),name=tostring(event.name or id),time=tonumber(event.time),image=event.image}
+                if isOre(id,entry.name) then
+                    entry.key="ores"
+                    if not official or (entry.time or math.huge)<(official.time or math.huge) then official=entry end
+                else table.insert(entries,entry) end
             end
         end
+        local ore=state and self:OreEvent(state,official) or official
         if ore then table.insert(entries,ore) end
         table.sort(entries,function(a,b)
             if a.time==b.time then return a.name<b.name end
@@ -7132,26 +7194,48 @@ return function(ctx)
         local now=0
         self.liveEvents=#entries>0
         if self.liveEvents then now=ctx.workspace:GetServerTimeNow()
-        elseif self.editing then entries={{name="Guardians",time=94},{name="Bed plating",time=300},{name="Titan boss",time=480}} end
+        elseif self.editing then entries={{key="sample1",name="Guardians",time=94},{key="sample2",name="Bed plating",time=300},{key="sample3",name="Titan boss",time=480}} end
         local style=ctx.style()
+        self.byKey=self.byKey or {}
+        local seen={}
+        table.clear(self.cards)
         for i,event in ipairs(entries) do
-            local card=self.cards[i]
+            seen[event.key]=true
+            local card=self.byKey[event.key]
             if not card then
-                local frame=box(self.stack,"Event");frame.LayoutOrder=i;frame.Size=UDim2.new(1,0,0,46)
-                local stripe=box(frame,"Accent");stripe.Position=UDim2.new(0,5,0,9);stripe.Size=UDim2.new(0,3,0,28)
-                local icon=host:Icon(frame,"Icon","",UDim2.new(0,30,0,30),UDim2.new(0,13,0,8))
+                local frame=box(self.stack,"Event")
+                -- Created first, so the text stays above it.
+                local glow=box(frame,"Flash");glow.Size=UDim2.new(1,0,1,0);glow.BackgroundTransparency=1
+                glow.BackgroundColor3=warningColor
+                local stripe=box(frame,"Accent");stripe.Position=UDim2.new(0,5,0,9);stripe.Size=UDim2.new(0,3,1,-18)
+                local icon=host:Icon(frame,"Icon","",UDim2.new(0,30,0,30),UDim2.new(0,13,.5,-15))
                 local title=host:Text(frame,"Title","",UDim2.new(1,-110,1,0),UDim2.new(0,48,0,0),13)
                 title.TextXAlignment=Enum.TextXAlignment.Left;title.TextWrapped=true
-                local timer=host:Text(frame,"Time","",UDim2.new(0,56,0,28),UDim2.new(1,-63,0,9),15)
+                local timer=host:Text(frame,"Time","",UDim2.new(0,56,0,28),UDim2.new(1,-63,.5,-14),15)
                 timer.BackgroundTransparency=0;timer.BorderSizePixel=0
                 Instance.new("UICorner",timer).CornerRadius=UDim.new(0,7)
                 local warning=Instance.new("UIStroke",frame)
                 if ctx.runtime.skin then ctx.runtime.skin:Card(frame,"surface");ctx.runtime.skin:Typography(timer,"number") end
                 warning.Name="CountdownWarning";warning.Color=warningColor;warning.Thickness=2
-                card={frame=frame,icon=icon,title=title,timer=timer,stripe=stripe,warning=warning};self.cards[i]=card
+                card={frame=frame,icon=icon,title=title,timer=timer,stripe=stripe,warning=warning,flash=glow}
+                self.byKey[event.key]=card
+            end
+            self.cards[i]=card
+            place(card,i,self.liveEvents)
+            local remaining=(event.time or now)-now
+            if i==1 and self.liveEvents then
+                -- The next wave of the same event is news as well. Small corrections of its time are not.
+                local lead=self.lead
+                if not lead or lead.key~=event.key or math.abs((lead.time or 0)-(event.time or 0))>5 then flash(card) end
+                self.lead={key=event.key,time=event.time}
+            end
+            local flashing=i==1 and os.clock()<(card.flashUntil or 0)
+            if not flashing and card.flashUntil then
+                card.flashUntil=nil
+                if card.pulse then card.pulse:Cancel();card.pulse=nil end
+                card.flash.BackgroundTransparency=1
             end
             card.frame.BackgroundColor3=style.background;card.frame.BackgroundTransparency=style.transparency
-            local remaining=(event.time or now)-now
             local urgent=remaining>0 and remaining<=30
             -- Use the existing HUD tick; keep the countdown readable through both phases.
             local lit=urgent and (ctx.runtime.disableAnimations or (30-remaining)%1<0.5)
@@ -7167,8 +7251,9 @@ return function(ctx)
             local left=math.max(0,math.ceil(remaining))
             card.timer.Text=event.time and string.format("%02d:%02d",math.floor(left/60),left%60) or "LIVE"
         end
-        for i=#self.cards,#entries+1,-1 do self.cards[i].frame:Destroy();self.cards[i]=nil end
-        self.stack.Size=UDim2.new(0,210,0,math.max(0,#entries*52-6))
+        for key in pairs(self.byKey) do if not seen[key] then self:DropCard(key) end end
+        if not self.liveEvents then self.lead=nil end
+        self.stack.Size=UDim2.new(0,210,0,#entries==0 and 0 or #entries==1 and 50 or 4+#entries*52)
         self.stack.Visible=#entries>0
     end
     function tab:Clear()
@@ -7251,7 +7336,7 @@ return function(ctx)
         local state=(show or enabled) and bridge:MatchGame() or {}
         local previous=#self.cards
         local live=self.liveEvents
-        if show or previous>0 then self:Events(show and state.matchEvents or nil,show and self:OreEvent(state) or nil) end
+        if show or previous>0 then self:Events(show and state.matchEvents or nil,show and state or nil) end
         if previous~=#self.cards or live~=self.liveEvents then self.nextScan=nil end
         if enabled then
             local ok,err=pcall(self.UpdateList,self,state)
@@ -7266,6 +7351,7 @@ return function(ctx)
         self:Unwatch()
         if self.scope then self.scope:Close();self.scope=nil end
         self.index=nil
+        for key in pairs(self.byKey or {}) do self:DropCard(key) end
         table.clear(self.cards)
     end
     return tab
@@ -11457,7 +11543,8 @@ return function(ctx,f)
 end
     end)()
     factories.AutoFish = (function()
--- Selective targetPoint for fisherman_bobber only. Read the minigame UI and use normal input.
+-- Selective targetPoint for fisherman_bobber only. Read the minigame UI and call the game's own handlers:
+-- no mouse event is sent, so menus, other windows and the real cursor do not matter.
 return function(ctx)
     local bridge=ctx.bridge
     local f={category="Autokit",title="AutoFish",enabledKey="fisher",interval=0.025}
@@ -11471,15 +11558,37 @@ return function(ctx)
         end
         return node==root
     end
-    local function menuBlocked()
-        return (ctx.runtime.menuClosing or 0)>0 or ctx.menuOpen and ctx.menuOpen()
+    -- The minigame listens to one named action. Its Begin handler runs until the release, hence the own thread.
+    local function pull(held)
+        local actions=game:GetService("ContextActionService")
+        local state=held and Enum.UserInputState.Begin or Enum.UserInputState.End
+        local failed
+        task.spawn(function()
+            local ok,err=pcall(actions.CallFunction,actions,"fishing-click",state,nil)
+            if not ok then failed=tostring(err) end
+        end)
+        if failed then error(failed,0) end
     end
+    -- A cast is the rod controller's own charge and release, the same calls its Attack action makes.
+    local function charge(held)
+        local rods=bridge:Controller("FishingRodController")
+        if not rods then error("no rod controller",0) end
+        if held then
+            local item=rods:getHandItem()
+            if item and not rods.projectileHandler and rods:canLaunch() then rods:beginHolding(item,nil,rods.aimingMaid,false) end
+        else
+            rods:releaseChargeInput(rods.aimingMaid,function() return rods:isEnabled() end,nil)
+        end
+    end
+    f.pull=pull;f.charge=charge
     function f:Input(held)
-        if self.held==held or held and menuBlocked() then return end
-        local ok=pcall(ctx.fishInput,held)
-        if ok then self.held=held
+        if self.held==held then return end
+        -- A release belongs to whatever was pressed, even if the minigame opened or closed in between.
+        if held then self.pressed=self.game and "pull" or "charge" end
+        local ok,err=pcall(self[self.pressed or "charge"],held)
+        if ok or not held then self.held=held
         elseif not self.warned then
-            self.warned=true;ctx.notify("AutoFish","Mouse input unavailable")
+            self.warned=true;ctx.notify("AutoFish","Cannot use the rod: "..tostring(err))
         end
     end
     function f:Reset()
@@ -11673,16 +11782,6 @@ return function(ctx)
             end)
         end
     end
-    function f:Blocked()
-        if menuBlocked() then return true end
-        if ctx.UIS.GetFocusedTextBox and ctx.UIS:GetFocusedTextBox() then return true end
-        local app,layers=bridge:Controller("AppController"),bridge:Field("Layers")
-        if app and layers and app.isLayerOpen then
-            local ok,open=pcall(app.isLayerOpen,app,layers.MAIN)
-            return ok and open
-        end
-        return false
-    end
     function f:WatchGui()
         local function track(obj)
             if obj.Name=="FishingMinigameApp" then obj=obj:FindFirstChild("Minigame",true)
@@ -11776,7 +11875,7 @@ return function(ctx)
     end
     f.Dispose=f.Stop
     function f:Cast(now)
-        if self.recovery or self.own or menuBlocked() then return end
+        if self.recovery or self.own then return end
         local name,tool=aim:Hand()
         if not rod(name) then
             self:Reset()
@@ -11825,7 +11924,7 @@ return function(ctx)
         self:CheckBobbers(now)
         if self.anchor then self:CheckMovement() end
         local root=bridge:Alive(ctx.player)
-        if not root or self:Blocked() then self:Reset();return end
+        if not root then self:Reset();return end
         local active
         for node in pairs(self.games) do
             if visible(node,self.gui) then
@@ -12441,7 +12540,6 @@ local Players = game:GetService("Players")
 local Lighting = game:GetService("Lighting")
 local CollectionService = game:GetService("CollectionService")
 local ProximityPromptService = game:GetService("ProximityPromptService")
-local VirtualInputManager = game:GetService("VirtualInputManager")
 local RunService = game:GetService("RunService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
@@ -17475,10 +17573,6 @@ updateAllVisuals()
 
 -- === MENU ANIMATION ===
 toggleMenuWithAnimation = function(state)
-    -- Release the virtual button before a menu control can be underneath it.
-    local fisher=runtime.featureHost and runtime.featureHost.features.AutoFish
-    if state and fisher and fisher.scope then fisher:Reset() end
-    runtime.menuClosing=0
     runtime.menuHidden=not state
     menuAnimationSerial = menuAnimationSerial + 1
     local serial = menuAnimationSerial
@@ -17528,10 +17622,8 @@ toggleMenuWithAnimation = function(state)
                     })
                     menuTweens[frame] = tween
                     tween:Play()
-                    runtime.menuClosing=runtime.menuClosing+1
                     runtime:Delay(0.37, function()
                         if not runtime.active or serial~=menuAnimationSerial then return end
-                        runtime.menuClosing=runtime.menuClosing-1
                         if not isMenuOpen and frame and frame.Parent then
                             frame.Visible = false
                             frame.Position = properPos
@@ -17698,13 +17790,6 @@ do
         camera=function() return workspace.CurrentCamera end,
         menuOpen=function() return isMenuOpen end,
         taliyahWidget=function(on) toggleTaliyah(on) end,
-        fishInput=function(held)
-            local camera=workspace.CurrentCamera
-            local size=camera and camera.ViewportSize
-            local x,y=640,360
-            if size and size.X>0 and size.Y>0 then x,y=size.X/2,size.Y/2 end
-            VirtualInputManager:SendMouseButtonEvent(x,y,0,held,game,1)
-        end,
         closeMenu=function()
             if not isMenuOpen then return end
             isMenuOpen=false
