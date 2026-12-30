@@ -6415,11 +6415,31 @@ return function(ctx)
         return object:GetAttribute("TeamId") or object:GetAttribute("Team") or object:GetAttribute("teamId")
     end
     -- The card stands beside its team, outside the native list. In a second column it goes to the right.
-    function tab:Place(block,row)
+    local SLOT,GAP,PAD=40,5,7
+    -- Bed and chest share one line; a narrow screen edge gets them as two.
+    local function arrange(row,room)
+        local bed,chest,divider=row:FindFirstChild("BedLine"),row:FindFirstChild("ChestLine"),row:FindFirstChild("Divider")
+        local a,b=bed and bed.Size.X.Offset or 0,chest and chest.Size.X.Offset or 0
+        local both=bed~=nil and chest~=nil
+        local width,height=a+b+PAD*2+(both and 17 or 0),SLOT+PAD*2
+        local stacked=both and width>room
+        if stacked then width,height=math.max(a,b)+PAD*2,SLOT*2+PAD*2+9 end
+        if row:GetAttribute("Stacked")~=stacked or row.Size.X.Offset~=width or row.Size.Y.Offset~=height then
+            row:SetAttribute("Stacked",stacked)
+            row.Size=UDim2.new(0,width,0,height)
+            if bed then bed.Position=UDim2.new(0,PAD,0,PAD) end
+            if chest then chest.Position=stacked and UDim2.new(0,PAD,0,PAD+SLOT+9) or UDim2.new(0,PAD+(both and a+17 or 0),0,PAD) end
+            if divider then
+                divider.Position=stacked and UDim2.new(0,PAD,0,PAD+SLOT+4) or UDim2.new(0,PAD+a+8,0,PAD+4)
+                divider.Size=stacked and UDim2.new(1,-PAD*2,0,1) or UDim2.new(0,1,1,-PAD*2-8)
+            end
+        end
+        return width,height
+    end
+    function tab:Place(block,row,bottoms)
         local screen=self.screen
         local at,size=block.AbsolutePosition,block.AbsoluteSize
         if not screen or not at or not size or not screen.AbsolutePosition then return end
-        local width,height=row:GetAttribute("CardWidth"),row:GetAttribute("CardHeight")
         local before,after=false,false
         for other in pairs(self.blocks or {}) do
             local p,s=other.AbsolutePosition,other.AbsoluteSize
@@ -6430,24 +6450,31 @@ return function(ctx)
         local right=before and not after
         local x,y=at.X-screen.AbsolutePosition.X,at.Y-screen.AbsolutePosition.Y
         local room=(right and screen.AbsoluteSize.X-x-size.X or x)-14
-        local factor=math.clamp(math.min(room/width,size.Y/height),0.4,1)
+        local width,height=arrange(row,room)
+        local factor=math.clamp(room/width,0.55,1)
+        height*=factor
+        -- Cards are taller than a lone team header: centre them on it and never let two overlap.
+        y=math.max(y+math.min(0,(size.Y-height)/2),bottoms[right] or -math.huge)
+        bottoms[right]=y+height+4
         row.Fit.Scale=factor
         row.AnchorPoint=Vector2.new(right and 0 or 1,0)
         row.Position=UDim2.new(0,right and x+size.X+8 or x-8,0,y)
         row.Visible=self.frame~=nil and self.frame.Visible and size.Y>0
     end
     function tab:PlaceAll()
-        for block,row in pairs(self.rows) do if row.Parent and block.Parent then self:Place(block,row) end end
+        local order,bottoms={},{}
+        for block,row in pairs(self.rows) do if row.Parent and block.Parent and block.AbsolutePosition then order[#order+1]=block end end
+        table.sort(order,function(a,b) return a.AbsolutePosition.Y<b.AbsolutePosition.Y end)
+        for _,block in ipairs(order) do self:Place(block,self.rows[block],bottoms) end
     end
     function tab:DrawTeam(block,defense,chest,style)
         local row=self.rows[block]
         local groups={{name="Bed",items=defense or {}},{name="Chest",items=chest or {}}}
         local signature={}
-        local longest,lines=0,0
+        local longest=0
         for _,group in ipairs(groups) do
             table.insert(signature,group.name)
             longest=math.max(longest,#group.items)
-            if #group.items>0 then lines+=1 end
             for _,item in ipairs(group.items) do
                 local image=item.image or bridge:ItemImage(item.itemType) or ""
                 table.insert(signature,item.itemType.."|"..tostring(item.amount).."|"..tostring(image))
@@ -6477,33 +6504,30 @@ return function(ctx)
             for _,name in ipairs({"BedLine","ChestLine","Divider"}) do
                 local old=row:FindFirstChild(name);if old then old:Destroy() end
             end
-            local width,height=longest*32-4+16,lines*28+(lines-1)*9+14
-            local y=7
             for _,group in ipairs(groups) do
                 if #group.items==0 then continue end
-                if y>7 then
-                    local divider=Instance.new("Frame",row)
-                    divider.Name="Divider";divider.BorderSizePixel=0;divider.ZIndex=21
-                    divider.Position=UDim2.new(0,8,0,y-5);divider.Size=UDim2.new(1,-16,0,1)
-                    divider.BackgroundColor3=Color3.new(1,1,1);divider.BackgroundTransparency=0.86
-                end
                 local line=Instance.new("Frame",row)
                 line.Name=group.name.."Line";line.BackgroundTransparency=1;line.ZIndex=21
-                line.Position=UDim2.new(0,8,0,y);line.Size=UDim2.new(1,-16,0,28)
+                line.Size=UDim2.new(0,#group.items*(SLOT+GAP)-GAP,0,SLOT)
                 for index,item in ipairs(group.items) do
-                    local slot=host:Slot(line,28)
+                    local slot=host:Slot(line,SLOT)
                     slot.Frame.Name=group.name
-                    slot.Frame.Position=UDim2.new(0,(index-1)*32,0,0)
+                    slot.Frame.Position=UDim2.new(0,(index-1)*(SLOT+GAP),0,0)
                     slot.Icon.ScaleType=Enum.ScaleType.Fit
                     host:Item(slot,item,true)
                     slot.Text.TextScaled=true
+                    slot.Amount.TextSize=17;slot.Amount.TextStrokeTransparency=0.25
                     -- The game's tab sorts layers globally: anything below the card's own layer is drawn under its fill.
                     slot.Frame.ZIndex=22;slot.Icon.ZIndex=23;slot.Text.ZIndex=24;slot.Amount.ZIndex=24
                 end
-                y+=37
             end
-            row:SetAttribute("CardWidth",width);row:SetAttribute("CardHeight",height)
-            row.Size=UDim2.new(0,width,0,height)
+            if #groups[1].items>0 and #groups[2].items>0 then
+                local divider=Instance.new("Frame",row)
+                divider.Name="Divider";divider.BorderSizePixel=0;divider.ZIndex=21
+                divider.BackgroundColor3=Color3.new(1,1,1);divider.BackgroundTransparency=0.7
+            end
+            row:SetAttribute("Stacked",nil)
+            arrange(row,math.huge)
         end
         for _,line in ipairs(row:GetChildren()) do
             if line.Name=="BedLine" or line.Name=="ChestLine" then
