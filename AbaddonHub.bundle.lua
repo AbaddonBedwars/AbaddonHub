@@ -6497,6 +6497,8 @@ return function(ctx)
                     slot.Icon.ScaleType=Enum.ScaleType.Fit
                     host:Item(slot,item,true)
                     slot.Text.TextScaled=true
+                    -- The game's tab sorts layers globally: anything below the card's own layer is drawn under its fill.
+                    slot.Frame.ZIndex=22;slot.Icon.ZIndex=23;slot.Text.ZIndex=24;slot.Amount.ZIndex=24
                 end
                 y+=37
             end
