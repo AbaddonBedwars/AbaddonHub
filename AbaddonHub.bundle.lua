@@ -857,7 +857,7 @@ return function(ctx)
     function manager:Update()
         for player,record in pairs(self.records) do
             local hum=record.character:FindFirstChildOfClass("Humanoid")
-            if player.Character~=record.character or not record.character.Parent or (hum and hum.Health<=0) then self:Remove(player)
+            if (player.boss and player.visual or player.Character)~=record.character or not record.character.Parent or (hum and hum.Health<=0) then self:Remove(player)
             else self:Render(player,record) end
         end
     end
@@ -1000,6 +1000,65 @@ return function(ctx)
     runtime:Connect(cs:GetInstanceRemovedSignal(tag),function(model) dummies:Remove(model) end)
     for _,model in ipairs(cs:GetTagged(tag)) do dummies:Add(model) end
     return dummies
+end
+    end)()
+    factories.Bosses = (function()
+-- Match bosses (Titan, Diamond Guardian, Bhaa) for Player ESP and Target Scanner only.
+-- The server model is an invisible hitbox with the health; the visible body is a separate client model.
+return function(ctx)
+    local bosses={list={},models={}}
+    local cs,runtime=ctx.CollectionService,ctx.runtime
+    local colors={GolemBoss=Color3.fromRGB(255,140,60),DiamondGuardian=Color3.fromRGB(90,215,255),Bhaa=Color3.fromRGB(255,205,70)}
+    local created=0
+    local function root(proxy)
+        local part=proxy.part
+        if not part or part.Parent~=proxy.Character then
+            part=proxy.Character and (proxy.Character.PrimaryPart or proxy.Character:FindFirstChildWhichIsA("BasePart"))
+            proxy.part=part
+        end
+        return part
+    end
+    -- Body the outline belongs to: the nearest client model of the same kind.
+    local function visual(proxy)
+        local body=proxy.visual
+        if body and body.Parent then return body end
+        proxy.visual=nil
+        local part,now=root(proxy),os.clock()
+        if not part or (proxy.retry and now<proxy.retry) then return nil end
+        proxy.retry=now+1
+        local best=40
+        for _,model in ipairs(cs:GetTagged("GameEntity_"..proxy.kind)) do
+            local center=model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart")
+            local distance=center and (center.Position-part.Position).Magnitude
+            if distance and distance<best then best=distance;proxy.visual=model end
+        end
+        return proxy.visual
+    end
+    function bosses:Remove(model)
+        local proxy=self.models[model]
+        if not proxy then return end
+        self.models[model]=nil
+        table.remove(self.list,table.find(self.list,proxy))
+        proxy.Parent=nil
+        if runtime.playerLeft then runtime.playerLeft(proxy) end
+        proxy.Character=nil;proxy.part=nil;proxy.visual=nil
+    end
+    function bosses:Add(model,kind)
+        if self.models[model] or not model:IsA("Model") or not model:IsDescendantOf(ctx.workspace) then return end
+        created+=1
+        local proxy={boss=true,kind=kind,Name=model.Name.." !"..created,DisplayName=kind=="Bhaa" and "Bhaa" or model.Name,
+            UserId=-5000-created,Character=model,Parent=ctx.workspace,TeamColor={Color=colors[kind]},Root=root,Visual=visual}
+        function proxy:GetAttribute(key) return model:GetAttribute(key) end
+        function proxy:FindFirstChild() return nil end
+        self.models[model]=proxy
+        table.insert(self.list,proxy)
+    end
+    for kind in pairs(colors) do
+        runtime:Connect(cs:GetInstanceAddedSignal(kind),function(model) bosses:Add(model,kind) end)
+        runtime:Connect(cs:GetInstanceRemovedSignal(kind),function(model) bosses:Remove(model) end)
+        for _,model in ipairs(cs:GetTagged(kind)) do bosses:Add(model,kind) end
+    end
+    return bosses
 end
     end)()
     factories.HealthDisplay = (function()
@@ -1514,6 +1573,7 @@ return function(ctx, factories)
     end
     ctx.bridge=factories.BedwarsBridge(ctx)
     ctx.dummies=factories.Dummies(ctx);ctx.runtime.dummies=ctx.dummies
+    ctx.runtime.bosses=factories.Bosses(ctx)
     ctx.aim=factories.ProjectileAim(ctx)
     ctx.chickenAim=factories.ChickenAim(ctx)
     if ctx.runtime.espGui then
@@ -3293,7 +3353,9 @@ return function(ctx)
         cached[mode]={items=filtered,mask=mask}
         return filtered
     end
+    local none={}
     function info:Items(player,scanner)
+        if player.boss then return none end
         local feature=ctx.host.features[scanner and "TargetScanner" or "ESPInfo"]
         local mask=maskFor(feature and feature.settings,scanner)
         local cached=self.cache[player]
@@ -12502,6 +12564,27 @@ runtime.OwnerOf=function(character)
     if dummies then return dummies:Owner(character) end
     return Players:GetPlayerFromCharacter(character)
 end
+-- Bosses are targets of the ESP and the scanner only: they are nobody's teammate and have no gear.
+runtime.Targets=function()
+    local roster,bosses=runtime.Roster(),runtime.bosses
+    if not bosses or #bosses.list==0 then return roster end
+    roster=table.clone(roster)
+    for _,boss in ipairs(bosses.list) do table.insert(roster,boss) end
+    return roster
+end
+runtime.TargetOf=function(character)
+    return runtime.OwnerOf(character) or runtime.bosses and runtime.bosses.models[character]
+end
+-- How closely the view points at a boss; its hitbox is far wider than a player.
+runtime.BossAim=function(root,position,look)
+    local offset,half=root.Position-position,root.Size*0.5
+    local point=look*math.max(offset:Dot(look),0)
+    local x=math.clamp(point.X,offset.X-half.X,offset.X+half.X)
+    local y=math.clamp(point.Y,offset.Y-half.Y,offset.Y+half.Y)
+    local z=math.clamp(point.Z,offset.Z-half.Z,offset.Z+half.Z)
+    local length=math.sqrt(x*x+y*y+z*z)
+    return length<0.01 and 1 or (look.X*x+look.Y*y+look.Z*z)/length,offset.Magnitude-half.X
+end
 runtime.playerLeft=function(p)
     if runtime.espViews then runtime.espViews[p]=nil end
     if runtime.espInactive then runtime.espInactive[p]=nil end
@@ -13439,7 +13522,7 @@ local function updatePlayerEsp(dt)
     end
 
     playerEspNeedsCleanup=true
-    local roster=batch and batch.roster or runtime.Roster()
+    local roster=batch and batch.roster or runtime.Targets()
     local first=batch and batch.cursor or 1
     local last=#roster
     if dt then
@@ -13456,7 +13539,8 @@ local function updatePlayerEsp(dt)
         if targetPlayer ~= player and (not dt or targetPlayer.Parent) then
             local char = targetPlayer.Character
             local hum=char and char:FindFirstChild("Humanoid")
-            local root=char and char:FindFirstChild("HumanoidRootPart")
+            local boss=targetPlayer.boss
+            local root=char and (boss and targetPlayer:Root() or char:FindFirstChild("HumanoidRootPart"))
             if root and hum and hum.Health>0 then
                 runtime.espInactive[targetPlayer]=nil
                     local teamColor=targetPlayer.Team and targetPlayer.Team.TeamColor.Color
@@ -13484,7 +13568,7 @@ local function updatePlayerEsp(dt)
                             box.ZIndex = 10
                             box.Transparency = 0.5
                             box.Color3 = teamColor
-                            box.Size = Vector3.new(3, 6, 3)
+                            box.Size = boss and root.Size or Vector3.new(3, 6, 3)
                             box.CFrame = CFrame.new(0, 0, 0)
                             box.Parent = espFolderPlayers;boxRef=box
                         else
@@ -13494,7 +13578,7 @@ local function updatePlayerEsp(dt)
                     elseif currentEspMode == "Outline" then
                         local oldBox=boxRef
                         if oldBox then oldBox:Destroy();boxRef=nil end
-                        runtime.playerEspHighlights[targetPlayer]=runtime.highlights:Set(targetPlayer,"esp",char,{
+                        runtime.playerEspHighlights[targetPlayer]=runtime.highlights:Set(targetPlayer,"esp",boss and targetPlayer:Visual() or char,{
                             fillColor=teamColor,outlineColor=teamColor,fillTransparency=0.5,outlineTransparency=0,
                         })
                     else
@@ -13520,7 +13604,9 @@ local function updatePlayerEsp(dt)
                             gui.Parent=espFolderPlayers
                             return gui
                         end
-                        view={mode=currentEspMode,bb=board("_BB",84,12,4,0.5),hp=board("_HPBB",68,9,-3.2,-0.5)}
+                        local above,below=4,-3.2
+                        if boss then above=root.Size.Y/2+1.5;below=-root.Size.Y/2-0.5 end
+                        view={mode=currentEspMode,bb=board("_BB",84,12,above,0.5),hp=board("_HPBB",68,9,below,-0.5)}
                         view.bb:SetAttribute("EspMode",currentEspMode)
                         local bar=Instance.new("Frame",view.hp);bar.Name="BarBG"
                         bar.Position=UDim2.new(0,1,0,1);bar.Size=UDim2.new(1,-2,1,-2)
@@ -14241,7 +14327,7 @@ runtime.updateTargetHUD=function(tick)
             and currentTarget.Parent:FindFirstChild("Humanoid") and currentTarget.Parent.Humanoid.Health>0 then
             local hum = currentTarget.Parent and currentTarget.Parent:FindFirstChild("Humanoid")
             if hum then
-                local targetPlayer=runtime.OwnerOf(currentTarget.Parent)
+                local targetPlayer=runtime.TargetOf(currentTarget.Parent)
                 nodes.name.Text = targetPlayer and targetPlayer.DisplayName or currentTarget.Parent.Name
 
                 -- Плавний HP повзунок
@@ -14317,7 +14403,7 @@ local function updateScanner(skipSearch)
     -- A retained target can change teams without respawning.
     if currentTarget then
         local hum = currentTarget.Parent and currentTarget.Parent:FindFirstChild("Humanoid")
-        local owner=currentTarget.Parent and runtime.OwnerOf(currentTarget.Parent)
+        local owner=currentTarget.Parent and runtime.TargetOf(currentTarget.Parent)
         if not owner or not hum or hum.Health<=0 or teammate(owner) then
             currentTarget = nil
             runtime.scannerLastSeen=nil;runtime.scannerShield=nil
@@ -14357,6 +14443,18 @@ local function updateScanner(skipSearch)
             end
         end
 
+        -- A player in view always wins over the boss behind them.
+        if not bestTarget and runtime.bosses then
+            for _,boss in ipairs(runtime.bosses.list) do
+                local root,hum=boss:Root(),boss.Character:FindFirstChild("Humanoid")
+                if root and hum and hum.Health>0 then
+                    local dot=runtime.BossAim(root,camPos,camLook)
+                    local _,dist=runtime.BossAim(root,myRoot.Position,camLook)
+                    if dist<=SCAN_RANGE and dot>=LOOK_DOT and dot>bestDot then bestDot=dot;bestTarget=root end
+                end
+            end
+        end
+
         if bestTarget then runtime.scannerLastSeen=os.clock() end
         if bestTarget and bestTarget ~= currentTarget then
             runtime.scannerShield=nil
@@ -14365,7 +14463,9 @@ local function updateScanner(skipSearch)
             scannerDisplayHp = nil
             scannerIsSpinning = false
             scannerRotation = 0
-            createScanner(currentTarget)
+            -- Diamond Guardians get the card without the crosshair frame.
+            local boss=runtime.TargetOf(currentTarget.Parent)
+            if boss and boss.kind=="DiamondGuardian" then destroyLockVisuals() else createScanner(currentTarget) end
         end
         if not bestTarget and currentTarget and (not runtime.scannerLastSeen or os.clock()-runtime.scannerLastSeen>=15) then
             runtime.scannerLastSeen=nil;runtime.scannerShield=nil
@@ -17504,7 +17604,7 @@ do
             if not isTargetScannerEnabled or not currentTarget then return nil end
             local character=currentTarget.Parent
             local hum=character and character:FindFirstChild("Humanoid")
-            if hum and hum.Health>0 then return runtime.OwnerOf(character) end
+            if hum and hum.Health>0 then return runtime.TargetOf(character) end
         end,
         alarm={
             enabled=function() return isBedAlarmEnabled end,
