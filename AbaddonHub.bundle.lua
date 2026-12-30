@@ -2755,7 +2755,13 @@ return function(ctx)
         end
     end
     function feature:Position()
-        if self.settings.bedAlarmAuto then return bridge:Position(self:Bed()) end
+        if self.settings.bedAlarmAuto then
+            -- A broken or streamed-out bed keeps guarding the spot where it stood.
+            local team,position=bridge:Team(ctx.player),bridge:Position(self:Bed())
+            if position then self.lastBed={team=team,position=position}
+            elseif team and self.lastBed and self.lastBed.team==team then position=self.lastBed.position end
+            return position
+        end
         return ctx.alarm.state().manualPosition
     end
     local icon="rbxassetid://112488474486174"
