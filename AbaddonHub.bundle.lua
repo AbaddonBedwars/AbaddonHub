@@ -544,6 +544,16 @@ return {
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
     tabEvents={type="boolean",default=false}, tabOres={type="boolean",default=true}, tabEventsAlways={type="boolean",default=false},
     fisher={type="boolean",default=false},
+    vulcan={type="boolean",default=false},
+    vulcanFire={type="boolean",default=true},
+    vulcanEdge={type="boolean",default=true},
+    vulcanClean={type="boolean",default=false},
+    vulcanMode={type="number",min=1,max=3,step=1,default=1,names={"Lock-on","Nearest","Off"}},
+    vulcanBind={type="keybind",default="Unknown"},
+    vulcanLock={type="number",min=.2,max=3,step=.1,default=1},
+    vulcanCone={type="number",min=3,max=30,step=1,default=8},
+    vulcanTurn={type="number",min=60,max=720,step=10,default=300},
+    vulcanRange={type="number",min=50,max=450,step=10,default=250},
     umaEnabled={type="boolean",default=false},
     umaBind={type="keybind",default="Unknown"},
     umaAvoidPlayers={type="boolean",default=true},
@@ -1504,7 +1514,7 @@ return function(ctx, factories)
                 Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
                 local function refresh()
                     local value=feature.settings[key]
-                    title.Text=label..": "..(rule.step==1 and string.format("%d",value) or string.format("%.2f",value):gsub("0+$",""):gsub("%.$",""))
+                    title.Text=label..": "..(rule.names and rule.names[value] or rule.step==1 and string.format("%d",value) or string.format("%.2f",value):gsub("0+$",""):gsub("%.$",""))
                     fill.Size=UDim2.new((feature.settings[key]-rule.min)/(rule.max-rule.min),0,1,0)
                     fill.BackgroundColor3=ctx.style().accent
                 end
@@ -1721,7 +1731,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","UmaCorrector","FarLabels"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","UmaCorrector","FarLabels"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -1729,6 +1739,7 @@ return function(ctx, factories)
         if key==uma.settings.umaBind and ctx.kits:HasLocalKit("spirit_summoner") then
             host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
         end
+        if key==host.features.VulcanHelper.settings.vulcanBind then host.features.VulcanHelper:NextMode() end
         if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
@@ -10900,6 +10911,7 @@ return function(ctx)
     local aim={providers={}}
     local kinds={fishing_rod="fish",fishing_rod_1="fish",fishing_rod_2="fish",fishing_rod_3="fish",
         fisherman_bobber="fish",spirit_staff="uma",attack_spirit="uma",heal_spirit="uma",
+        turretBullet="vulcan",camera_turret="vulcan",
         chicken_deploy="chicken",deploy_chicken="chicken",
         pumpkin_bomb_1="pumpkin",pumpkin_bomb_2="pumpkin",pumpkin_bomb_3="pumpkin"}
     local function nameOf(item)
@@ -11956,6 +11968,582 @@ return function(ctx)
             self:Input(true);self.releaseAt=now+period*0.5;self.nextTap=now+period
         end
     end
+    return f
+end
+    end)()
+    factories.VulcanHelper = (function()
+-- Lock-on for the camera turret the player controls through the tablet. Holding the view near an enemy fills a bar;
+-- a full bar locks the target, then the turret follows it with lead and fires. Turning the view away releases the lock.
+-- A key switches between the lock, the nearest open enemy and manual control. The widget lives in the turret view only.
+-- Turning goes through the game's own angles and spring and shots through its own fire method: no mouse event is sent.
+return function(ctx)
+    local bridge,aim,cs,world=ctx.bridge,ctx.aim,ctx.CollectionService,ctx.workspace
+    local V=Vector3.new
+    local f={category="Autokit",enabledKey="vulcan",title="Vulcan Helper",interval=0}
+    f.clock,f.gameTime=os.clock,time
+    f.options={{"vulcan","Enabled"},{"vulcanMode","Mode"},{"vulcanBind","Switch mode key"},{"vulcanFire","Auto fire"},{"vulcanEdge","Shoot past cover"},{"vulcanClean","Clean screen"},{"vulcanLock","Lock time (s)"},{"vulcanCone","Lock angle (deg)"},{"vulcanTurn","Turn speed (deg/s)"},{"vulcanRange","Range (studs)"}}
+    local LOCK,NEAREST,OFF=1,2,3
+    local pitchLimit=.8 -- The game clamps the turret to this angle.
+    local walkLimit=26
+    local jumpSpeed=48
+    local memory=2 -- Seconds of movement kept per target.
+    local steerSpeed=math.rad(10) -- Slower mouse drift is corrected, not treated as a turn.
+    local lostAfter=1.5 -- Seconds out of reach before the lock is dropped.
+    local heights={V(0,0,0),V(0,1.4,0),V(0,-1.6,0)}
+    -- The game looks for a body 1.5 studs to the sides of the bullet, but for a wall only .5. A bullet that passes
+    -- beside or above the target still counts. Side offset, height offset.
+    local edges={{1.9,0},{-1.9,0},{1.9,1.8},{-1.9,1.8},{0,2.2},{1.2,2.2},{-1.2,2.2},{1.9,-1.6},{-1.9,-1.6}}
+    -- The body is checked before the wall, so a bullet stopped by a thin wall reaches the one who leans on it.
+    -- The bullet is checked every 2.7 studs, so the last check may already be this deep inside the wall.
+    local depth=2.2
+    local function leans(wall,unit,body)
+        if typeof(wall)~="Vector3" then return false end
+        local d=wall+unit*depth-body
+        return math.abs(d.X)<2.4 and math.abs(d.Z)<2.4 and math.abs(d.Y)<3.3
+    end
+    local function flat(v) return V(v.X,0,v.Z) end
+
+    -- Movement ---------------------------------------------------------------------------------------------------
+    local function between(track,from,to)
+        local a,b
+        for i=#track,1,-1 do
+            local s=track[i]
+            if not b and s.t<=to then b=s end
+            if s.t<=from then a=s;break end
+        end
+        a=a or track[1]
+        if not a or not b or b.t-a.t<.03 then return end
+        return (b.p-a.p)*(1/(b.t-a.t))
+    end
+    function f:Sample(root,now)
+        local track=self.tracks[root]
+        if not track then track={turns={}};self.tracks[root]=track end
+        local last=track[#track]
+        if last and now-last.t<.015 then return track end
+        local pos=root.Position
+        -- A teleport or a respawn is not a speed.
+        if last and (pos-last.p).Magnitude>math.max(12,(now-last.t)*150) then
+            table.clear(track);track.turns={};track.hopAt=nil;track.falling=nil
+        end
+        table.insert(track,{t=now,p=pos})
+        while track[1] and now-track[1].t>memory do table.remove(track,1) end
+        -- Remember every sharp change of direction: their rhythm tells when the next one comes.
+        local speed=between(track,now-.05,now)
+        if speed then
+            -- Up again right after a fall: a target that keeps jumping.
+            if speed.Y<-10 then track.falling=now
+            elseif speed.Y>12 then
+                if track.falling and now-track.falling<.15 then track.hopAt=now end
+                track.falling=nil
+            end
+            speed=flat(speed)
+        end
+        if speed and speed.Magnitude>6 then
+            local heading=speed.Unit
+            if track.heading and track.heading:Dot(heading)<-.3 then
+                table.insert(track.turns,now-.03)
+                if #track.turns>6 then table.remove(track.turns,1) end
+            end
+            track.heading=heading
+        end
+        return track
+    end
+    -- Average time between turns and how even it is. Nil when the target is not dodging now.
+    local function rhythm(turns,now)
+        local count=#turns
+        if count<2 then return end
+        local sum,list=0,{}
+        for i=2,count do
+            local gap=turns[i]-turns[i-1]
+            if gap<1.2 then sum+=gap;table.insert(list,gap) end
+        end
+        if #list==0 then return end
+        local mean=sum/#list
+        local since=now-turns[count]
+        if since>math.max(mean*1.8,.35) then return end
+        local spread=0
+        for _,gap in ipairs(list) do spread+=math.abs(gap-mean) end
+        return mean,since,#list>=2 and spread/#list/mean<.2
+    end
+    function f:Motion(root,track,now)
+        local m={turnRate=0,climb=0,accel=V(0,0,0)}
+        local speed=between(track,now-.07,now)
+        if not speed then
+            local v=root.AssemblyLinearVelocity
+            speed=typeof(v)=="Vector3" and v or V(0,0,0)
+        end
+        m.run=flat(speed);m.climb=speed.Y
+        local before=between(track,now-.19,now-.09)
+        if before then
+            local old=flat(before)
+            m.accel=(m.run-old)*(1/.105)
+            local a,b=old.Magnitude,m.run.Magnitude
+            if a>6 and b>6 and math.abs(a-b)<math.max(a,b)*.2 then
+                -- The same pace in a new direction is a curve.
+                local angle=math.atan2(old.X*m.run.Z-old.Z*m.run.X,old:Dot(m.run))
+                if math.abs(angle)<1 then m.turnRate=angle/.105 end
+            end
+        end
+        m.gap,m.since,m.even=rhythm(track.turns,now)
+        return m
+    end
+    local turnPower=200 -- How fast a walking character reverses, studs/s^2.
+    local function curve(run,rate,t)
+        if math.abs(rate)<.3 then return run*t end
+        local a=rate*t
+        local s,c=math.sin(a)/rate,(1-math.cos(a))/rate
+        return V(run.X*s-run.Z*c,0,run.X*c+run.Z*s)
+    end
+    local function at(track,t)
+        for i=#track,2,-1 do
+            local a,b=track[i-1],track[i]
+            if a.t<=t then return a.p+(b.p-a.p)*math.clamp((t-a.t)/(b.t-a.t),0,1) end
+        end
+    end
+    -- An even rhythm repeats: the way ahead is the one of the last full swing.
+    local function repeated(track,m,now,t)
+        local swing=2*m.gap
+        while swing<t do swing+=2*m.gap end
+        local before,start=at(track,now-swing+t),at(track,now-swing)
+        if before and start then return flat(before-start) end
+    end
+    -- Follows a dodging target through its next turn.
+    local function dodge(m,heading,t)
+        local pace=math.clamp(m.run.Magnitude,16,walkLimit)
+        local along=m.run:Dot(heading)
+        -- In the middle of a turn the acceleration already shows the new side.
+        local push=m.accel:Dot(heading)
+        local side=math.abs(push)>90 and math.sign(push) or along<0 and -1 or 1
+        local left=m.even and math.max(m.gap-m.since,.02) or math.huge
+        local moved,step=0,.02
+        for i=1,math.ceil(t/step) do
+            local dt=math.min(step,t-(i-1)*step)
+            left-=dt
+            if left<=0 then side=-side;left=m.gap end
+            along+=math.clamp(side*pace-along,-turnPower*dt,turnPower*dt)
+            moved+=along*dt
+        end
+        return heading*moved
+    end
+    function f:Predict(root,m,t)
+        local pos=root.Position
+        local step
+        local track=self.tracks[root]
+        if m.gap and track and track.heading then
+            local now=track[#track].t
+            step=m.even and repeated(track,m,now,t) or dodge(m,track.heading,t)
+        elseif m.turnRate~=0 then step=curve(m.run,m.turnRate,t)
+        else
+            -- Speeding up or stopping: carried on briefly, never past a normal pace and never backwards.
+            local future=m.run+m.accel*math.min(t,.08)
+            local limit=math.max(m.run.Magnitude,walkLimit)
+            if future.Magnitude>limit then future=future.Unit*limit end
+            if future:Dot(m.run)<0 then future=V(0,0,0) end
+            step=future*t
+        end
+        if step.Magnitude>.05 then
+            local wall=world:Raycast(pos,step+step.Unit,self.params)
+            if wall then
+                local room=math.max(0,(wall.Position-pos).Magnitude-1)
+                if room<step.Magnitude then step=step.Unit*room end
+            end
+        end
+        local point=pos+step
+        if m.air then
+            -- The measured climb is the middle of its short window.
+            local climb=m.climb-world.Gravity*.035
+            local y=climb*t-.5*world.Gravity*t*t
+            local ground=world:Raycast(point,V(0,math.min(y,0)-3.5,0),self.params)
+            if ground then
+                local floor=ground.Position.Y+3-point.Y
+                if y<floor then
+                    y=floor
+                    if track and track.hopAt and self.clock()-track.hopAt<.8 then
+                        -- Time left after the landing goes into the next jump.
+                        local g=world.Gravity
+                        local rest=t-(climb+math.sqrt(math.max(0,climb*climb-2*g*floor)))/g
+                        rest=math.max(0,rest)%(2*jumpSpeed/g)
+                        y=floor+jumpSpeed*rest-.5*g*rest*rest
+                    end
+                end
+            end
+            point+=V(0,y,0)
+        end
+        return point
+    end
+
+    -- Targets ----------------------------------------------------------------------------------------------------
+    local function turretOf()
+        local turret=bridge:MatchGame().selectedTurret
+        if typeof(turret)~="Instance" or not turret.Parent or not cs:HasTag(turret,"engineer-turret") then return end
+        local head=turret:FindFirstChild("Head")
+        local rotate=turret:FindFirstChild("Rotate")
+        local muzzle=head and head:FindFirstChild("BulletOrigin")
+        if muzzle and rotate then return turret,rotate,muzzle.WorldPosition end
+    end
+    local function numbers()
+        local all=bridge:Field("ProjectileMeta")
+        local meta=type(all)=="table" and all.turretBullet or {}
+        return tonumber(meta.launchVelocity) or 320,tonumber(meta.gravitationalAcceleration) or 10,tonumber(meta.lifetimeSec) or 1.5
+    end
+    function f:Refresh(now)
+        self.nextPick=now+.1
+        local ignore={}
+        for _,obj in ipairs(cs:GetTagged("Turret")) do table.insert(ignore,obj) end
+        for _,obj in ipairs(cs:GetTagged("entity")) do table.insert(ignore,obj) end
+        local blockers=world:FindFirstChild("Blockers")
+        if blockers then table.insert(ignore,blockers) end
+        local enemies={}
+        for _,player in ipairs(ctx.dummies:Roster()) do
+            local character=player.Character
+            if character then table.insert(ignore,character) end
+            local root,hum=bridge:Alive(player)
+            if root and player~=ctx.player and player:GetAttribute("Spectator")~=true and bridge:Enemy(player) then
+                if ctx.host.factories.HealthDisplay.Read(character,hum)>0 then table.insert(enemies,{player=player,root=root}) end
+            end
+        end
+        self.params.FilterDescendantsInstances=ignore
+        self.enemies=enemies
+        for root in pairs(self.tracks) do if not root.Parent then self.tracks[root]=nil end end
+    end
+    -- Direction for the bullet, or nil when the target is out of reach. open tells whether nothing stands in the way.
+    function f:Shot(origin,root,now)
+        local v,g,life=numbers()
+        if (root.Position-origin).Magnitude>self.settings.vulcanRange then return end
+        local motion=self:Motion(root,self:Sample(root,now),now)
+        motion.air=math.abs(motion.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params)
+        local fallback,base,arrive
+        for _,height in ipairs(heights) do
+            local t=(root.Position-origin).Magnitude/v
+            local unit,body,point
+            for _=1,3 do
+                body=self:Predict(root,motion,t);point=body+height
+                unit,t=aim:Solve(origin,point,v,g,false)
+                if not unit then break end
+            end
+            if unit and t<=life and math.abs(math.asin(math.clamp(unit.Y,-1,1)))<=pitchLimit then
+                base=base or body;arrive=arrive or t
+                local wall=aim:Trace(origin,unit*v,g,t,self.params,.15,.1)
+                local shot={unit=unit,point=point,time=t,open=not wall}
+                if not wall then return shot end
+                shot.thin=leans(wall.Position,unit,body)
+                if not fallback or shot.thin and not fallback.thin then fallback=shot end
+            end
+        end
+        if not fallback or not self.settings.vulcanEdge then
+            if fallback then fallback.thin=nil end
+            return fallback
+        end
+        return self:Edge(origin,base,arrive,v,g,root,now) or fallback
+    end
+    -- A free path that passes close enough to the body. The one that worked last is tried first.
+    function f:Edge(origin,body,t,v,g,root,now)
+        local track=self.tracks[root]
+        if track.edgeAt and now-track.edgeAt<.06 and not track.edge then return end
+        track.edgeAt=now
+        local ahead=flat(body-origin)
+        if ahead.Magnitude<4 then return end
+        ahead=ahead.Unit
+        local side=V(-ahead.Z,0,ahead.X)
+        local function try(index)
+            local spec=edges[index]
+            local point=body+side*spec[1]+V(0,spec[2],0)
+            local unit,time=aim:Solve(origin,point,v,g,false)
+            if unit and math.abs(math.asin(math.clamp(unit.Y,-1,1)))<=pitchLimit
+                and not aim:Trace(origin,unit*v,g,time,self.params,.5,.1) then
+                track.edge=index
+                return {unit=unit,point=point,time=time,open=true,edge=true}
+            end
+        end
+        local shot=track.edge and try(track.edge)
+        if shot then return shot end
+        local last=track.edge
+        track.edge=nil
+        for index=1,#edges do
+            if index~=last then
+                shot=try(index)
+                if shot then return shot end
+            end
+        end
+    end
+    -- The enemy closest to the crosshair inside the lock angle. Walls do not matter here, only for firing.
+    function f:Nearest(origin,look,now)
+        local limit=math.cos(math.rad(self.settings.vulcanCone))
+        local near={}
+        for _,enemy in ipairs(self.enemies) do
+            local away=enemy.root.Position-origin
+            enemy.dot=away.Magnitude>.1 and look:Dot(away.Unit) or -1
+            -- Two enemies side by side must not keep resetting the bar.
+            enemy.angle=math.acos(math.clamp(enemy.dot,-1,1))-(self.lock and self.lock.root==enemy.root and math.rad(1.5) or 0)
+            if enemy.dot>=limit and away.Magnitude<=self.settings.vulcanRange then table.insert(near,enemy) end
+        end
+        table.sort(near,function(a,b) return a.angle<b.angle end)
+        for i=1,math.min(#near,4) do
+            if self:Shot(origin,near[i].root,now) then return near[i] end
+        end
+    end
+    function f:Capture(origin,look,now,dt,picking)
+        if picking then
+            local enemy=self:Nearest(origin,look,now)
+            if enemy then
+                if not self.lock or self.lock.root~=enemy.root then self.lock={root=enemy.root,player=enemy.player,time=0} end
+                self.lock.held=true
+            elseif self.lock then self.lock.held=false end
+        end
+        local lock=self.lock
+        if not lock then return end
+        if bridge:Alive(lock.player)~=lock.root then self.lock=nil;return end
+        lock.time+=lock.held and dt or -2*dt
+        if lock.time<=0 and not lock.held then self.lock=nil
+        elseif lock.time>=self.settings.vulcanLock then
+            self.lock=nil;self.shot=nil
+            self.target={root=lock.root,player=lock.player,seen=now,reached=true}
+        end
+    end
+    -- Nearest mode: the closest enemy with a line of fire. The current one is kept unless another is clearly closer.
+    function f:Closest(origin,now)
+        local current=self.target and self.target.root
+        -- A post or a corner in passing is not a reason to turn away.
+        local grace=current and self.target.openAt and now-self.target.openAt<.4
+        for _,enemy in ipairs(self.enemies) do
+            enemy.away=(enemy.root.Position-origin).Magnitude*(enemy.root==current and .8 or 1)
+        end
+        table.sort(self.enemies,function(a,b) return a.away<b.away end)
+        for i=1,math.min(#self.enemies,6) do
+            local enemy=self.enemies[i]
+            local shot=self:Shot(origin,enemy.root,now)
+            if shot and shot.open then
+                if enemy.root~=current and not (grace and self.shot and not self.shot.open) then
+                    self.shot=nil;self.target={root=enemy.root,player=enemy.player,seen=now}
+                end
+                return
+            end
+        end
+    end
+    -- Called by the mode key. Works only in the turret view.
+    function f:NextMode()
+        if self.turret then ctx.host:Set(self,"vulcanMode",self.settings.vulcanMode%3+1) end
+    end
+    function f:Changed(key)
+        if key~="vulcanMode" or not self.scope then return end
+        self.lock=nil
+        if self.settings.vulcanMode==OFF then self:Release()
+        elseif self.target then self.target.reached=true;self.target.carried=nil end
+    end
+    -- The game adds mouse movement to the angles between two updates. Whatever this module did not add is the player.
+    function f:Steered(control,now,dt)
+        if self.angleX then
+            local x,y=control.angleX-self.angleX,control.angleY-self.angleY
+            if math.sqrt(x*x+y*y)>steerSpeed*dt then self.steeredAt=now end
+        end
+        return self.steeredAt~=nil and now-self.steeredAt<.12
+    end
+
+    -- Bar --------------------------------------------------------------------------------------------------------
+    function f:Build()
+        local host,skin=ctx.host,ctx.runtime.skin
+        local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
+        screen.Name="Abaddon_VulcanLock";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=6
+        local frame=Instance.new("Frame",screen)
+        frame.Name="Lock";frame.BorderSizePixel=0;frame.AnchorPoint=Vector2.new(.5,0)
+        frame.Size=UDim2.new(0,280,0,70);frame.Position=UDim2.new(.5,0,.5,44)
+        Instance.new("UICorner",frame).CornerRadius=UDim.new(0,17)
+        local mode=host:Text(frame,"Mode","",UDim2.new(1,-104,0,14),UDim2.new(0,14,0,9),11)
+        mode.TextXAlignment=Enum.TextXAlignment.Left
+        local label=host:Text(frame,"Target","",UDim2.new(1,-104,0,20),UDim2.new(0,14,0,25),14)
+        label.TextXAlignment=Enum.TextXAlignment.Left;label.TextTruncate=Enum.TextTruncate.AtEnd
+        local state=host:Text(frame,"State","",UDim2.new(0,72,0,24),UDim2.new(1,-84,0,16),12)
+        state.BackgroundTransparency=0;state.BorderSizePixel=0
+        Instance.new("UICorner",state).CornerRadius=UDim.new(0,7)
+        local track=Instance.new("Frame",frame)
+        track.Name="Track";track.BorderSizePixel=0;track.Size=UDim2.new(1,-28,0,8);track.Position=UDim2.new(0,14,0,52)
+        Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
+        local rim=Instance.new("UIStroke",track)
+        rim.Name="TrackRim";rim.Color=Color3.new(1,1,1);rim.Thickness=1;rim.Transparency=.8
+        local fill=Instance.new("Frame",track);fill.Name="Fill";fill.BorderSizePixel=0
+        Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
+        if skin then skin:Card(frame,"surface");skin:Typography(state,"number") end
+        self.bar={frame=frame,mode=mode,label=label,state=state,track=track,fill=fill}
+    end
+    function f:Draw()
+        if not self.bar then self:Build() end
+        local bar,style,settings=self.bar,ctx.style(),self.settings
+        local host,need=ctx.host,settings.vulcanLock
+        local target,lock,off=self.target,self.lock,settings.vulcanMode==OFF
+        -- The bar of the next target covers the current one.
+        local shown=lock or target
+        local held=target and not lock and self.shot and self.shot.open
+        local text=off and "OFF" or lock and string.format("%.1f s",math.max(0,need-lock.time))
+            or held and "LOCKED" or target and self.shot and self.shot.thin and "WALL" or target and "HIDDEN" or "READY"
+        local bright=lock or held
+        local ink=host:Contrast(style.background)
+        local names=ctx.host.factories.Schema.vulcanMode.names
+        local key=settings.vulcanBind
+        bar.frame.Visible=true
+        bar.frame.BackgroundColor3=style.background;bar.frame.BackgroundTransparency=style.transparency
+        bar.mode.Text=names[settings.vulcanMode]:upper()..(key~="Unknown" and "  ["..key.."]" or "")
+        bar.mode.TextColor3=ink;bar.mode.TextTransparency=.35
+        bar.label.TextColor3=ink;bar.label.Text=shown and shown.player.DisplayName or off and "Manual control" or "No target"
+        bar.track.BackgroundColor3=host.factories.HealthDisplay.Rail(style.accent);bar.track.BackgroundTransparency=.25
+        bar.fill.BackgroundColor3=style.accent
+        bar.fill.Size=UDim2.new(lock and math.clamp(lock.time/need,0,1) or target and 1 or 0,0,1,0)
+        bar.state.BackgroundColor3=style.accent;bar.state.BackgroundTransparency=bright and 0 or .7
+        bar.state.TextColor3=host:Contrast(bright and style.accent or style.background);bar.state.Text=text
+    end
+    -- Target Scanner shows the player the turret is locking or holding.
+    function f:Scanned()
+        local shown=self.turret and (self.lock or self.target)
+        return shown and shown.root
+    end
+
+    -- Screen -----------------------------------------------------------------------------------------------------
+    -- The turret camera adds a noise picture and a dark blue filter. Both are hidden and given back, never destroyed.
+    local function filter(o)
+        local tint=o:IsA("ColorCorrectionEffect") and o.TintColor
+        return tint and math.abs(tint.R*255-74)<1 and math.abs(tint.G*255-107)<1 and math.abs(tint.B*255-135)<1
+    end
+    local function noise(o) return o:IsA("ImageLabel") and tostring(o.Image):find("28756351",1,true)~=nil end
+    function f:Clean(on)
+        local hidden=self.hidden
+        if not on then
+            if hidden then
+                self.hidden=nil
+                for name,o in pairs(hidden) do if o.Parent then o[name=="noise" and "Visible" or "Enabled"]=true end end
+            end
+            return
+        end
+        if not hidden then hidden={};self.hidden=hidden end
+        if not (hidden.noise and hidden.noise.Parent) then
+            hidden.noise=nil
+            local gui=ctx.player:FindFirstChild("PlayerGui")
+            local view=gui and gui:FindFirstChild("EngineerCameraView")
+            for _,o in ipairs(view and view:GetChildren() or {}) do
+                if noise(o) then hidden.noise=o;o.Visible=false;break end
+            end
+        end
+        if not (hidden.filter and hidden.filter.Parent) then
+            hidden.filter=nil
+            for _,o in ipairs(game:GetService("Lighting"):GetChildren()) do
+                if filter(o) then hidden.filter=o;o.Enabled=false;break end
+            end
+        end
+    end
+
+    -- Turret -----------------------------------------------------------------------------------------------------
+    local function wrap(a) return (a+math.pi)%(2*math.pi)-math.pi end
+    -- Turn left to the direction: yaw, pitch and the angle on the screen.
+    local function away(control,unit)
+        local x=wrap(math.atan2(-unit.X,-unit.Z)-control.angleX)
+        local y=math.clamp(math.asin(math.clamp(unit.Y,-1,1)),-pitchLimit,pitchLimit)-control.angleY
+        return x,y,math.sqrt(x*x+y*y)
+    end
+    function f:Turn(control,unit,dt)
+        local x,y,distance=away(control,unit)
+        if distance<1e-5 then return end
+        -- Eases into the target; the game's spring smooths the start and the stop.
+        local step=math.min(distance*(1-math.exp(-18*dt)),math.rad(self.settings.vulcanTurn)*dt)
+        control.angleX+=x/distance*step
+        control.angleY+=y/distance*step
+    end
+    local function aligned(look,shot,origin)
+        local distance=math.max((shot.point-origin).Magnitude,1)
+        return look:Dot(shot.unit)>=math.cos(math.clamp(math.atan(1.6/distance),math.rad(2.5),math.rad(6)))
+    end
+    -- The game sends the bullet where the camera ray lands. Lead and drop come from here once the barrel is on target.
+    function f:LaunchTarget(origin)
+        local shot=self.shot
+        if not shot or not (shot.open or shot.thin) or f.clock()-shot.at>.1 or not self.look or not aligned(self.look,shot,origin) then return end
+        return origin+shot.unit*50
+    end
+    -- keep: the player went to another turret, so its target goes with them.
+    function f:Idle(keep)
+        if not keep then self.target=nil;self.leftAt=nil end
+        self:Clean(false)
+        self.lock=nil;self.shot=nil;self.look=nil;self.turret=nil
+        self.angleX=nil;self.angleY=nil;self.steeredAt=nil
+        if self.bar then self.bar.frame.Visible=false end
+    end
+    function f:Release() self.target=nil;self.shot=nil end
+    function f:Attack(turret,control,origin,now,dt,steering)
+        local target=self.target
+        if bridge:Alive(target.player)~=target.root then return self:Release() end
+        local shot=self:Shot(origin,target.root,now)
+        self.shot=shot
+        if shot then target.seen=now;target.carried=nil;if shot.open then target.openAt=now end end
+        -- A target brought from another turret but out of reach here stays until the next one is locked.
+        if target.carried then return end
+        if now-target.seen>lostAfter then return self:Release() end
+        if not shot then return end
+        shot.at=now
+        local _,_,distance=away(control,shot.unit)
+        local cone=math.rad(self.settings.vulcanCone+1)
+        if distance<cone then target.reached=true end
+        -- Never pull against the player's hand. A turn away from the target lets it go.
+        if steering then
+            if self.settings.vulcanMode==LOCK and target.reached and distance>cone then return self:Release() end
+        else self:Turn(control,shot.unit,dt) end
+        if not self.settings.vulcanFire or not (shot.open or shot.thin) or not aligned(self.look,shot,origin) then return end
+        local gun=bridge:Controller("CameraTurretFireController")
+        if gun and type(gun.fire)=="function" and f.gameTime()>=(gun.nextAllowedShot or 0) then gun:fire(turret) end
+    end
+    function f:Update(dt)
+        if not self.live then return end
+        dt=dt or 1/60
+        local turret,rotate,origin=turretOf()
+        if not turret then
+            if self.turret then self:Idle(true);self.leftAt=f.clock() end
+            -- The camera may close for a moment between two turrets.
+            if self.target and f.clock()-self.leftAt>1 then self:Idle() end
+            return
+        end
+        local control=bridge:Controller("TurretCameraController")
+        if not control or type(control.angleX)~="number" then return end
+        local now=f.clock()
+        if self.turret~=turret then
+            self:Idle(true);self.turret=turret;self.nextPick=0;self.leftAt=nil
+            if self.target then self.target.carried=true;self.target.reached=nil;self.target.seen=now end
+        end
+        self.look=rotate.CFrame.LookVector
+        local steering=self:Steered(control,now,dt)
+        local picking=now>=self.nextPick
+        if picking then self:Refresh(now) end
+        for _,enemy in ipairs(self.enemies) do self:Sample(enemy.root,now) end
+        local mode=self.settings.vulcanMode
+        if mode==NEAREST and picking then self:Closest(origin,now) end
+        if self.target then self:Attack(turret,control,origin,now,dt,steering) end
+        local target=self.target
+        if mode==LOCK and (not target or target.carried or steering and not target.reached) then self:Capture(origin,self.look,now,dt,picking)
+        else self.lock=nil end
+        self.angleX=control.angleX;self.angleY=control.angleY
+        self:Clean(self.settings.vulcanClean)
+        self:Draw()
+    end
+
+    -- Lifecycle --------------------------------------------------------------------------------------------------
+    function f:Sync()
+        if not self.scope then return end
+        local live=ctx.kits.ownKits.vulcan==true
+        if live==self.live then return end
+        self.live=live
+        aim:Subscribe("vulcan",live and self or nil)
+        self:Idle()
+    end
+    function f:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.live=false
+        self.params=aim:Params();self.enemies={};self.nextPick=0
+        self.tracks=setmetatable({},{__mode="k"})
+        self.unwatch=ctx.kits:OnChanged(self,function() self:Sync() end)
+    end
+    function f:Stop()
+        if not self.scope then return end
+        self.unwatch();self.unwatch=nil
+        aim:Subscribe("vulcan",nil)
+        self:Idle();self.live=false
+        self.scope:Close();self.scope=nil;self.bar=nil
+        self.tracks=nil;self.enemies=nil;self.params=nil
+    end
+    f.Dispose=f.Stop
     return f
 end
     end)()
@@ -14776,8 +15364,13 @@ local function updateScanner(skipSearch)
         local LOOK_DOT   = 0.92
         local bestTarget = nil
         local bestDot    = -1
+        -- In the turret camera the card follows the turret's target, however far it is from the character.
+        local vulcan=runtime.featureHost and runtime.featureHost.features.VulcanHelper
+        local turretTarget=vulcan and vulcan:Scanned()
+        runtime.scannerTurret=turretTarget
+        if turretTarget then bestTarget=turretTarget end
 
-        for _, p in ipairs(runtime.Roster()) do
+        for _, p in ipairs(turretTarget and {} or runtime.Roster()) do
             if p ~= player and p.Character then
                 local root = p.Character:FindFirstChild("HumanoidRootPart")
                 local hum  = p.Character:FindFirstChild("Humanoid")
@@ -14841,7 +15434,7 @@ local function updateScanner(skipSearch)
             local dist = (currentTarget.Position - myRoot2.Position).Magnitude
             local container = scannerGui:FindFirstChild("ScannerContainer")
             if container then
-                container.Visible = (dist <= 50)
+                container.Visible = (dist <= 50 or runtime.scannerTurret == currentTarget)
             end
         end
 
