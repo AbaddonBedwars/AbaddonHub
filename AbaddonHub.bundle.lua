@@ -554,6 +554,13 @@ return {
     vulcanCone={type="number",min=3,max=30,step=1,default=8},
     vulcanTurn={type="number",min=60,max=720,step=10,default=300},
     vulcanRange={type="number",min=50,max=450,step=10,default=250},
+    raven={type="boolean",default=false},
+    ravenDetonate={type="boolean",default=true},
+    ravenAvoid={type="boolean",default=true},
+    ravenClean={type="boolean",default=true},
+    ravenBind={type="keybind",default="Unknown"},
+    ravenLock={type="number",min=.2,max=3,step=.1,default=1},
+    ravenCone={type="number",min=3,max=30,step=1,default=8},
     umaEnabled={type="boolean",default=false},
     umaBind={type="keybind",default="Unknown"},
     umaAvoidPlayers={type="boolean",default=true},
@@ -1731,7 +1738,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","UmaCorrector","FarLabels"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","UmaCorrector","FarLabels"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -1740,6 +1747,7 @@ return function(ctx, factories)
             host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
         end
         if key==host.features.VulcanHelper.settings.vulcanBind then host.features.VulcanHelper:NextMode() end
+        if key==host.features.RavenHelper.settings.ravenBind then host.features.RavenHelper:Drop() end
         if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
@@ -12383,6 +12391,7 @@ return function(ctx)
         if skin then skin:Card(frame,"surface");skin:Typography(state,"number") end
         return {frame=frame,mode=mode,label=label,state=state,track=track,fill=fill}
     end
+    f.NewCard=card -- RavenHelper draws the same card.
     -- One card per mode, to the left of the crosshair.
     function f:Build()
         local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
@@ -12587,6 +12596,301 @@ return function(ctx)
         aim:Subscribe("vulcan",nil)
         self:Idle();self.live=false
         self.scope:Close();self.scope=nil;self.bar=nil
+        self.tracks=nil;self.enemies=nil;self.params=nil
+    end
+    f.Dispose=f.Stop
+    return f
+end
+    end)()
+    factories.RavenHelper = (function()
+-- Lock-on for the raven. With the raven in hand, holding the view near an enemy fills a bar at any distance; a full bar
+-- locks the target. After the launch the raven flies to the target with lead and explodes next to it.
+-- The game steers the raven by the camera and turns it with a delay. The camera follows the course here, and the exact
+-- velocity is written after the game's own step, at the game's own speed. No mouse event is sent.
+return function(ctx)
+    local bridge,aim,cs,world=ctx.bridge,ctx.aim,ctx.CollectionService,ctx.workspace
+    local V=Vector3.new
+    local f={category="Autokit",enabledKey="raven",title="Raven Helper",interval=0}
+    f.clock=os.clock
+    f.options={{"raven","Enabled"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenClean","No visual effects in flight"},{"ravenBind","Drop target key"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"}}
+    local speed=55 -- FlightSpeed of the game's RavenController.
+    local reach=4 -- Studs to the target when the raven explodes.
+    local farthest=1 -- Seconds of lead at most: a longer guess is worse than none.
+    local ahead=22 -- Studs checked for walls in front of the raven.
+    -- Detours: degrees up, degrees to the side. The smallest turn first, over the wall before around it.
+    local detours={{0,0},{25,0},{0,30},{0,-30},{50,0},{0,60},{0,-60},{80,0},{0,90},{0,-90},{-40,0}}
+    -- The movement prediction is the one of the turret. It keeps all its state in the module it is called with.
+    local function motion() return ctx.host.features.VulcanHelper end
+    local function lighting() return game:GetService("Lighting") end
+
+    -- Raven ------------------------------------------------------------------------------------------------------
+    local function controller() return bridge:Controller("RavenController") end
+    local function launched()
+        local flag=controller()
+        flag=flag and flag.activeRaven
+        return flag~=nil and flag.Value==true
+    end
+    function f:Model()
+        local model=self.model
+        if model and model.Parent and model.PrimaryPart then return model end
+        self.model=nil
+        local camera=ctx.camera()
+        local subject=camera and camera.CameraSubject
+        for _,o in ipairs(cs:GetTagged("raven")) do
+            if o.Parent and o.PrimaryPart and o:GetAttribute("FromKillEffect")~=true
+                and (tonumber(o:GetAttribute("PlayerUserId"))==ctx.player.UserId or subject and subject.Parent==o) then
+                self.model=o
+                return o
+            end
+        end
+    end
+
+    -- Lock -------------------------------------------------------------------------------------------------------
+    function f:Nearest(origin,look)
+        local limit=math.rad(self.settings.ravenCone)
+        local best,angle
+        for _,enemy in ipairs(self.enemies) do
+            local away=enemy.root.Position-origin
+            if away.Magnitude>.1 then
+                local a=math.acos(math.clamp(look:Dot(away.Unit),-1,1))
+                -- Two enemies side by side must not keep resetting the bar.
+                local rank=a-(self.lock and self.lock.root==enemy.root and math.rad(1.5) or 0)
+                if a<=limit and (not angle or rank<angle) then best,angle=enemy,rank end
+            end
+        end
+        return best
+    end
+    function f:Capture(origin,look,dt)
+        local enemy=self:Nearest(origin,look)
+        if enemy and self.target and enemy.root==self.target.root then self.lock=nil;return end
+        local lock=self.lock
+        if enemy and (not lock or lock.root~=enemy.root) then
+            lock={root=enemy.root,player=enemy.player,time=0};self.lock=lock
+        end
+        if not lock then return end
+        if bridge:Alive(lock.player)~=lock.root then self.lock=nil;return end
+        lock.time+=enemy and dt or -2*dt
+        if lock.time<=0 then self.lock=nil
+        elseif lock.time>=self.settings.ravenLock then
+            self.lock=nil;self.target={root=lock.root,player=lock.player}
+        end
+    end
+    -- Called by the key. In flight the raven goes back to the player's camera.
+    function f:Drop()
+        if self.live then self.target=nil;self.lock=nil;self.course=nil end
+    end
+
+    -- Flight -----------------------------------------------------------------------------------------------------
+    local function turned(dir,up,side)
+        local flat=V(dir.X,0,dir.Z)
+        flat=flat.Magnitude>.05 and flat.Unit or V(0,0,-1)
+        local yaw=math.atan2(flat.X,flat.Z)+math.rad(side)
+        local pitch=math.clamp(math.asin(math.clamp(dir.Y,-1,1))+math.rad(up),-1.5,1.5)
+        return V(math.sin(yaw)*math.cos(pitch),math.sin(pitch),math.cos(yaw)*math.cos(pitch))
+    end
+    function f:Around(pos,dir,distance)
+        local length=math.min(distance-3,ahead)
+        if not self.settings.ravenAvoid or length<=0 then self.detour=nil;return dir end
+        local function free(index)
+            local way=index==1 and dir or turned(dir,detours[index][1],detours[index][2])
+            return not world:Spherecast(pos,1.2,way*length,self.params) and way or nil
+        end
+        local way=free(1)
+        if way then self.detour=nil;return way end
+        -- The detour already taken goes first, otherwise the raven would shake between two of them.
+        way=self.detour and free(self.detour)
+        if way then return way end
+        for index=2,#detours do
+            way=free(index)
+            if way then self.detour=index;return way end
+        end
+        self.detour=nil
+        return dir
+    end
+    function f:Fly(model,now)
+        local root=self.target.root
+        local pos=model.PrimaryPart.Position
+        local m=motion()
+        local move=m.Motion(self,root,m.Sample(self,root,now),now)
+        move.air=math.abs(move.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params)
+        local distance=(root.Position-pos).Magnitude
+        local point=root.Position
+        for _=1,3 do point=m.Predict(self,root,move,math.min((point-pos).Magnitude/speed,farthest)) end
+        local way=point-pos
+        if way.Magnitude>.05 then self.course=self:Around(pos,way.Unit,way.Magnitude) end
+        if self.settings.ravenDetonate and distance<=reach and now>=(self.nextBlast or 0) then
+            local raven=controller()
+            if raven and type(raven.detonateRaven)=="function" then
+                self.nextBlast=now+.5
+                raven:detonateRaven()
+            end
+        end
+    end
+    function f:Steering()
+        local model=self.course and self.target and self.model
+        return model and model.Parent and model.PrimaryPart
+    end
+    -- The view turns to the course and stays behind the raven, so the game's own steering agrees with it.
+    function f:View(dt)
+        local part=self:Steering()
+        local camera=part and ctx.camera()
+        if not camera then return end
+        local frame=camera.CFrame
+        local course=self.course
+        -- The game's camera does not look straight up or down.
+        course=V(course.X,math.clamp(course.Y,-.95,.95),course.Z).Unit
+        local share=1-math.exp(-12*(dt or 1/60))
+        local look=frame.LookVector*(1-share)+course*share
+        if look.Magnitude<.05 then look=course end
+        look=look.Unit
+        local back=math.clamp((frame.Position-part.Position).Magnitude,3,12)
+        camera.CFrame=CFrame.lookAt(part.Position-look*back,part.Position)
+    end
+    -- Between the game's render step and the physics.
+    function f:Push()
+        local part=self:Steering()
+        if part then part.AssemblyLinearVelocity=self.course*speed end
+    end
+
+    -- Effects ----------------------------------------------------------------------------------------------------
+    -- In flight the game adds a colour filter and a blur and thickens the fog of the current Atmosphere.
+    -- What was there before the launch is remembered, only the additions are hidden.
+    function f:Remember()
+        local place=lighting()
+        local seen={filters={}}
+        for _,o in ipairs(place:GetChildren()) do
+            if o:IsA("ColorCorrectionEffect") then seen.filters[o]=true end
+        end
+        seen.late=place:FindFirstChild("RavenDepthOfField")~=nil
+        local air=not seen.late and place:FindFirstChildWhichIsA("Atmosphere")
+        seen.air=air and air:Clone() or nil
+        self.seen=seen
+    end
+    function f:Clean()
+        local seen,place=self.seen,lighting()
+        if not seen or seen.hidden then return end
+        local blur=place:FindFirstChild("RavenDepthOfField")
+        if not blur then return end
+        local hidden={effects={blur}}
+        seen.hidden=hidden
+        for _,o in ipairs(place:GetChildren()) do
+            if not seen.late and o:IsA("ColorCorrectionEffect") and not seen.filters[o] then table.insert(hidden.effects,o) end
+        end
+        for _,o in ipairs(hidden.effects) do o.Enabled=false end
+        if not seen.late then
+            hidden.fog=place:FindFirstChildWhichIsA("Atmosphere")
+            if hidden.fog then hidden.fog.Parent=nil end
+            if seen.air then hidden.air=seen.air:Clone();hidden.air.Parent=place end
+        end
+    end
+    -- flying: the game still owns its effects and gets them back. After the flight it has removed them itself.
+    function f:Restore(flying)
+        local hidden=self.seen and self.seen.hidden
+        if not hidden then return end
+        self.seen.hidden=nil
+        if hidden.air then hidden.air:Destroy() end
+        if not flying then return end
+        for _,o in ipairs(hidden.effects) do if o.Parent then o.Enabled=true end end
+        if hidden.fog then hidden.fog.Parent=lighting() end
+    end
+
+    -- Card -------------------------------------------------------------------------------------------------------
+    function f:Draw(flying)
+        local host,style=ctx.host,ctx.style()
+        if not self.card then
+            local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
+            screen.Name="Abaddon_RavenLock";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=6
+            local stack=Instance.new("Frame",screen)
+            stack.Name="Raven";stack.BackgroundTransparency=1;stack.BorderSizePixel=0;stack.AnchorPoint=Vector2.new(1,.5)
+            stack.Size=UDim2.new(0,250,0,68);stack.Position=UDim2.new(.5,-180,.5,0)
+            self.scale=Instance.new("UIScale",stack)
+            self.card=motion().NewCard(host,ctx.runtime.skin,stack,1);self.stack=stack
+        end
+        local c,lock,target=self.card,self.lock,self.target
+        local shown=lock or target
+        local camera=ctx.camera()
+        self.scale.Scale=math.clamp((camera and camera.ViewportSize and camera.ViewportSize.X or 1280)/1000,.6,1)
+        self.stack.Visible=true
+        local ink=host:Contrast(style.background)
+        local key=self.settings.ravenBind
+        c.frame.BackgroundColor3=style.background;c.frame.BackgroundTransparency=style.transparency
+        c.mode.Text="Raven"..(key~="Unknown" and "  ["..key.."]" or "");c.mode.TextColor3=ink
+        c.label.Text=shown and shown.player.DisplayName or flying and "Manual control" or "Aim at a player"
+        c.label.TextColor3=ink;c.label.TextTransparency=.1
+        local bright=shown~=nil
+        c.state.Text=lock and string.format("%.1f s",math.max(0,self.settings.ravenLock-lock.time))
+            or target and (flying and "FLYING" or "LOCKED") or flying and "MANUAL" or "READY"
+        c.state.BackgroundColor3=style.accent;c.state.BackgroundTransparency=bright and 0 or .7
+        c.state.TextColor3=host:Contrast(bright and style.accent or style.background)
+        c.track.BackgroundColor3=host.factories.HealthDisplay.Rail(style.accent);c.track.BackgroundTransparency=.25
+        c.fill.BackgroundColor3=style.accent
+        c.fill.Size=UDim2.new(lock and math.clamp(lock.time/self.settings.ravenLock,0,1) or target and 1 or 0,0,1,0)
+    end
+
+    -- Lifecycle --------------------------------------------------------------------------------------------------
+    function f:Land(flying)
+        self:Restore(flying)
+        if self.seen and self.seen.air then self.seen.air:Destroy() end
+        self.seen=nil;self.model=nil;self.course=nil;self.detour=nil;self.nextBlast=nil
+    end
+    function f:Idle()
+        self:Land(launched())
+        self.target=nil;self.lock=nil
+        if self.stack then self.stack.Visible=false end
+    end
+    function f:Update(dt)
+        if not self.live then return end
+        dt=dt or 1/60
+        local now=f.clock()
+        local flying=launched()
+        local held=aim:Hand()=="raven"
+        if flying and not self.seen then self:Remember()
+        elseif not flying and self.seen then self:Land(false) end
+        if not flying and not held then
+            if self.target or self.lock or self.stack and self.stack.Visible then self:Idle() end
+            return
+        end
+        if now>=self.nextPick then
+            motion().Refresh(self,now) -- Fills enemies and params, sets nextPick.
+        end
+        local target=self.target
+        if target and bridge:Alive(target.player)~=target.root then
+            self.target=nil;self.course=nil;target=nil
+        end
+        if target then motion().Sample(self,target.root,now) end
+        if flying then
+            self.lock=nil
+            if self.settings.ravenClean then self:Clean() else self:Restore(true) end
+            local model=self:Model()
+            -- The marker appears when the take-off animation is over.
+            if target and model and model:FindFirstChild("Flying") then self:Fly(model,now) else self.course=nil end
+        else
+            local camera=ctx.camera()
+            if camera then self:Capture(camera.CFrame.Position,camera.CFrame.LookVector,dt) end
+        end
+        self:Draw(flying)
+    end
+    function f:Sync()
+        if not self.scope then return end
+        local live=ctx.kits.ownKits.raven==true
+        if live==self.live then return end
+        self.live=live
+        self:Idle()
+    end
+    function f:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.live=false
+        self.params=aim:Params();self.enemies={};self.nextPick=0
+        self.tracks=setmetatable({},{__mode="k"})
+        self.scope:Connect(ctx.RunService.RenderStepped,function(dt) self:View(dt) end)
+        self.scope:Connect(ctx.RunService.Stepped,function() self:Push() end)
+        self.unwatch=ctx.kits:OnChanged(self,function() self:Sync() end)
+    end
+    function f:Stop()
+        if not self.scope then return end
+        self.unwatch();self.unwatch=nil
+        self:Idle();self.live=false
+        self.scope:Close();self.scope=nil;self.card=nil;self.stack=nil;self.scale=nil
         self.tracks=nil;self.enemies=nil;self.params=nil
     end
     f.Dispose=f.Stop
