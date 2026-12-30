@@ -4401,15 +4401,37 @@ return function(ctx)
         end
         table.clear(losses)
     end
+    -- A pumpkin becomes a Jack o'Boom of one of three sizes. The server keeps at most 8 and does not
+    -- publish the limit, so it is fixed here. Harvests still on their way to the inventory count too.
+    local BOMB_LIMIT=8
+    local bombs={seen=0,pending=0,at=0}
+    local function bombsFull(now)
+        local holder=ctx.player.Character and ctx.player.Character:FindFirstChild("InventoryFolder")
+        local folder=holder and holder:IsA("ObjectValue") and holder.Value
+        if not folder then return false end
+        local count=0
+        for _,item in ipairs(folder:GetChildren()) do
+            if item.Name:match("^pumpkin_bomb") then count=count+(tonumber(item:GetAttribute("Amount")) or 1) end
+        end
+        if now-bombs.at>1 then bombs.pending=0
+        elseif count>bombs.seen then bombs.pending=math.max(0,bombs.pending-(count-bombs.seen)) end
+        bombs.seen=count
+        return count+bombs.pending>=BOMB_LIMIT
+    end
     -- The game's own prompt handler plays the punch and harvest sound, then calls the server.
     -- Its prompts exist only on crops this player may harvest. The server refuses beyond about 9 studs.
     local function harvest(records,reach,now)
         local root=ctx.bridge:Alive(ctx.player)
         if not root then return end
         local best,prompt,nearest=nil,nil,reach
+        local full
         for obj,r in pairs(records) do
             if r.harvestable and r.pos and now>=(r.retry or 0) then
                 local distance=(r.pos-root.Position).Magnitude
+                if distance<=nearest and r.name=="pumpkin" then
+                    if full==nil then full=bombsFull(now) end
+                    if full then continue end
+                end
                 if distance<=nearest then
                     local found=obj:FindFirstChildOfClass("ProximityPrompt")
                     if found and found.Enabled~=false then best,prompt,nearest=r,found,distance end
@@ -4418,6 +4440,7 @@ return function(ctx)
         end
         if not best then return end
         best.retry=now+1;best.harvestedAt=now
+        if best.name=="pumpkin" then bombs.pending=bombs.pending+1;bombs.at=now end
         helper.firePrompt(prompt)
         return true
     end
