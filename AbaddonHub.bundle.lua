@@ -1162,10 +1162,23 @@ return function(ctx)
 end
     end)()
     factories.HealthDisplay = (function()
--- Health and shield stay separate: a shield must never make a dead player alive.
+-- Health and ordinary shields stay separate: a shield must never make a dead player alive.
 local display={}
 local function valid(value)
     return type(value)=="number" and value==value and math.abs(value)<math.huge
+end
+-- Hephaestus lives in a mech whose shield is his real health pool (30 HP + 110 shield).
+-- The game sends no mech maximum, so the largest value seen on this mech is used.
+local machinePeak=setmetatable({},{__mode="k"})
+function display.Machine(character)
+    local value=character and character:GetAttribute("Shield_TINKER_MACHINE")
+    if not valid(value) or value<=0 then
+        if character then machinePeak[character]=nil end
+        return 0,0
+    end
+    local peak=math.max(machinePeak[character] or 0,value)
+    machinePeak[character]=peak
+    return value,peak
 end
 function display.Read(character,humanoid)
     local health=character and character:GetAttribute("Health")
@@ -1175,6 +1188,11 @@ function display.Read(character,humanoid)
     if not valid(maximum) or maximum<=0 then maximum=humanoid and humanoid.MaxHealth or 100 end
     if not valid(maximum) or maximum<=0 then maximum=100 end
     if not valid(shield) then shield=0 end
+    local machine,peak=display.Machine(character)
+    -- A dead player stays dead whatever the mech reports.
+    if machine>0 and health>0 then
+        health=health+machine;maximum=maximum+peak;shield=shield-machine
+    end
     return math.max(health,0),maximum,math.max(shield,0)
 end
 function display.Text(character,humanoid)
@@ -6946,7 +6964,8 @@ return function(ctx)
             value=humanoid and humanoid.MaxHealth
         end
         if not validMax(value) then maxima[player]=nil;return "—" end
-        local text=tostring(math.floor(value+0.5))
+        local _,machine=host.health.Machine(character)
+        local text=tostring(math.floor(value+machine+0.5))
         maxima[player]={character=character,expires=now+15,text=text}
         return text
     end
@@ -9657,7 +9676,7 @@ return function(ctx)
                 self:Health(row,player,character,humanoid,ctx.style())
             end
         end
-        for _,key in ipairs({"Health","MaxHealth","TotalShield"}) do
+        for _,key in ipairs({"Health","MaxHealth","TotalShield","Shield_TINKER_MACHINE"}) do
             scope:Connect(character:GetAttributeChangedSignal(key),refresh)
         end
         for _,key in ipairs({"Health","MaxHealth"}) do
