@@ -557,6 +557,8 @@ return {
     raven={type="boolean",default=false},
     ravenDetonate={type="boolean",default=true},
     ravenAvoid={type="boolean",default=true},
+    ravenMode={type="number",min=1,max=4,step=1,default=1,names={"Lock-on","Nearest","Low HP","Manual"}},
+    ravenRange={type="number",min=50,max=1000,step=10,default=300},
     ravenClean={type="boolean",default=true},
     ravenBind={type="keybind",default="Unknown"},
     ravenLock={type="number",min=.2,max=3,step=.1,default=1},
@@ -1730,6 +1732,8 @@ return function(ctx, factories)
         title="Taliyah Helper",notice="Throw blocked: the chicken could fall into the void",
         meta=function() return "deploy_chicken",50 end})
     ctx.pumpkins=factories.PumpkinThrow(ctx)
+    ctx.lockCards=factories.LockCards(ctx)
+    ctx.airPath=factories.AirPath(ctx)
     if ctx.runtime.espGui then
         ctx.overlay=factories.SharedESP(ctx,ctx.runtime.espGui);ctx.runtime.overlay=ctx.overlay
     end
@@ -1747,7 +1751,7 @@ return function(ctx, factories)
             host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
         end
         if key==host.features.VulcanHelper.settings.vulcanBind then host.features.VulcanHelper:NextMode() end
-        if key==host.features.RavenHelper.settings.ravenBind then host.features.RavenHelper:Drop() end
+        if key==host.features.RavenHelper.settings.ravenBind then host.features.RavenHelper:NextMode() end
         if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
@@ -11979,6 +11983,209 @@ return function(ctx)
     return f
 end
     end)()
+    factories.LockCards = (function()
+-- Mode cards to the left of the crosshair, shared by Vulcan Helper and Raven Helper.
+-- The active card names the target: kit portrait, nick and team.
+return function(ctx)
+    local cards={}
+    local low,tall,gap=68,96,8
+    local function card(host,skin,stack,index)
+        local frame=Instance.new("Frame",stack)
+        frame.Name="Mode"..index;frame.BorderSizePixel=0
+        frame.Size=UDim2.new(1,0,0,low);frame.Position=UDim2.new(0,0,0,(index-1)*(low+gap))
+        Instance.new("UICorner",frame).CornerRadius=UDim.new(0,17)
+        local mode=host:Text(frame,"Mode","",UDim2.new(1,-104,0,20),UDim2.new(0,14,0,7),14)
+        mode.TextXAlignment=Enum.TextXAlignment.Left
+        local label=host:Text(frame,"Target","",UDim2.new(1,-104,0,16),UDim2.new(0,14,0,28),12)
+        label.TextXAlignment=Enum.TextXAlignment.Left;label.TextTruncate=Enum.TextTruncate.AtEnd
+        local kit=Instance.new("ImageLabel",frame)
+        kit.Name="Kit";kit.BackgroundTransparency=1;kit.ScaleType=Enum.ScaleType.Fit;kit.Visible=false
+        kit.Size=UDim2.new(0,42,0,42);kit.Position=UDim2.new(0,14,0,30)
+        -- The team colour is a mark, the name keeps the readable text colour.
+        local mark=Instance.new("Frame",frame)
+        mark.Name="TeamMark";mark.BorderSizePixel=0;mark.Size=UDim2.new(0,10,0,10);mark.Visible=false
+        Instance.new("UICorner",mark).CornerRadius=UDim.new(1,0)
+        local team=host:Text(frame,"Team","",UDim2.new(1,-96,0,16),nil,12)
+        team.TextXAlignment=Enum.TextXAlignment.Left;team.TextTruncate=Enum.TextTruncate.AtEnd;team.Visible=false
+        local state=host:Text(frame,"State","",UDim2.new(0,72,0,24),UDim2.new(1,-84,0,14),12)
+        state.BackgroundTransparency=0;state.BorderSizePixel=0
+        Instance.new("UICorner",state).CornerRadius=UDim.new(0,7)
+        local track=Instance.new("Frame",frame)
+        track.Name="Track";track.BorderSizePixel=0;track.Size=UDim2.new(1,-28,0,8)
+        Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
+        local rim=Instance.new("UIStroke",track)
+        rim.Name="TrackRim";rim.Color=Color3.new(1,1,1);rim.Thickness=1;rim.Transparency=.8
+        local fill=Instance.new("Frame",track);fill.Name="Fill";fill.BorderSizePixel=0
+        Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
+        if skin then skin:Card(frame,"surface");skin:Typography(state,"number") end
+        return {frame=frame,mode=mode,label=label,kit=kit,mark=mark,team=team,state=state,track=track,fill=fill}
+    end
+    function cards:Build(scope,name,count)
+        local screen=scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
+        screen.Name=name;screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=6
+        local stack=Instance.new("Frame",screen)
+        stack.Name="Modes";stack.BackgroundTransparency=1;stack.BorderSizePixel=0;stack.AnchorPoint=Vector2.new(1,.5)
+        stack.Position=UDim2.new(.5,-180,.5,0)
+        local bar={frame=stack,scale=Instance.new("UIScale",stack),cards={}}
+        for index=1,count do bar.cards[index]=card(ctx.host,ctx.runtime.skin,stack,index) end
+        return bar
+    end
+    local function identity(player)
+        local kit=player:GetAttribute("PlayingAsKits")
+        local image
+        if type(kit)~="string" or kit=="" then
+            local meta=ctx.bridge:Metadata(player,false)
+            kit,image=meta and meta.kit,meta and meta.kitImage
+        end
+        if type(image)~="string" or image=="" then image=ctx.host.features.DraftKitDisplay:KitImage(kit) end
+        local team=player.Team
+        local color=team and team.TeamColor and team.TeamColor.Color or player.TeamColor and player.TeamColor.Color
+        return image,team and team.Name or ctx.bridge:Team(player) or "",color
+    end
+    -- spec: names, hints, mode, key, player, state, bright, fill (nil hides the track).
+    function cards:Draw(bar,spec)
+        local host,style=ctx.host,ctx.style()
+        local ink=host:Contrast(style.background)
+        local camera=ctx.camera()
+        local width=camera and camera.ViewportSize and camera.ViewportSize.X or 1280
+        bar.scale.Scale=math.clamp(width/1000,.6,1)
+        bar.frame.Visible=true
+        local y=0
+        for index,c in ipairs(bar.cards) do
+            local active=index==spec.mode
+            local player=active and spec.player or nil
+            if active then bar.active=c end
+            c.frame.BackgroundColor3=style.background
+            c.frame.BackgroundTransparency=active and style.transparency or math.max(style.transparency,.45)
+            c.mode.Text=spec.names[index]..(active and spec.key~="Unknown" and "  ["..spec.key.."]" or "")
+            c.mode.TextColor3=ink;c.mode.TextTransparency=active and 0 or .2
+            c.label.Text=player and player.DisplayName or spec.hints[index]
+            c.label.TextColor3=ink;c.label.TextTransparency=active and .1 or .3
+            -- Kits and teams change rarely, the card is drawn every frame.
+            if player and (c.player~=player or os.clock()>=(c.nextIdentity or 0)) then
+                c.player=player;c.nextIdentity=os.clock()+1
+                local image,team,color=identity(player)
+                c.kit.Image=image;c.team.Text=team
+                c.mark.BackgroundColor3=color or ink
+            end
+            local left=player and c.kit.Image~="" and 64 or 14
+            c.kit.Visible=player~=nil and c.kit.Image~=""
+            c.team.Visible=player~=nil;c.mark.Visible=player~=nil and c.team.Text~=""
+            c.label.Position=UDim2.new(0,left,0,player and 32 or 28)
+            c.label.Size=UDim2.new(1,player and -left-14 or -104,0,player and 18 or 16)
+            c.label.TextSize=player and 14 or 12
+            c.mark.Position=UDim2.new(0,left,0,55);c.team.Position=UDim2.new(0,left+15,0,52);c.team.TextColor3=ink
+            c.state.Visible=active;c.state.Position=UDim2.new(1,-84,0,player and 6 or 14)
+            c.track.Visible=active and spec.fill~=nil
+            c.track.Position=UDim2.new(0,14,0,player and 79 or 51)
+            local height=player and tall or low
+            c.frame.Size=UDim2.new(1,0,0,height);c.frame.Position=UDim2.new(0,0,0,y)
+            y+=height+gap
+            if active then
+                c.state.Text=spec.state
+                c.state.BackgroundColor3=style.accent;c.state.BackgroundTransparency=spec.bright and 0 or .7
+                c.state.TextColor3=host:Contrast(spec.bright and style.accent or style.background)
+                c.track.BackgroundColor3=host.factories.HealthDisplay.Rail(style.accent);c.track.BackgroundTransparency=.25
+                c.fill.BackgroundColor3=style.accent
+                c.fill.Size=UDim2.new(spec.fill or 0,0,1,0)
+            end
+        end
+        bar.frame.Size=UDim2.new(0,250,0,y-gap)
+    end
+    return cards
+end
+    end)()
+    factories.AirPath = (function()
+-- Way through the air around blocks for something that flies: a search over a coarse grid, spread over frames.
+return function(ctx)
+    local world=ctx.workspace
+    local V=Vector3.new
+    local path={}
+    local cell=6
+    local radius=1.1 -- The solid part of a raven is a cube of one stud. It fits through a gap of one block.
+    local most=6000 -- Cells per search. After that the nearest place found is good enough.
+    local longest=1000 -- The engine refuses longer sphere casts.
+    local steps={}
+    for x=-1,1 do for y=-1,1 do for z=-1,1 do
+        if x~=0 or y~=0 or z~=0 then table.insert(steps,{x,y,z,math.sqrt(x*x+y*y+z*z)*cell}) end
+    end end end
+    path.steps=steps
+    -- A sphere cast does not see a block the sphere already touches, so the middle is checked with a ray as well.
+    function path:Free(from,delta,params)
+        local length=delta.Magnitude
+        if length<.05 then return true end
+        if world:Raycast(from,delta,params) then return false end
+        if length>longest then delta=delta*(longest/length) end
+        return not world:Spherecast(from,radius,delta,params)
+    end
+    local function push(heap,node)
+        local i=#heap+1
+        while i>1 do
+            local up=i//2
+            if heap[up].f<=node.f then break end
+            heap[i]=heap[up];i=up
+        end
+        heap[i]=node
+    end
+    local function pop(heap)
+        local top,last=heap[1],table.remove(heap)
+        local size=#heap
+        if size==0 then return top end
+        local i=1
+        while true do
+            local down=i*2
+            if down>size then break end
+            if down<size and heap[down+1].f<heap[down].f then down+=1 end
+            if heap[down].f>=last.f then break end
+            heap[i]=heap[down];i=down
+        end
+        heap[i]=last
+        return top
+    end
+    function path:Start(from,goal,params)
+        return {from=from,goal=goal,params=params,heap={{f=0,g=0,x=0,y=0,z=0}},closed={},count=0}
+    end
+    local function finish(search,node,reached)
+        local points={}
+        if reached then table.insert(points,search.goal) end
+        while node and node.parent do table.insert(points,1,node.pos);node=node.parent end
+        return {points=points,reached=reached==true}
+    end
+    -- Nil while the search goes on.
+    function path:Step(search,cells,seconds)
+        local heap,closed,goal,params=search.heap,search.closed,search.goal,search.params
+        local started=os.clock()
+        for _=1,cells do
+            local node=heap[1] and pop(heap)
+            if not node or search.count>=most then return finish(search,search.best,false) end
+            local key=(node.x+512)*1048576+(node.y+512)*1024+node.z+512
+            if not closed[key] then
+                node.pos=search.from+V(node.x,node.y,node.z)*cell
+                search.count+=1
+                if not node.parent or self:Free(node.parent.pos,node.pos-node.parent.pos,params) then
+                    closed[key]=true
+                    local left=goal-node.pos
+                    -- The last stretch goes straight, at any angle.
+                    if self:Free(node.pos,left,params) then return finish(search,node,true) end
+                    if not search.near or left.Magnitude<search.near then search.near=left.Magnitude;search.best=node end
+                    for _,s in ipairs(steps) do
+                        local x,y,z=node.x+s[1],node.y+s[2],node.z+s[3]
+                        if math.abs(x)<500 and math.abs(y)<500 and math.abs(z)<500
+                            and not closed[(x+512)*1048576+(y+512)*1024+z+512] then
+                            local g=node.g+s[4]
+                            -- In a hurry: a good way now is worth more than the best one later.
+                            local f=g+(goal-(search.from+V(x,y,z)*cell)).Magnitude*1.6
+                            push(heap,{f=f,g=g,x=x,y=y,z=z,parent=node})
+                        end
+                    end
+                end
+            end
+            if os.clock()-started>seconds then return end
+        end
+    end
+    return path
+end
+    end)()
     factories.VulcanHelper = (function()
 -- Lock-on for the camera turret the player controls through the tablet. Holding the view near an enemy fills a bar;
 -- a full bar locks the target, then the turret follows it with lead and fires. Turning the view away releases the lock.
@@ -12369,77 +12576,19 @@ return function(ctx)
 
     -- Bar --------------------------------------------------------------------------------------------------------
     local hints={"Aim at a player","Closest enemy","Manual control"}
-    local function card(host,skin,stack,index)
-        local frame=Instance.new("Frame",stack)
-        frame.Name="Mode"..index;frame.BorderSizePixel=0
-        frame.Size=UDim2.new(1,0,0,68);frame.Position=UDim2.new(0,0,0,(index-1)*76)
-        Instance.new("UICorner",frame).CornerRadius=UDim.new(0,17)
-        local mode=host:Text(frame,"Mode","",UDim2.new(1,-104,0,20),UDim2.new(0,14,0,7),14)
-        mode.TextXAlignment=Enum.TextXAlignment.Left
-        local label=host:Text(frame,"Target","",UDim2.new(1,-104,0,16),UDim2.new(0,14,0,28),12)
-        label.TextXAlignment=Enum.TextXAlignment.Left;label.TextTruncate=Enum.TextTruncate.AtEnd
-        local state=host:Text(frame,"State","",UDim2.new(0,72,0,24),UDim2.new(1,-84,0,14),12)
-        state.BackgroundTransparency=0;state.BorderSizePixel=0
-        Instance.new("UICorner",state).CornerRadius=UDim.new(0,7)
-        local track=Instance.new("Frame",frame)
-        track.Name="Track";track.BorderSizePixel=0;track.Size=UDim2.new(1,-28,0,8);track.Position=UDim2.new(0,14,0,51)
-        Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
-        local rim=Instance.new("UIStroke",track)
-        rim.Name="TrackRim";rim.Color=Color3.new(1,1,1);rim.Thickness=1;rim.Transparency=.8
-        local fill=Instance.new("Frame",track);fill.Name="Fill";fill.BorderSizePixel=0
-        Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
-        if skin then skin:Card(frame,"surface");skin:Typography(state,"number") end
-        return {frame=frame,mode=mode,label=label,state=state,track=track,fill=fill}
-    end
-    f.NewCard=card -- RavenHelper draws the same card.
-    -- One card per mode, to the left of the crosshair.
-    function f:Build()
-        local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
-        screen.Name="Abaddon_VulcanLock";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=6
-        local stack=Instance.new("Frame",screen)
-        stack.Name="Modes";stack.BackgroundTransparency=1;stack.BorderSizePixel=0;stack.AnchorPoint=Vector2.new(1,.5)
-        stack.Size=UDim2.new(0,250,0,220);stack.Position=UDim2.new(.5,-180,.5,0)
-        local scale=Instance.new("UIScale",stack)
-        self.bar={frame=stack,scale=scale,cards={}}
-        for index=1,3 do self.bar.cards[index]=card(ctx.host,ctx.runtime.skin,stack,index) end
-    end
     function f:Draw()
-        if not self.bar then self:Build() end
-        local bar,style,settings=self.bar,ctx.style(),self.settings
-        local host,need=ctx.host,settings.vulcanLock
+        if not self.bar then self.bar=ctx.lockCards:Build(self.scope,"Abaddon_VulcanLock",3) end
+        local settings,need=self.settings,self.settings.vulcanLock
         local target,lock=self.target,self.lock
         -- The bar of the next target covers the current one.
         local shown=lock or target
         local held=target and not lock and self.shot and self.shot.open
-        local ink=host:Contrast(style.background)
-        local names=host.factories.Schema.vulcanMode.names
-        local key=settings.vulcanBind
-        local camera=ctx.camera()
-        local width=camera and camera.ViewportSize and camera.ViewportSize.X or 1280
-        bar.scale.Scale=math.clamp(width/1000,.6,1)
-        bar.frame.Visible=true
-        for index,c in ipairs(bar.cards) do
-            local active=index==settings.vulcanMode
-            if active then bar.active=c end
-            c.frame.BackgroundColor3=style.background
-            c.frame.BackgroundTransparency=active and style.transparency or math.max(style.transparency,.45)
-            c.mode.Text=names[index]..(active and key~="Unknown" and "  ["..key.."]" or "")
-            c.mode.TextColor3=ink;c.mode.TextTransparency=active and 0 or .2
-            c.label.Text=active and shown and shown.player.DisplayName or hints[index]
-            c.label.TextColor3=ink;c.label.TextTransparency=active and .1 or .3
-            c.state.Visible=active
-            c.track.Visible=active and index~=OFF
-            if active then
-                local bright=lock or held or index==OFF
-                c.state.Text=index==OFF and "OFF" or lock and string.format("%.1f s",math.max(0,need-lock.time))
-                    or held and "LOCKED" or target and self.shot and self.shot.thin and "WALL" or target and "HIDDEN" or "READY"
-                c.state.BackgroundColor3=style.accent;c.state.BackgroundTransparency=bright and 0 or .7
-                c.state.TextColor3=host:Contrast(bright and style.accent or style.background)
-                c.track.BackgroundColor3=host.factories.HealthDisplay.Rail(style.accent);c.track.BackgroundTransparency=.25
-                c.fill.BackgroundColor3=style.accent
-                c.fill.Size=UDim2.new(lock and math.clamp(lock.time/need,0,1) or target and 1 or 0,0,1,0)
-            end
-        end
+        local off=settings.vulcanMode==OFF
+        ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.vulcanMode.names,hints=hints,mode=settings.vulcanMode,
+            key=settings.vulcanBind,player=shown and shown.player,bright=(lock or held or off) and true or false,
+            state=off and "OFF" or lock and string.format("%.1f s",math.max(0,need-lock.time))
+                or held and "LOCKED" or target and self.shot and self.shot.thin and "WALL" or target and "HIDDEN" or "READY",
+            fill=not off and (lock and math.clamp(lock.time/need,0,1) or target and 1 or 0) or nil})
     end
     -- Target Scanner shows the player the turret is locking or holding.
     function f:Scanned()
@@ -12604,7 +12753,7 @@ end
     end)()
     factories.RavenHelper = (function()
 -- Lock-on for the raven. With the raven in hand, holding the view near an enemy fills a bar at any distance; a full bar
--- locks the target. After the launch the raven flies to the target with lead and explodes next to it.
+-- locks the target. A key switches between the lock, the nearest enemy, the weakest one and manual control. After the launch the raven flies to the target with lead and explodes next to it.
 -- The game steers the raven by the camera and turns it with a delay. The camera follows the course here, and the exact
 -- velocity is written after the game's own step, at the game's own speed. No mouse event is sent.
 return function(ctx)
@@ -12612,13 +12761,13 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="raven",title="Raven Helper",interval=0}
     f.clock=os.clock
-    f.options={{"raven","Enabled"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenClean","No visual effects in flight"},{"ravenBind","Drop target key"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"}}
+    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
     local speed=55 -- FlightSpeed of the game's RavenController.
-    local reach=4 -- Studs to the target when the raven explodes.
+    local touch=1.5 -- Studs between the raven and the body when it explodes.
+    local pass=4 -- The same for a raven that is already flying past.
     local farthest=1 -- Seconds of lead at most: a longer guess is worse than none.
-    local ahead=22 -- Studs checked for walls in front of the raven.
-    -- Detours: degrees up, degrees to the side. The smallest turn first, over the wall before around it.
-    local detours={{0,0},{25,0},{0,30},{0,-30},{50,0},{0,60},{0,-60},{80,0},{0,90},{0,-90},{-40,0}}
+    local LOCK,LOWHP,MANUAL=1,3,4
+    local hints={"Aim at a player","Closest enemy","Weakest enemy in range","Manual control"}
     -- The movement prediction is the one of the turret. It keeps all its state in the module it is called with.
     local function motion() return ctx.host.features.VulcanHelper end
     local function lighting() return game:GetService("Lighting") end
@@ -12629,6 +12778,10 @@ return function(ctx)
         local flag=controller()
         flag=flag and flag.activeRaven
         return flag~=nil and flag.Value==true
+    end
+    local function localRoot()
+        local root=bridge:Alive(ctx.player)
+        return root and root.Position
     end
     function f:Model()
         local model=self.model
@@ -12672,53 +12825,114 @@ return function(ctx)
         lock.time+=enemy and dt or -2*dt
         if lock.time<=0 then self.lock=nil
         elseif lock.time>=self.settings.ravenLock then
-            self.lock=nil;self.target={root=lock.root,player=lock.player}
+            self.lock=nil;self:Take(lock)
         end
     end
-    -- Called by the key. In flight the raven goes back to the player's camera.
-    function f:Drop()
-        if self.live then self.target=nil;self.lock=nil;self.course=nil end
+    function f:Take(enemy)
+        if self.target and enemy and self.target.root==enemy.root then return end
+        self.target=enemy and {root=enemy.root,player=enemy.player} or nil
+        self.course=nil;self.route=nil;self.search=nil;self.lastGap=nil
     end
+    -- Nearest and Low HP choose by themselves among the enemies in range.
+    function f:Choose(origin)
+        local current=self.target and self.target.root
+        local best,rank
+        for _,enemy in ipairs(self.enemies) do
+            local away=(enemy.root.Position-origin).Magnitude
+            if away<=self.settings.ravenRange then
+                -- The current target is kept unless another one is clearly better.
+                local value=away*(enemy.root==current and .8 or 1)
+                if self.settings.ravenMode==LOWHP then
+                    local health,_,shield=ctx.host.factories.HealthDisplay.Read(enemy.player.Character,enemy.root.Parent:FindFirstChildOfClass("Humanoid"))
+                    -- Health decides, distance only between equals.
+                    value=health+shield-(enemy.root==current and 3 or 0)+value*.001
+                end
+                if not rank or value<rank then best,rank=enemy,value end
+            end
+        end
+        self:Take(best)
+    end
+    -- Called by the mode key, with the raven in hand or in flight.
+    function f:NextMode()
+        if self.live and self.bar and self.bar.frame.Visible then ctx.host:Set(self,"ravenMode",self.settings.ravenMode%4+1) end
+    end
+    function f:Changed(key)
+        if key~="ravenMode" or not self.scope then return end
+        self.lock=nil;self.nextPick=0;self.chosen=nil
+        if self.settings.ravenMode==MANUAL then self:Take(nil) end
+    end
+    -- Target Scanner puts its card and crosshair on the locked player.
+    function f:Scanned() return self.live and self.target and self.target.root or nil end
 
     -- Flight -----------------------------------------------------------------------------------------------------
-    local function turned(dir,up,side)
-        local flat=V(dir.X,0,dir.Z)
-        flat=flat.Magnitude>.05 and flat.Unit or V(0,0,-1)
-        local yaw=math.atan2(flat.X,flat.Z)+math.rad(side)
-        local pitch=math.clamp(math.asin(math.clamp(dir.Y,-1,1))+math.rad(up),-1.5,1.5)
-        return V(math.sin(yaw)*math.cos(pitch),math.sin(pitch),math.cos(yaw)*math.cos(pitch))
-    end
-    function f:Around(pos,dir,distance)
-        local length=math.min(distance-3,ahead)
-        if not self.settings.ravenAvoid or length<=0 then self.detour=nil;return dir end
-        local function free(index)
-            local way=index==1 and dir or turned(dir,detours[index][1],detours[index][2])
-            return not world:Spherecast(pos,1.2,way*length,self.params) and way or nil
+    -- Any free direction close to the wanted one, for the moment before the way is known.
+    function f:Loose(pos,want)
+        local best,rank
+        for _,length in ipairs({12,4}) do
+            for _,s in ipairs(ctx.airPath.steps) do
+                local way=V(s[1],s[2],s[3]).Unit
+                local value=way:Dot(want)+(self.course and way:Dot(self.course)*.5 or 0)
+                if (not rank or value>rank) and ctx.airPath:Free(pos,way*length,self.params) then best,rank=way,value end
+            end
+            if best then return best end
         end
-        local way=free(1)
-        if way then self.detour=nil;return way end
-        -- The detour already taken goes first, otherwise the raven would shake between two of them.
-        way=self.detour and free(self.detour)
-        if way then return way end
-        for index=2,#detours do
-            way=free(index)
-            if way then self.detour=index;return way end
-        end
-        self.detour=nil
-        return dir
+        return want
     end
+    function f:Around(pos,goal,now)
+        local path=ctx.airPath
+        local delta=goal-pos
+        local want=delta.Unit
+        if not self.settings.ravenAvoid then return want end
+        -- Pressed against something the casts do not see: back off and look for the way again.
+        if self.backUntil then
+            if now<self.backUntil then return self.back end
+            self.backUntil=nil;self.route=nil;self.search=nil;self.mark=nil
+        end
+        local mark=self.mark
+        if not mark then self.mark={at=now,pos=pos}
+        elseif now-mark.at>=.35 then
+            if (pos-mark.pos).Magnitude<speed*.35*.2 and self.course and delta.Magnitude>8 then
+                self.back=self.course*-1;self.backUntil=now+.2
+                return self.back
+            end
+            self.mark={at=now,pos=pos}
+        end
+        -- The floor under the target must not count as a wall.
+        local short=delta.Magnitude>2 and want*(delta.Magnitude-1.5) or delta
+        if path:Free(pos,short,self.params) then self.route=nil;self.search=nil;return want end
+        if not self.search and (not self.route or now>=self.route.again) then self.search=path:Start(pos,pos+short,self.params) end
+        if self.search then
+            local route=path:Step(self.search,120,.002)
+            if route then self.search=nil;route.again=now+.5;self.route=route end
+        end
+        local points=self.route and self.route.points or {}
+        for index=#points,1,-1 do
+            local way=points[index]-pos
+            if way.Magnitude>1.5 and path:Free(pos,way,self.params) then return way.Unit end
+        end
+        return self:Loose(pos,want)
+    end
+    local function outside(value,half) return math.max(math.abs(value)-half,0) end
     function f:Fly(model,now)
         local root=self.target.root
         local pos=model.PrimaryPart.Position
         local m=motion()
         local move=m.Motion(self,root,m.Sample(self,root,now),now)
         move.air=math.abs(move.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params)
-        local distance=(root.Position-pos).Magnitude
+        -- What is on the screen is old already: the server has the target further on when the explosion arrives.
+        local ok,ping=pcall(function() return ctx.player:GetNetworkPing() end)
+        local late=math.clamp(ok and tonumber(ping) or 0,0,.3)+.05
         local point=root.Position
-        for _=1,3 do point=m.Predict(self,root,move,math.min((point-pos).Magnitude/speed,farthest)) end
+        for _=1,3 do point=m.Predict(self,root,move,math.min((point-pos).Magnitude/speed+late,farthest)) end
         local way=point-pos
-        if way.Magnitude>.05 then self.course=self:Around(pos,way.Unit,way.Magnitude) end
-        if self.settings.ravenDetonate and distance<=reach and now>=(self.nextBlast or 0) then
+        if way.Magnitude>.05 then self.course=self:Around(pos,point,now) end
+        -- Distance to the body, not to its middle.
+        local off=pos-m.Predict(self,root,move,late)
+        local gap=V(outside(off.X,1),outside(off.Y,2.8),outside(off.Z,1)).Magnitude
+        local passing=self.lastGap and gap>self.lastGap+.05 and gap<=pass
+        self.lastGap=gap
+        if self.settings.ravenDetonate and (gap<=touch or passing) and now>=(self.nextBlast or 0)
+            and not world:Raycast(pos,root.Position-pos,self.params) then
             local raven=controller()
             if raven and type(raven.detonateRaven)=="function" then
                 self.nextBlast=now+.5
@@ -12796,47 +13010,28 @@ return function(ctx)
 
     -- Card -------------------------------------------------------------------------------------------------------
     function f:Draw(flying)
-        local host,style=ctx.host,ctx.style()
-        if not self.card then
-            local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
-            screen.Name="Abaddon_RavenLock";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=6
-            local stack=Instance.new("Frame",screen)
-            stack.Name="Raven";stack.BackgroundTransparency=1;stack.BorderSizePixel=0;stack.AnchorPoint=Vector2.new(1,.5)
-            stack.Size=UDim2.new(0,250,0,68);stack.Position=UDim2.new(.5,-180,.5,0)
-            self.scale=Instance.new("UIScale",stack)
-            self.card=motion().NewCard(host,ctx.runtime.skin,stack,1);self.stack=stack
-        end
-        local c,lock,target=self.card,self.lock,self.target
+        if not self.bar then self.bar=ctx.lockCards:Build(self.scope,"Abaddon_RavenLock",4) end
+        local settings,lock,target=self.settings,self.lock,self.target
         local shown=lock or target
-        local camera=ctx.camera()
-        self.scale.Scale=math.clamp((camera and camera.ViewportSize and camera.ViewportSize.X or 1280)/1000,.6,1)
-        self.stack.Visible=true
-        local ink=host:Contrast(style.background)
-        local key=self.settings.ravenBind
-        c.frame.BackgroundColor3=style.background;c.frame.BackgroundTransparency=style.transparency
-        c.mode.Text="Raven"..(key~="Unknown" and "  ["..key.."]" or "");c.mode.TextColor3=ink
-        c.label.Text=shown and shown.player.DisplayName or flying and "Manual control" or "Aim at a player"
-        c.label.TextColor3=ink;c.label.TextTransparency=.1
-        local bright=shown~=nil
-        c.state.Text=lock and string.format("%.1f s",math.max(0,self.settings.ravenLock-lock.time))
-            or target and (flying and "FLYING" or "LOCKED") or flying and "MANUAL" or "READY"
-        c.state.BackgroundColor3=style.accent;c.state.BackgroundTransparency=bright and 0 or .7
-        c.state.TextColor3=host:Contrast(bright and style.accent or style.background)
-        c.track.BackgroundColor3=host.factories.HealthDisplay.Rail(style.accent);c.track.BackgroundTransparency=.25
-        c.fill.BackgroundColor3=style.accent
-        c.fill.Size=UDim2.new(lock and math.clamp(lock.time/self.settings.ravenLock,0,1) or target and 1 or 0,0,1,0)
+        local manual=settings.ravenMode==MANUAL
+        ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.ravenMode.names,hints=hints,mode=settings.ravenMode,
+            key=settings.ravenBind,player=shown and shown.player,bright=shown~=nil or manual,
+            state=lock and string.format("%.1f s",math.max(0,settings.ravenLock-lock.time))
+                or target and (flying and "FLYING" or "LOCKED") or (manual or flying) and "MANUAL" or "READY",
+            fill=not manual and (lock and math.clamp(lock.time/settings.ravenLock,0,1) or target and 1 or 0) or nil})
     end
 
     -- Lifecycle --------------------------------------------------------------------------------------------------
     function f:Land(flying)
         self:Restore(flying)
         if self.seen and self.seen.air then self.seen.air:Destroy() end
-        self.seen=nil;self.model=nil;self.course=nil;self.detour=nil;self.nextBlast=nil
+        self.seen=nil;self.model=nil;self.course=nil;self.route=nil;self.search=nil;self.nextBlast=nil
+        self.lastGap=nil;self.mark=nil;self.backUntil=nil;self.chosen=nil
     end
     function f:Idle()
         self:Land(launched())
         self.target=nil;self.lock=nil
-        if self.stack then self.stack.Visible=false end
+        if self.bar then self.bar.frame.Visible=false end
     end
     function f:Update(dt)
         if not self.live then return end
@@ -12847,24 +13042,29 @@ return function(ctx)
         if flying and not self.seen then self:Remember()
         elseif not flying and self.seen then self:Land(false) end
         if not flying and not held then
-            if self.target or self.lock or self.stack and self.stack.Visible then self:Idle() end
+            if self.target or self.lock or self.bar and self.bar.frame.Visible then self:Idle() end
             return
         end
-        if now>=self.nextPick then
-            motion().Refresh(self,now) -- Fills enemies and params, sets nextPick.
+        local picking=now>=self.nextPick
+        if picking then motion().Refresh(self,now) end -- Fills enemies and params, sets nextPick.
+        if self.target and bridge:Alive(self.target.player)~=self.target.root then self:Take(nil) end
+        local mode=self.settings.ravenMode
+        local model=flying and self:Model()
+        if picking and mode~=LOCK and mode~=MANUAL and not (self.chosen and self.target) then
+            local camera=ctx.camera()
+            local origin=model and model.PrimaryPart.Position or localRoot() or camera and camera.CFrame.Position
+            if origin then self:Choose(origin) end
+            -- A raven in the air stays with its target.
+            self.chosen=flying and self.target~=nil or nil
         end
         local target=self.target
-        if target and bridge:Alive(target.player)~=target.root then
-            self.target=nil;self.course=nil;target=nil
-        end
         if target then motion().Sample(self,target.root,now) end
         if flying then
             self.lock=nil
             if self.settings.ravenClean then self:Clean() else self:Restore(true) end
-            local model=self:Model()
             -- The marker appears when the take-off animation is over.
             if target and model and model:FindFirstChild("Flying") then self:Fly(model,now) else self.course=nil end
-        else
+        elseif mode==LOCK then
             local camera=ctx.camera()
             if camera then self:Capture(camera.CFrame.Position,camera.CFrame.LookVector,dt) end
         end
@@ -12890,7 +13090,7 @@ return function(ctx)
         if not self.scope then return end
         self.unwatch();self.unwatch=nil
         self:Idle();self.live=false
-        self.scope:Close();self.scope=nil;self.card=nil;self.stack=nil;self.scale=nil
+        self.scope:Close();self.scope=nil;self.bar=nil
         self.tracks=nil;self.enemies=nil;self.params=nil
     end
     f.Dispose=f.Stop
@@ -15724,6 +15924,10 @@ local function updateScanner(skipSearch)
         -- In the turret camera the card follows the turret's target, however far it is from the character.
         local vulcan=runtime.featureHost and runtime.featureHost.features.VulcanHelper
         local turretTarget=vulcan and vulcan:Scanned()
+        -- The raven's locked target gets the card and the crosshair at any distance.
+        local raven=runtime.featureHost and runtime.featureHost.features.RavenHelper
+        runtime.scannerRaven=not turretTarget and raven and raven:Scanned() or nil
+        turretTarget=turretTarget or runtime.scannerRaven
         if turretTarget then bestTarget=turretTarget end
 
         for _, p in ipairs(turretTarget and {} or runtime.Roster()) do
@@ -15792,7 +15996,7 @@ local function updateScanner(skipSearch)
             local dist = (currentTarget.Position - myRoot2.Position).Magnitude
             local container = scannerGui:FindFirstChild("ScannerContainer")
             if container then
-                container.Visible = (dist <= 50)
+                container.Visible = dist <= 50 or currentTarget == runtime.scannerRaven
             end
         end
 
