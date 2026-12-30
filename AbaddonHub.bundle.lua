@@ -321,11 +321,53 @@ return function(runtime, tweens)
             self:Hover(button,card)
         end
         button.BackgroundTransparency=1;button.TextColor3=ink
+        self:Toggle(track,on,20,8,fresh)
+    end
+    function skin:Toggle(track,on,right,left,fresh)
         if not fresh and track:GetAttribute("Enabled")==on then return end
         track:SetAttribute("Enabled",on)
         self:Motion(track,{BackgroundColor3=on and rgb(191,202,212) or rgb(27,28,31)},fresh)
         self:Motion(track.GlassEdge,{Transparency=on and .12 or .68},fresh)
-        self:Motion(track.Knob,{Position=rect(0,on and 20 or 8,.5,0),BackgroundColor3=on and white or rgb(155,157,162)},fresh)
+        self:Motion(track.Knob,{Position=rect(0,on and right or left,.5,0),BackgroundColor3=on and white or rgb(155,157,162)},fresh)
+    end
+    -- The original button stays the full-height drag area. Its fill width still comes from the
+    -- owner of the setting; only the thin rail, level and knob are drawn here.
+    function skin:Slider(track)
+        if track:GetAttribute("GlassSlider") then return end
+        track:SetAttribute("GlassSlider",true);track.BackgroundTransparency=1
+        local rail=pane(track,"Rail",rgb(27,28,31),.25,2)
+        rail.AnchorPoint=Vector2.new(0,.5);rail.Position=rect(0,0,.5,0);rail.Size=rect(1,0,0,4);corner(rail,2)
+        local fill
+        for _,child in ipairs(track:GetChildren()) do
+            if child:IsA("Frame") and not child:GetAttribute("GlassDecoration") then fill=child;break end
+        end
+        if fill then
+            fill.BackgroundTransparency=1;fill.ZIndex=3
+            local handle=fill:FindFirstChild("Handle");if handle then handle.Visible=false end
+            local level=pane(fill,"Level",rgb(191,202,212),0,3)
+            level.AnchorPoint=Vector2.new(0,.5);level.Position=rect(0,0,.5,0);level.Size=rect(1,0,0,4);corner(level,2)
+            local knob=pane(fill,"Knob",white,0,5)
+            knob.AnchorPoint=Vector2.new(.5,.5);knob.Position=rect(1,0,.5,0);knob.Size=rect(0,10,0,10);corner(knob,5)
+        end
+        -- "Delay: 0.2" becomes a name on the left and a value on the right.
+        local source=track.Parent and track.Parent:FindFirstChildOfClass("TextLabel")
+        if not source or source:GetAttribute("GlassValue") then return end
+        source:SetAttribute("GlassValue",true)
+        local function part(name,align)
+            local label=passive(Instance.new("TextLabel"))
+            label.Name=name;label.BackgroundTransparency=1;label.Size=rect(1,0,1,0);label.TextXAlignment=align
+            label.Font=Enum.Font.GothamMedium;label.TextSize=12;label.TextColor3=ink;label.ZIndex=source.ZIndex or 1
+            label.Parent=source
+            return label
+        end
+        local title,value=part("Title",Enum.TextXAlignment.Left),part("Value",Enum.TextXAlignment.Right)
+        value.Font=Enum.Font.GothamBold;title.TextTransparency=.22
+        source.TextTransparency=1
+        local function split()
+            local first,last=source.Text:match("^(.-):%s*(.*)$")
+            title.Text=first or source.Text;value.Text=last or ""
+        end
+        split();runtime:Connect(source:GetPropertyChangedSignal("Text"),split,source)
     end
     function skin:Module(entry)
         local node,card=entry.node,entry.card
@@ -341,9 +383,17 @@ return function(runtime, tweens)
         end
         sync()
         entry.scope:Connect(header:GetPropertyChangedSignal("BackgroundTransparency"),sync)
-        local inset=pane(card,"Recess",obsidian,.35,3)
-        inset.Position=rect(0,7,0,50);inset.Size=rect(1,-14,1,-57);corner(inset,10)
-        local function resize() inset.Visible=node.Size.Y.Offset>40 end
+        -- Options continue the glass of the card: one hairline instead of a dark box.
+        local line=pane(card,"Divider",white,.86,4)
+        line.Position=rect(0,18,0,45);line.Size=rect(1,-36,0,1)
+        for _,child in ipairs(node:GetChildren()) do
+            if child:IsA("Frame") and not header:IsDescendantOf(child) and not child:GetAttribute("GlassOptions") then
+                child:SetAttribute("GlassOptions",true)
+                local pad=child:FindFirstChildOfClass("UIPadding") or Instance.new("UIPadding",child)
+                pad.PaddingLeft=UDim.new(0,8);pad.PaddingRight=UDim.new(0,8)
+            end
+        end
+        local function resize() line.Visible=node.Size.Y.Offset>40 end
         resize();entry.scope:Connect(node:GetPropertyChangedSignal("Size"),resize)
     end
     function skin:ModuleFace(entry,column,row,force)
@@ -371,13 +421,36 @@ return function(runtime, tweens)
     function skin:Control(record)
         local b=record.button
         if record.kind=="check" or record.kind=="radio" then
-            b.BackgroundColor3=white;b.BackgroundTransparency=b:GetAttribute("Checked") and .925 or .982
-            local line=b:FindFirstChild("Separator")
-            if not line then
-                line=pane(b,"Separator",white,.93,4);line.Size=rect(1,-12,0,1);line.Position=rect(0,6,1,-1)
-                -- Choice rows already have a separator and a checked fill.
+            b.BackgroundTransparency=1
+            local parent=b.Parent
+            while parent and not parent:GetAttribute("GlassOptions") and not parent:IsA("ScreenGui") do parent=parent.Parent end
+            local inset=parent and parent:GetAttribute("GlassOptions") and 0 or 8
+            local on=b:GetAttribute("Checked")==true
+            local caption,indicator=record.caption,record.stroke.Parent
+            caption.Font=Enum.Font.GothamMedium
+            if record.kind=="check" then
+                -- The same switch as in the card header, one size smaller.
+                indicator.Visible=false
+                caption.Position=rect(0,inset,0,0);caption.Size=rect(1,-34-inset*2,1,0)
+                local track=b:FindFirstChild("GlassToggle")
+                local fresh=not track
+                if fresh then
+                    track=pane(b,"GlassToggle",graphite,.04,4)
+                    track.AnchorPoint=Vector2.new(1,.5);track.Size=rect(0,24,0,14);corner(track,8)
+                    ramp(track,"Steel",83,white,rgb(169,178,187),{{0,.01},{1,.09}})
+                    self:Specular(track,106,.72,.29)
+                    local dot=pane(track,"Knob",white,0,5)
+                    dot.AnchorPoint=Vector2.new(.5,.5);dot.Size=rect(0,10,0,10);corner(dot,5)
+                end
+                track.Position=rect(1,-inset,.5,0)
+                self:Toggle(track,on,17,7,fresh)
+            else
+                indicator.Position=rect(0,inset,.5,-8)
+                caption.Position=rect(0,inset+24,0,0);caption.Size=rect(1,-24-inset*2,1,0)
+                record.stroke.Color=white;record.stroke.Transparency=on and .1 or .62
+                for _,mark in ipairs(record.marks) do mark.BackgroundColor3=white end
             end
-            record.caption.Font=Enum.Font.GothamMedium
+            caption.TextTransparency=on and 0 or .22
         elseif record.kind=="arrow" or record.kind=="key" then
             if not b:GetAttribute("GlassRole") then
                 self:Button(b,"button")
@@ -434,13 +507,7 @@ return function(runtime, tweens)
         elseif o:IsA("TextBox") then self:Button(o,"inset")
         elseif o:IsA("TextButton") and not o:GetAttribute("GlassRole") and not o:GetAttribute("GlassSwitch") then
             if o.Size and o.Size.Y.Scale==0 and o.Size.Y.Offset>=6 and o.Size.Y.Offset<=12 then
-                o.BackgroundColor3=obsidian;o.BackgroundTransparency=.25
-                self:Specular(o,124,.29,.06)
-                for _,fill in ipairs(o:GetChildren()) do
-                    if fill:IsA("Frame") and not fill:GetAttribute("GlassDecoration") then
-                        ramp(fill,"Steel",85,white,rgb(180,190,200),{{0,0},{1,.05}})
-                    end
-                end
+                self:Slider(o)
             elseif o.Name=="SaveHitSound" or o.Text=="Set Pos Here" then self:Button(o,"button") end
         end
     end
@@ -798,6 +865,144 @@ return function(ctx)
     end
     ctx.runtime:Connect(ctx.Players.PlayerRemoving,function(player) manager:Remove(player) end)
     return manager
+end
+    end)()
+    factories.HitChams = (function()
+-- Recolours the highlight that the game's CombatController flashes on every hit.
+-- The native instance is reused, so a hit creates no extra effect and scans no character parts.
+return function(ctx,read)
+    local chams={active={}}
+    local runtime=ctx.runtime
+    local name="_DamageHighlight_"
+    function chams:Finish(highlight,flash)
+        if self.active[highlight]~=flash then return end
+        self.active[highlight]=nil
+        for _,link in ipairs(flash.links) do link:Disconnect();runtime.connections[link]=nil end
+        if flash.layer then runtime.highlights:Release(flash.owner,"hit",flash.layer) end
+        if highlight.Parent then
+            highlight.Enabled=false
+            -- Hits by other players keep the original colour.
+            highlight.FillColor=flash.color;highlight.FillTransparency=flash.transparency
+        end
+    end
+    function chams:Flash(owner,character)
+        local highlight=character and character:FindFirstChild(name)
+        -- Absent or off means the game itself does not flash this hit (range, queue or damage type).
+        if not highlight or not highlight:IsA("Highlight") or not highlight.Enabled then return end
+        local color,transparency,duration=read()
+        if duration<=0 then return end
+        local flash=self.active[highlight]
+        if not flash then
+            flash={owner=owner,links={},color=highlight.FillColor,transparency=highlight.FillTransparency}
+            self.active[highlight]=flash
+            -- The game switches it off 0.2 s after each hit, including older ones.
+            table.insert(flash.links,runtime:Connect(highlight:GetPropertyChangedSignal("Enabled"),function()
+                if self.active[highlight]==flash and not highlight.Enabled then highlight.Enabled=true end
+            end))
+            table.insert(flash.links,runtime:Connect(highlight.Destroying,function() self:Finish(highlight,flash) end))
+        end
+        highlight.FillColor=color;highlight.FillTransparency=transparency
+        -- Roblox shows one Highlight per model: an outline that is already there takes the same fill.
+        if runtime.highlights and runtime.highlights.records[owner] then
+            flash.layer={fillColor=color,outlineColor=color,fillTransparency=transparency,outlineTransparency=1}
+            runtime.highlights:Set(owner,"hit",character,flash.layer)
+        end
+        -- Only the latest hit ends the flash.
+        local hit={};flash.hit=hit
+        runtime:Delay(duration,function() if flash.hit==hit then self:Finish(highlight,flash) end end)
+    end
+    function chams:Stop()
+        for highlight,flash in pairs(table.clone(self.active)) do self:Finish(highlight,flash) end
+    end
+    return chams
+end
+    end)()
+    factories.Dummies = (function()
+-- Training room dummies with the small part of the Player interface that the player features read.
+-- Outside the training room the tag is empty and the roster is the plain player list.
+return function(ctx)
+    local dummies={list={},models={},proxies={}}
+    local cs,runtime=ctx.CollectionService,ctx.runtime
+    local tag="trainingRoomDummy"
+    local neutral={Name="Dummies",TeamColor={Color=Color3.fromRGB(240,70,80)}}
+    local function team(id)
+        local own=ctx.player
+        if id~=nil and tostring(id)==ctx.bridge:Team(own) then return own.Team end
+        for key,entry in pairs(ctx.bridge:MatchGame().teams or {}) do
+            if type(entry)=="table" and tostring(entry.id or key)==tostring(id) then
+                -- Training rooms have a real Team object for the enemy side as well.
+                local service=own.Team and own.Team.Parent
+                return service and entry.name and service:FindFirstChild(entry.name) or neutral
+            end
+        end
+        return neutral
+    end
+    function dummies:Remove(model)
+        local proxy=self.models[model]
+        if not proxy then return end
+        self.models[model]=nil;self.proxies[proxy]=nil
+        table.remove(self.list,table.find(self.list,proxy))
+        proxy.Parent=nil
+        if ctx.bridge.inventoryCache then ctx.bridge.inventoryCache[proxy]=nil end
+        if ctx.host.info then ctx.host.info.cache[proxy]=nil end
+        if runtime.playerLeft then runtime.playerLeft(proxy) end
+        proxy.Character=nil
+    end
+    function dummies:Add(model)
+        if self.models[model] or not model:IsA("Model") or not model:IsDescendantOf(ctx.workspace) then return end
+        local id=tonumber(model:GetAttribute("TrainingRoomDummyId")) or #self.list
+        local own=team(model:GetAttribute("Team"))
+        local proxy={Name=model.Name.." #"..id,DisplayName=model.Name,UserId=-1000-id,Character=model,Parent=ctx.workspace,
+            Team=own,TeamColor=own and own.TeamColor}
+        function proxy:GetAttribute(key) return model:GetAttribute(key) end
+        function proxy:FindFirstChild() return nil end
+        self.models[model]=proxy;self.proxies[proxy]=model
+        table.insert(self.list,proxy)
+        if own==neutral then self.retry=os.clock()+1 end
+    end
+    function dummies:Is(player) return self.proxies[player]~=nil end
+    function dummies:Roster()
+        local roster=ctx.Players:GetPlayers()
+        if #self.list==0 then return roster end
+        -- Match data can arrive after the dummies; until then they have a neutral colour.
+        if self.retry and os.clock()>=self.retry then
+            self.retry=nil
+            for _,proxy in ipairs(self.list) do
+                if proxy.Team==neutral then
+                    proxy.Team=team(proxy:GetAttribute("Team"));proxy.TeamColor=proxy.Team and proxy.Team.TeamColor
+                    if proxy.Team==neutral then self.retry=os.clock()+5 end
+                end
+            end
+        end
+        roster=table.clone(roster)
+        for _,proxy in ipairs(self.list) do table.insert(roster,proxy) end
+        return roster
+    end
+    -- Player or dummy that owns a character.
+    function dummies:Owner(character)
+        if typeof(character)~="Instance" then return nil end
+        return ctx.Players:GetPlayerFromCharacter(character) or self.models[character]
+    end
+    function dummies:Inventory(player)
+        local model=self.proxies[player]
+        local bridge=ctx.bridge
+        local cached=bridge.inventoryCache[player]
+        if cached and cached.expires>os.clock() then return cached.data,true end
+        local armor,hand=bridge:ReplicatedEquipment(model)
+        local worn=model:GetAttribute("ArmorType")
+        if not armor[2] and type(worn)=="string" then
+            local item=worn:lower().."_chestplate"
+            if bridge:ItemMetadata(item) then armor[2]={itemType=item,amount=1} end
+        end
+        local folder=model:FindFirstChild("InventoryFolder");folder=folder and folder.Value
+        local data={items=folder and bridge:FolderItems(folder,true) or {},armor=armor,hand=hand,contentsAvailable=folder~=nil,equipmentOnly=folder==nil}
+        bridge.inventoryCache[player]={character=model,data=data,available=true,expires=os.clock()+0.5}
+        return data,true
+    end
+    runtime:Connect(cs:GetInstanceAddedSignal(tag),function(model) dummies:Add(model) end)
+    runtime:Connect(cs:GetInstanceRemovedSignal(tag),function(model) dummies:Remove(model) end)
+    for _,model in ipairs(cs:GetTagged(tag)) do dummies:Add(model) end
+    return dummies
 end
     end)()
     factories.HealthDisplay = (function()
@@ -1322,6 +1527,7 @@ return function(ctx, factories)
         table.clear(self.windows);table.clear(self.refreshers)
     end
     ctx.bridge=factories.BedwarsBridge(ctx)
+    ctx.dummies=factories.Dummies(ctx);ctx.runtime.dummies=ctx.dummies
     ctx.aim=factories.ProjectileAim(ctx)
     ctx.chickenAim=factories.ChickenAim(ctx)
     if ctx.runtime.espGui then
@@ -2133,6 +2339,7 @@ return function(ctx: any)
         return items
     end
     function bridge:Inventory(player,compact)
+        if ctx.dummies and ctx.dummies:Is(player) then return ctx.dummies:Inventory(player) end
         local cache=compact and self.equipmentCache or self.inventoryCache
         local requests=compact and self.equipmentPending or self.inventoryPending
         local character=player.Character
@@ -2229,6 +2436,7 @@ return function(ctx: any)
         return false
     end
     function bridge:Metadata(player,wantRank)
+        if ctx.dummies and ctx.dummies:Is(player) then return {} end
         local source=self:Source()
         local read=source.GetPlayerMetadata
         if type(read)=="function" then
@@ -3019,7 +3227,8 @@ return function(ctx)
             ctx.host:Item(slot,equipment[index],false);slot.Frame.Visible=equipment[index]~=nil
         end
         if #items==0 and #equipment==0 then self:Clear();return end
-        self.headshot.Image="rbxthumb://type=AvatarHeadShot&id="..(editing and ctx.player.UserId or player.UserId).."&w=420&h=420"
+        local id=editing and ctx.player.UserId or player.UserId
+        self.headshot.Image=id>0 and "rbxthumb://type=AvatarHeadShot&id="..id.."&w=420&h=420" or ""
         self.name.Text=player.DisplayName
         local columns=math.min(6,#items)
         local rows=columns>0 and math.ceil(#items/columns) or 0
@@ -8730,7 +8939,7 @@ return function(ctx)
         table.clear(seen)
         local dirty=false
         if ownTeam then
-            for _,player in ipairs(ctx.Players:GetPlayers()) do
+            for _,player in ipairs(ctx.dummies and ctx.dummies:Roster() or ctx.Players:GetPlayers()) do
                 if player.UserId~=ctx.player.UserId and ctx.bridge:SameTeam(player,ctx.player) then
                     seen[player]=true
                     local friend=ctx.friends and ctx.friends:Contains(player.UserId) or false
@@ -8844,7 +9053,7 @@ return function(ctx)
             end
             row.kit.Frame.BackgroundColor3=style.background;row.kit.Frame.BackgroundTransparency=0.2
             row.kit.Text.TextColor3=text
-            host.presence:Bind(row.name,not ctx.runtime.widgetEditing and player.UserId or nil)
+            host.presence:Bind(row.name,not ctx.runtime.widgetEditing and player.UserId>0 and player.UserId or nil)
             row.name.Text=player.DisplayName;row.name.TextColor3=text
             local friend=ctx.runtime.widgetEditing and index==1 or ctx.friends and ctx.friends:Contains(player.UserId)
             row.friend.Visible=friend==true and row.friend.Image~=""
@@ -11752,7 +11961,6 @@ local isHitChamsEnabled  = false
 local hitChamsR, hitChamsG, hitChamsB = 255, 50, 50
 local hitChamsIntensity  = 1.0
 local hitChamsDuration   = 0.5
-local _hitChamsActive    = {}
 -- Crosshair HP
 local isCrosshairHpEnabled = false
 local crosshairHpGui      = nil
@@ -11849,7 +12057,17 @@ espFolder.Name = "Abaddon_MiloESP"
 espFolderPlayers = runtime:Own(Instance.new("Folder", runtime.espGui))
 espFolderPlayers.Name = "Abaddon_PlayerESP_Storage"
 -- Clean up ESP when a player leaves the game
-runtime:Connect(game.Players.PlayerRemoving, function(p)
+-- Real players, plus the dummies while the training room has them.
+runtime.Roster=function()
+    local dummies=runtime.dummies
+    return dummies and dummies:Roster() or Players:GetPlayers()
+end
+runtime.OwnerOf=function(character)
+    local dummies=runtime.dummies
+    if dummies then return dummies:Owner(character) end
+    return Players:GetPlayerFromCharacter(character)
+end
+runtime.playerLeft=function(p)
     if runtime.espViews then runtime.espViews[p]=nil end
     if runtime.espInactive then runtime.espInactive[p]=nil end
     if runtime.playerEspHighlights then runtime:ClearPlayerOutlines(p) end
@@ -11858,7 +12076,8 @@ runtime:Connect(game.Players.PlayerRemoving, function(p)
         local obj = espFolderPlayers:FindFirstChild(p.Name .. suffix)
         if obj then pcall(function() obj:Destroy() end) end
     end
-end)
+end
+runtime:Connect(game.Players.PlayerRemoving,runtime.playerLeft)
 
 kitEspFolder = runtime:Own(Instance.new("Folder", runtime.espGui))
 kitEspFolder.Name = "Abaddon_KitESP_Storage"
@@ -12790,7 +13009,7 @@ local function updatePlayerEsp(dt)
     end
 
     playerEspNeedsCleanup=true
-    local roster=batch and batch.roster or game.Players:GetPlayers()
+    local roster=batch and batch.roster or runtime.Roster()
     local first=batch and batch.cursor or 1
     local last=#roster
     if dt then
@@ -13612,7 +13831,7 @@ runtime.updateTargetHUD=function(tick)
             and currentTarget.Parent:FindFirstChild("Humanoid") and currentTarget.Parent.Humanoid.Health>0 then
             local hum = currentTarget.Parent and currentTarget.Parent:FindFirstChild("Humanoid")
             if hum then
-                local targetPlayer=Players:GetPlayerFromCharacter(currentTarget.Parent)
+                local targetPlayer=runtime.OwnerOf(currentTarget.Parent)
                 nodes.name.Text = targetPlayer and targetPlayer.DisplayName or currentTarget.Parent.Name
 
                 -- Плавний HP повзунок
@@ -13688,7 +13907,7 @@ local function updateScanner(skipSearch)
     -- A retained target can change teams without respawning.
     if currentTarget then
         local hum = currentTarget.Parent and currentTarget.Parent:FindFirstChild("Humanoid")
-        local owner=currentTarget.Parent and Players:GetPlayerFromCharacter(currentTarget.Parent)
+        local owner=currentTarget.Parent and runtime.OwnerOf(currentTarget.Parent)
         if not owner or not hum or hum.Health<=0 or teammate(owner) then
             currentTarget = nil
             runtime.scannerLastSeen=nil;runtime.scannerShield=nil
@@ -13710,7 +13929,7 @@ local function updateScanner(skipSearch)
         local bestTarget = nil
         local bestDot    = -1
 
-        for _, p in pairs(game.Players:GetPlayers()) do
+        for _, p in ipairs(runtime.Roster()) do
             if p ~= player and p.Character then
                 local root = p.Character:FindFirstChild("HumanoidRootPart")
                 local hum  = p.Character:FindFirstChild("Humanoid")
@@ -14351,24 +14570,17 @@ end
 
 -- === HIT CHAMS ===
 local function hitChamsFlash(p)
-    if _hitChamsActive[p] then return end
-    local char=p.Character
-    if not char or not char.Parent then return end
-    local color=Color3.fromRGB(hitChamsR,hitChamsG,hitChamsB)
-    local token={fillColor=color,outlineColor=color,fillTransparency=math.clamp(1-hitChamsIntensity,0,0.9),
-        outlineTransparency=1,expires=os.clock()+hitChamsDuration}
-    _hitChamsActive[p]=token
-    runtime.highlights:Set(p,"hit",char,token)
-    runtime:Delay(hitChamsDuration,function()
-        runtime.highlights:Release(p,"hit",token)
-        if _hitChamsActive[p]==token then _hitChamsActive[p]=nil end
-    end)
+    if not runtime.hitChams then
+        runtime.hitChams=featureFactories.HitChams({runtime=runtime},function()
+            return Color3.fromRGB(hitChamsR,hitChamsG,hitChamsB),math.clamp(1-hitChamsIntensity,0,0.9),hitChamsDuration
+        end)
+    end
+    runtime.hitChams:Flash(p,p.Character)
 end
 
 local function destroyHitChams()
     isHitChamsEnabled=false
-    for player,token in pairs(_hitChamsActive) do runtime.highlights:Release(player,"hit",token) end
-    table.clear(_hitChamsActive)
+    if runtime.hitChams then runtime.hitChams:Stop() end
 end
 
 local function toggleHitChams(state)
@@ -14477,7 +14689,7 @@ local function createRadar(editOnly)
         local pixels=half/RADAR_RANGE
         local seen,roster = {},{}
 
-        for _, p in pairs(runtime.widgetEditing and runtime.widgetSamples.players or Players:GetPlayers()) do
+        for _, p in pairs(runtime.widgetEditing and runtime.widgetSamples.players or runtime.Roster()) do
             roster[p]=true
             if p ~= player and p.Character then
                 local root = p.Character:FindFirstChild("HumanoidRootPart")
@@ -15014,12 +15226,16 @@ local function createVisualWindow()
         local previewFr=Instance.new("Frame",drop)
         previewFr.Size=UDim2.new(1,0,0,36); previewFr.BackgroundTransparency=1
         local previewBox=Instance.new("Frame",previewFr)
-        previewBox.AnchorPoint=Vector2.new(0,0.5)
-        previewBox.Position=UDim2.new(0,0,0.5,0)
-        previewBox.Size=UDim2.new(0,48,0,28)
+        -- Same place and shape as the switches of the other options.
+        local previewBoxLabel=Instance.new("TextLabel",previewFr)
+        previewBoxLabel.Size=UDim2.new(1,-50,1,0);previewBoxLabel.BackgroundTransparency=1;previewBoxLabel.Text="Color"
+        previewBoxLabel.TextXAlignment=Enum.TextXAlignment.Left;previewBoxLabel.Font=Enum.Font.GothamMedium;previewBoxLabel.TextSize=12
+        previewBox.AnchorPoint=Vector2.new(1,0.5)
+        previewBox.Position=UDim2.new(1,0,0.5,0)
+        previewBox.Size=UDim2.new(0,36,0,16)
         previewBox.BackgroundColor3=Color3.fromRGB(hitChamsR,hitChamsG,hitChamsB)
         previewBox.BorderSizePixel=0
-        Instance.new("UICorner",previewBox).CornerRadius=UDim.new(0,16)
+        Instance.new("UICorner",previewBox).CornerRadius=UDim.new(0,8)
         local function updatePreview()
             previewBox.BackgroundColor3=Color3.fromRGB(hitChamsR,hitChamsG,hitChamsB)
         end
@@ -15443,12 +15659,16 @@ local function createVisualWindow()
         local wcPreviewFr=Instance.new("Frame",drop)
         wcPreviewFr.Size=UDim2.new(1,0,0,36); wcPreviewFr.BackgroundTransparency=1
         local wcPreviewBox=Instance.new("Frame",wcPreviewFr)
-        wcPreviewBox.AnchorPoint=Vector2.new(0,0.5)
-        wcPreviewBox.Position=UDim2.new(0,0,0.5,0)
-        wcPreviewBox.Size=UDim2.new(0,48,0,28)
+        -- Same place and shape as the switches of the other options.
+        local wcPreviewBoxLabel=Instance.new("TextLabel",wcPreviewFr)
+        wcPreviewBoxLabel.Size=UDim2.new(1,-50,1,0);wcPreviewBoxLabel.BackgroundTransparency=1;wcPreviewBoxLabel.Text="Color"
+        wcPreviewBoxLabel.TextXAlignment=Enum.TextXAlignment.Left;wcPreviewBoxLabel.Font=Enum.Font.GothamMedium;wcPreviewBoxLabel.TextSize=12
+        wcPreviewBox.AnchorPoint=Vector2.new(1,0.5)
+        wcPreviewBox.Position=UDim2.new(1,0,0.5,0)
+        wcPreviewBox.Size=UDim2.new(0,36,0,16)
         wcPreviewBox.BackgroundColor3=Color3.fromRGB(wcColorR,wcColorG,wcColorB)
         wcPreviewBox.BorderSizePixel=0
-        Instance.new("UICorner",wcPreviewBox).CornerRadius=UDim.new(0,16)
+        Instance.new("UICorner",wcPreviewBox).CornerRadius=UDim.new(0,8)
         local function wcUpdatePreview()
             wcPreviewBox.BackgroundColor3=Color3.fromRGB(wcColorR,wcColorG,wcColorB)
         end
@@ -16721,7 +16941,7 @@ do
                     if type(event)~="table" or type(event.damage)~="number" or event.damage<=0 then return end
                     local attacker=event.fromEntity
                     if not attacker or (attacker~=player.Character and attacker~=player) then return end
-                    local target=bridge:Player(event.entityInstance)
+                    local target=bridge:Player(event.entityInstance) or runtime.OwnerOf(event.entityInstance)
                     if not bridge:Enemy(target) then return end
                     if isHitChamsEnabled then hitChamsFlash(target) end
                     if not isHitSoundEnabled then return end
@@ -16914,7 +17134,7 @@ do
             if not isTargetScannerEnabled or not currentTarget then return nil end
             local character=currentTarget.Parent
             local hum=character and character:FindFirstChild("Humanoid")
-            if hum and hum.Health>0 then return Players:GetPlayerFromCharacter(character) end
+            if hum and hum.Health>0 then return runtime.OwnerOf(character) end
         end,
         alarm={
             enabled=function() return isBedAlarmEnabled end,
