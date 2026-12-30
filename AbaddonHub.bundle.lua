@@ -1082,6 +1082,7 @@ return function(ctx)
         self.active=active
         local features,runtime=ctx.host.features,ctx.runtime
         if features.ItemESP then features.ItemESP.dirty=true end
+        if ctx.host.ore then ctx.host.ore.dirty=true end
         if features.CustomTab then features.CustomTab.nextScan=nil end
         if active then
             -- Drop the running ESP batch: its roster still lists the guardians.
@@ -1089,7 +1090,7 @@ return function(ctx)
             for _,boss in ipairs(runtime.bosses and runtime.bosses.list or {}) do
                 if boss.kind=="DiamondGuardian" and runtime.playerLeft then runtime.playerLeft(boss) end
             end
-            ctx.notify("Late game","Ground items, guardians and tab beds/chests are hidden")
+            ctx.notify("Late game","Ground items, ores, guardians and tab beds/chests are hidden")
         end
     end
     function late:Update() self:Apply(self.settings.lateGameHide==true and self:Detect()) end
@@ -5730,6 +5731,11 @@ return function(ctx)
     end
     function ore:Update(tick)
         if not self.scope then return end
+        if ctx.late and ctx.late.active then
+            if self.dirty or not tick then for _,r in pairs(self.records) do release(r) end end
+            self.dirty=false
+            return
+        end
         local camera=ctx.camera and ctx.camera()
         local origin=camera and camera.CFrame.Position
         if not origin then return end
