@@ -6780,29 +6780,45 @@ return function(ctx)
             return "sword"
         end
     end
+    -- Armor and ranged weapons are never downgraded in a match, so a lower reading is stale.
+    local armorTiers={leather=1,iron=2,diamond=3,emerald=4}
+    local function tier(slot,item)
+        local name=item.itemType:lower()
+        if slot=="armor" then return armorTiers[name:match("^(%a+)_")] end
+        return name:find("headhunter",1,true) and 3 or name:find("crossbow",1,true) and 2 or 1
+    end
+    local function keep(record,slot,item)
+        local old=record[slot]
+        if not item then return end
+        if old and slot~="sword" then
+            local before,after=tier(slot,old),tier(slot,item)
+            if before and after and after<before then return end
+        end
+        record[slot]=item
+    end
     function tab:ReadGear(record,player)
         local armor,hand=bridge:ReplicatedEquipment(record.character)
         -- Public references are complete, so the slower inventory read is only a fallback.
         local public=record.character:FindFirstChild("PublicArmorInvItem_1")
         local inventory=player and not public and bridge:Inventory(player,true)
         local other=inventory and inventory.armor or {}
-        record.armor=armor[2] or other[2] or armor[1] or other[1] or armor[3] or other[3]
-            or (not player and record.armor or nil)
+        local worn=armor[2] or other[2] or armor[1] or other[1] or armor[3] or other[3]
         hand=hand or (inventory and bridge:DisplayItem(inventory.hand))
-        if not hand or not record.armor then
+        if not hand or not worn then
             for _,child in ipairs(record.character:GetChildren()) do
                 if not (child:IsA("Accessory") or child:IsA("Tool")) then continue end
                 local kind=child:GetAttribute("itemType") or child:GetAttribute("ItemType") or child.Name
                 if type(kind)~="string" then continue end
                 local item={itemType=kind}
-                if not record.armor and kind:lower():match("_chestplate$") then record.armor=item end
+                if not worn and kind:lower():match("_chestplate$") then worn=item end
                 if not hand and weaponSlot(item,bridge:ItemMetadata(kind)) then hand=item end
-                if hand and record.armor then break end
+                if hand and worn then break end
             end
         end
+        keep(record,"armor",worn)
         if hand then
             local slot=weaponSlot(hand,bridge:ItemMetadata(hand.itemType))
-            if slot then record[slot]=hand end
+            if slot then keep(record,slot,hand) end
         end
     end
     -- First open after joining or a respawn: do not leave the columns empty until the next scan.
@@ -6813,18 +6829,19 @@ return function(ctx)
         end
         return false
     end
-    function tab:TrackGear()
+    -- With the table closed only new characters and hand changes are read.
+    function tab:TrackGear(quiet)
         local seen={}
         for _,player in ipairs(ctx.Players:GetPlayers()) do
             local character=player.Character
             local record=self.gear[player]
+            seen[player]=true
+            -- A respawn keeps the last known equipment.
             if record and record.character~=character then
-                if record.handScope then record.handScope:Close() end
-                self.gear[player]=nil
-                record=nil
+                if record.handScope then record.handScope:Close();record.handScope=nil end
+                record.character=character;record.holder=nil;record.nextRead=nil
             end
             if not character then continue end
-            seen[player]=true
             if not record then
                 record={character=character}
                 self.gear[player]=record
@@ -6843,7 +6860,7 @@ return function(ctx)
                     end)
                 end
             end
-            if os.clock()>=(record.nextRead or 0) then
+            if not record.nextRead or (not quiet and os.clock()>=record.nextRead) then
                 self:ReadGear(record,player)
                 record.nextRead=os.clock()+0.35
             end
@@ -7194,16 +7211,18 @@ return function(ctx)
             self:Clear()
             self.frame=frame
         end
+        local closed=not frame or frame.Visible==false or self.screen.Enabled==false
+        if s.tabGear and not mountOnly and (not closed or os.clock()>=(self.nextQuiet or 0)) then
+            self.nextQuiet=os.clock()+0.5
+            local started=os.clock()
+            self:TrackGear(closed)
+            ctx.runtime:Measure("TabEquipment",started)
+        end
         if not frame then
             if not mountOnly then self:PrepareStrips() end
             return
         end
         if frame.Visible==false or (self.screen and self.screen.Enabled==false) then return end
-        if s.tabGear and not mountOnly then
-            local started=os.clock()
-            self:TrackGear()
-            ctx.runtime:Measure("TabEquipment",started)
-        end
         if next(self.hidden) and (not self.events.settings.tabEvents or not self.liveEvents) then
             for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
             table.clear(self.hidden)
@@ -11936,7 +11955,10 @@ return function(ctx)
     local function inWorld(gui)
         return gui:IsDescendantOf(ctx.workspace) or (feature.playerGui~=nil and gui.Parent==feature.playerGui)
     end
+    -- Name, HP and status labels of characters keep the range chosen by the game.
+    local personal={Nametag=true,StatusEffectTagBillboard=true}
     local function track(gui)
+        if personal[gui.Name] or ctx.CollectionService:HasTag(gui,"EntityNameTag") then return end
         if not feature.scope or records[gui] or not inWorld(gui) then return end
         local value=gui.MaxDistance
         if value<minimum or value==math.huge then return end
