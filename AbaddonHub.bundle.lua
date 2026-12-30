@@ -14469,9 +14469,9 @@ local function updateScanner(skipSearch)
             scannerDisplayHp = nil
             scannerIsSpinning = false
             scannerRotation = 0
-            -- Diamond Guardians get the card without the crosshair frame.
+            -- The Titan and Diamond Guardians get the card without the crosshair frame.
             local boss=runtime.TargetOf(currentTarget.Parent)
-            if boss and boss.kind=="DiamondGuardian" then destroyLockVisuals() else createScanner(currentTarget) end
+            if boss and (boss.kind=="DiamondGuardian" or boss.kind=="GolemBoss") then destroyLockVisuals() else createScanner(currentTarget) end
         end
         if not bestTarget and currentTarget and (not runtime.scannerLastSeen or os.clock()-runtime.scannerLastSeen>=15) then
             runtime.scannerLastSeen=nil;runtime.scannerShield=nil
