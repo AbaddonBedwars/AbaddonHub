@@ -560,6 +560,7 @@ return {
     detectChestSteal={type="boolean",default=true},
     detectAntiFall={type="boolean",default=true},
     teamHpEnabled={type="boolean",default=false},
+    bedBreakTool={type="boolean",default=true},bedBreakTunnel={type="boolean",default=true},
     autoToolEnabled={type="boolean",default=false}, bedPlatesEnabled={type="boolean",default=false},
     tracerEnabled={type="boolean",default=false},
     hiveEnabled={type="boolean",default=false},
@@ -1984,12 +1985,32 @@ return function(ctx: any)
         local ok,store=pcall(function() return controller:getStore() end)
         return ok and store~=nil
     end
+    -- The engine's own store, unless an adapter replaces block lookups.
+    function bridge:BlockStore()
+        if self:Field("GetPlacedBlock") or type(getgenv().getPlacedBlock)=="function" then return end
+        local controller=self:Field("BlockController")
+        local ok,store=pcall(function() return controller:getStore() end)
+        return ok and type(store)=="table" and type(store.getBlockAt)=="function" and store or nil
+    end
     function bridge:PlacedBlock(position,index)
         local getter=self:Field("GetPlacedBlock") or getgenv().getPlacedBlock
         if type(getter)=="function" then local ok,block=pcall(getter,position);if ok then return block end end
         local controller=self:Field("BlockController")
         if controller then local ok,block=pcall(function() return controller:getStore():getBlockAt(controller:getBlockPosition(position)) end);if ok then return block end end
         return index and index[grid(position)]
+    end
+    -- Mined blocks keep their remaining health in the store's data folder, the rest in their attribute.
+    function bridge:BlockHealth(position,block)
+        local engine=self:Field("BlockController")
+        if engine then
+            local ok,value=pcall(function()
+                local data=engine:getStore():getBlockData(engine:getBlockPosition(position))
+                return data and (data:GetAttribute(tostring(engine:getDefaultHealthKey())) or data:GetAttribute("Health"))
+            end)
+            if ok and type(value)=="number" then return value end
+        end
+        local value=block:GetAttribute("Health")
+        return type(value)=="number" and value or nil
     end
     function bridge:Position(object)
         local p=self:Part(object)
@@ -4890,9 +4911,11 @@ end
     end)()
     factories.AutoTool = (function()
 return function(ctx)
-    local feature={category="Autokit",enabledKey="autoToolEnabled",interval=0.03,jobs={},generation=0}
-    feature.options={{"autoToolEnabled","Enabled"}}
+    local feature={category="Autokit",title="Bed Break Helper",enabledKey="autoToolEnabled",interval=0.03,jobs={},generation=0}
+    feature.options={{"autoToolEnabled","Enabled"},{"bedBreakTool","Auto tool"},{"bedBreakTunnel","Highlight best tunnel"}}
     local bridge=ctx.bridge
+    local tunnel=ctx.host.factories.BedTunnel(ctx)
+    feature.tunnel=tunnel
     function feature:Mining(state)
         local mining=state and state.mining
         return type(mining)=="table" and type(mining.expires)=="number" and mining.expires>tick() and not (mining.session and mining.session.Cancelled)
@@ -4976,7 +4999,7 @@ return function(ctx)
         pcall(function() game:GetService("ContextActionService"):CallFunction("block-break",Enum.UserInputState.Begin,{}) end)
     end
     function feature:OnBreak(caller,ray)
-        if not self.scope or self.switching or not bridge:Alive(ctx.player) then return end
+        if not self.scope or not self.settings.bedBreakTool or self.switching or not bridge:Alive(ctx.player) then return end
         local state=bridge:ToolState()
         local slot=self:ToolSlot(self:Target(caller,ray),state)
         if slot~=nil then self:Switch(slot,nil,function() self:Resume() end) end
@@ -5010,6 +5033,10 @@ return function(ctx)
             if not processed and input.UserInputType==Enum.UserInputType.MouseButton1 and not self.callbackTable and not self.breaker then self:OnBreak() end
         end)
         self.scope:Connect(ctx.player.CharacterAdded,function() self.generation=self.generation+1;self.looking=nil;self.previous=nil;self.automaticSlot=nil end)
+        self:Changed()
+    end
+    function feature:Changed()
+        if self.scope and self.settings.bedBreakTunnel then tunnel:Start() else tunnel:Stop() end
     end
     function feature:Update()
         if not self.scope then return end
@@ -5021,8 +5048,10 @@ return function(ctx)
             self.request=nil;self.switching=false
         end
         self:Bind()
+        tunnel:Update()
     end
     function feature:Stop()
+        tunnel:Stop()
         self.rayParams=nil;self.ignore=nil
         self.generation=self.generation+1;self:Unbind()
         if self.scope then self.scope:Close();self.scope=nil end
@@ -5030,6 +5059,321 @@ return function(ctx)
         self.jobs={};self.request=nil;self.switching=false;self.looking=nil;self.previous=nil;self.automaticSlot=nil
     end
     return feature
+end
+    end)()
+    factories.BedTunnel = (function()
+-- Fastest way to dig to the nearest enemy bed with the tools in the hotbar.
+return function(ctx)
+    local bridge=ctx.bridge
+    local tunnel={boxes={},path={},cells={}}
+    local CELL,RANGE=3,45
+    local COOLDOWN,BASE_DAMAGE=0.3,2          -- block-break-util and calculateBlockDamage defaults
+    local WALK,TURN,SWITCH=1/20,0.15,0.4      -- seconds per stud, per bend, and to replace a shown tunnel
+    local R,LOW,HIGH=6,-1,6
+    local SLICE,RECHECK=.00025,1.5             -- seconds of reading per step, seconds between idle rescans
+    local SIDE,LEVELS=R*2+1,HIGH-LOW+1
+    local STRIDE_X=SIDE*LEVELS
+    local TOTAL=SIDE*STRIDE_X
+    local CENTER=R*STRIDE_X-LOW*SIDE+R+1
+    local AIR,BED,WALL=0,-1,-2
+    local moves={STRIDE_X,-STRIDE_X,SIDE,-SIDE,1,-1}
+    local function coords(index)
+        index-=1
+        local x=index//STRIDE_X
+        local rest=index-x*STRIDE_X
+        local y=rest//SIDE
+        return x-R,y+LOW,rest-y*SIDE-R
+    end
+    -- Neighbour lists and the outer faces of the box never change; build them once.
+    local around,edge
+    local function prepare()
+        if around then return end
+        around,edge=table.create(TOTAL*6,0),{}
+        for index=1,TOTAL do
+            local x,y,z=coords(index)
+            local at=(index-1)*6
+            if x<R then around[at+1]=index+moves[1] end
+            if x>-R then around[at+2]=index+moves[2] end
+            if y<HIGH then around[at+3]=index+moves[3] end
+            if y>LOW then around[at+4]=index+moves[4] end
+            if z<R then around[at+5]=index+moves[5] end
+            if z>-R then around[at+6]=index+moves[6] end
+            if x==R or x==-R or z==R or z==-R or y==HIGH then edge[#edge+1]=index end
+        end
+    end
+    local function world(origin,index)
+        local x,y,z=coords(index)
+        return Vector3.new((origin.X+x)*CELL,(origin.Y+y)*CELL,(origin.Z+z)*CELL)
+    end
+    function tunnel:Tools()
+        local state=bridge:ToolState()
+        local tools={}
+        local function add(item)
+            local meta=type(item)=="table" and bridge:ItemMetadata(item.itemType)
+            if meta and type(meta.breakBlock)=="table" then
+                local cooldown=tonumber(meta.breakBlockCooldown)
+                table.insert(tools,{damage=meta.breakBlock,cooldown=cooldown and cooldown>0 and cooldown or COOLDOWN})
+            end
+        end
+        if state then
+            for index,entry in pairs(type(state.hotbar)=="table" and state.hotbar or {}) do
+                if type(index)=="number" and index>=1 and index<=9 and type(entry)=="table" then add(entry.item) end
+            end
+            add(state.hand)
+        end
+        return tools
+    end
+    function tunnel:Protected(block)
+        return block:GetAttribute("NoBreak")==true
+            or block:GetAttribute("Team"..tostring(ctx.player:GetAttribute("Team") or 0).."NoBreak")==true
+            or block:GetAttribute("Player"..tostring(ctx.player.UserId).."NoBreak")==true
+    end
+    -- Seconds of hitting with the best tool; the game counts whole hits.
+    function tunnel:Cost(block,position,tools)
+        if self:Protected(block) then return WALL end
+        local meta=bridge:ItemMetadata(block.Name)
+        local info=meta and meta.block or {}
+        local health=bridge:BlockHealth(position,block) or tonumber(info.health)
+        if not health then return WALL end
+        local best
+        for _,tool in ipairs(tools) do
+            local damage=tonumber(tool.damage[info.breakType or "wood"]) or BASE_DAMAGE
+            if damage>0 then
+                local seconds=math.max(1,math.ceil(health/damage))*tool.cooldown
+                if not best or seconds<best then best=seconds end
+            end
+        end
+        return best or WALL
+    end
+    function tunnel:Target()
+        local root=bridge:Alive(ctx.player) and bridge:Part(ctx.player.Character)
+        if not root then return end
+        local team=ctx.player:GetAttribute("Team")
+        local best,distance=nil,RANGE
+        for _,bed in ipairs(ctx.CollectionService:GetTagged("bed")) do
+            local position=bed.Parent and bridge:Position(bed)
+            local away=position and (position-root.Position).Magnitude
+            local owner=bed:GetAttribute("TeamId")
+            if away and away<distance and not self:Protected(bed) and (team==nil or owner==nil or tostring(owner)~=tostring(team)) then
+                best,distance=bed,away
+            end
+        end
+        return best,root
+    end
+    -- Air connected to the outside of the box: places the player can dig from.
+    function tunnel:Outside(cells)
+        prepare()
+        local open,queue={},{}
+        for _,index in ipairs(edge) do
+            if cells[index]==AIR then open[index]=true;queue[#queue+1]=index end
+        end
+        local head=1
+        while queue[head] do
+            local at=(queue[head]-1)*6
+            for slot=at+1,at+6 do
+                local near=around[slot]
+                if near~=0 and cells[near]==AIR and not open[near] then open[near]=true;queue[#queue+1]=near end
+            end
+            head+=1
+        end
+        return open
+    end
+    -- Dijkstra from the bed outwards. A digging state is a cell plus the direction it was entered from.
+    function tunnel:Solve(cells,open,origin,from,shown)
+        prepare()
+        local heap,best={},{}
+        local function push(cost,index,move,parent,goal)
+            local at=#heap+1
+            local node={cost=cost,index=index,move=move,parent=parent,goal=goal}
+            while at>1 do
+                local up=at//2
+                if heap[up].cost<=cost then break end
+                heap[at]=heap[up];at=up
+            end
+            heap[at]=node
+        end
+        local function pop()
+            local top,last=heap[1],table.remove(heap)
+            local size=#heap
+            if size>0 then
+                local at=1
+                while true do
+                    local child=at*2
+                    if child>size then break end
+                    if child<size and heap[child+1].cost<heap[child].cost then child+=1 end
+                    if heap[child].cost>=last.cost then break end
+                    heap[at]=heap[child];at=child
+                end
+                heap[at]=last
+            end
+            return top
+        end
+        for index=1,TOTAL do
+            if cells[index]==BED then
+                for move=1,6 do
+                    if open[around[(index-1)*6+move]] then return {} end
+                end
+                push(0,index,0)
+            end
+        end
+        while #heap>0 do
+            local node=pop()
+            if node.goal then
+                local path={}
+                local step=node.parent
+                while step do
+                    if cells[step.index]>0 then table.insert(path,step.index) end
+                    step=step.parent
+                end
+                return path,node.cost
+            end
+            for move=1,6 do
+                local near=around[(node.index-1)*6+move]
+                local value=cells[near]
+                if value and value>=0 then
+                    local cost=node.cost+(node.move~=0 and node.move~=move and TURN or 0)
+                    if open[near] then
+                        cost+=(world(origin,node.index)-from).Magnitude*WALK+(shown and shown~=node.index and SWITCH or 0)
+                        push(cost,near,move,node,true)
+                    else
+                        cost+=value
+                        local key=near*8+move
+                        if not best[key] or cost<best[key] then best[key]=cost;push(cost,near,move,node) end
+                    end
+                end
+            end
+        end
+    end
+    function tunnel:Clear()
+        for _,box in ipairs(self.boxes) do box.Visible=false end
+        self.scan=nil;self.bed=nil;self.entry=nil;self.open=nil;self.solved=nil;self.dirty=true;table.clear(self.path)
+    end
+    function tunnel:Draw(path,origin)
+        if not self.folder then
+            self.folder=self.scope:Own(Instance.new("Folder",ctx.gui));self.folder.Name="Abaddon_BedTunnel"
+        end
+        local color=ctx.style().accent
+        for order,index in ipairs(path) do
+            local box=self.boxes[order]
+            if not box then
+                box=Instance.new("BoxHandleAdornment",self.folder);box.Name="TunnelBlock"
+                box.Adornee=ctx.workspace.Terrain;box.AlwaysOnTop=true;box.ZIndex=3
+                box.Size=Vector3.new(CELL+.06,CELL+.06,CELL+.06)
+                box.Transparency=order==1 and .3 or .6
+                self.boxes[order]=box
+            end
+            if self.path[order]~=index or self.drawn~=origin then box.CFrame=CFrame.new(world(origin,index)) end
+            if box.Color3~=color then box.Color3=color end
+            if not box.Visible then box.Visible=true end
+        end
+        for order=#path+1,#self.boxes do self.boxes[order].Visible=false end
+        self.path=path;self.drawn=origin
+    end
+    function tunnel:Begin(now)
+        local bed,root=self:Target()
+        local tools=bed and self:Tools()
+        if not bed or #tools==0 then self:Clear();return end
+        local signature={}
+        for _,tool in ipairs(tools) do
+            local kinds={}
+            for kind,damage in pairs(tool.damage) do kinds[#kinds+1]=tostring(kind)..tostring(damage) end
+            table.sort(kinds);signature[#signature+1]=table.concat(kinds,",").."@"..tool.cooldown
+        end
+        table.sort(signature)
+        local tooling=table.concat(signature,"|")
+        if self.tooling~=tooling then self.tooling=tooling;self.dirty=true end
+        if bed==self.bed and not self.dirty and now<self.nextRead then
+            -- Nothing to read again; another entrance may be closer after a walk.
+            if self.open and (root.Position-self.solved).Magnitude>=CELL then self:Finish(root) end
+            return
+        end
+        if self.bed~=bed then self:Clear();self.bed=bed end
+        local part=bridge:Part(bed)
+        local position=part.Position
+        local origin=self.origin
+        local x,y,z=math.round(position.X/CELL),math.round(position.Y/CELL),math.round(position.Z/CELL)
+        if not origin or origin.X~=x or origin.Y~=y or origin.Z~=z then origin=Vector3.new(x,y,z);self.origin=origin;self.entry=nil end
+        local index,store
+        if bridge:HasBlockStore() then
+            store=bridge:BlockStore()
+            if self.indexed then self.indexed=nil;bridge:ReleaseBlocks(self) end
+        else
+            if not bridge.scanned then return end
+            index=bridge:BlockIndex(.0008,self);self.indexed=true
+        end
+        local foot=part.CFrame*Vector3.new(0,0,CELL)
+        self.dirty=nil;self.nextRead=now+RECHECK
+        self.scan={bed=bed,root=root,tools=tools,origin=origin,index=index,store=store,cursor=1,changed=not self.open,
+            foot=(math.round(foot.X/CELL)-x+R)*STRIDE_X+(math.round(foot.Y/CELL)-y-LOW)*SIDE+math.round(foot.Z/CELL)-z+R+1}
+    end
+    function tunnel:Finish(root)
+        local path=self:Solve(self.cells,self.open,self.origin,root.Position,self.entry) or {}
+        self.solved=root.Position;self.entry=path[1]
+        self:Draw(path,self.origin)
+    end
+    function tunnel:Step(start)
+        local scan=self.scan
+        if not scan.bed.Parent or not scan.root.Parent then self:Clear();return end
+        local origin,cells=scan.origin,self.cells
+        if scan.cursor>TOTAL then
+            self.scan=nil
+            if scan.changed then
+                self.open=self:Outside(cells)
+                self:Finish(scan.root)
+            end
+            return
+        end
+        local store,index=scan.store,scan.cursor
+        while index<=TOTAL do
+            local block
+            if store then
+                local x,y,z=coords(index)
+                block=store:getBlockAt(Vector3.new(origin.X+x,origin.Y+y,origin.Z+z))
+            else block=bridge:PlacedBlock(world(origin,index),scan.index) end
+            local value=AIR
+            -- The tag index knows only the root cell of a bed.
+            if index==CENTER or index==scan.foot and (scan.index and not block or block and block.Name=="bed") then value=BED
+            elseif typeof(block)=="Instance" and block.Parent then
+                value=block==scan.bed and BED or self:Cost(block,world(origin,index),scan.tools)
+            end
+            if cells[index]~=value then cells[index]=value;scan.changed=true end
+            index+=1
+            if index%16==0 and os.clock()-start>=SLICE then break end
+        end
+        scan.cursor=index
+    end
+    function tunnel:Update()
+        if not self.scope then return end
+        local now=os.clock()
+        if now<(self.nextStep or 0) then return end
+        local start=now
+        self.nextStep=now+0.025
+        if self.scan then self:Step(start)
+        elseif now>=(self.nextScan or 0) then self.nextScan=now+0.25;self:Begin(now)
+        else return end
+        ctx.runtime:Measure("BedTunnel",start)
+    end
+    function tunnel:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.nextScan=0;self.nextStep=0;self.nextRead=0;self.dirty=true
+        local function changed(block)
+            local origin=self.origin
+            if self.dirty or not self.bed or not origin then return end
+            local position=bridge:Position(block)
+            if not position or (position-world(origin,CENTER)).Magnitude<=R*CELL*2 then self.dirty=true end
+        end
+        self.scope:Connect(ctx.CollectionService:GetInstanceAddedSignal("block"),changed)
+        self.scope:Connect(ctx.CollectionService:GetInstanceRemovedSignal("block"),changed)
+        bridge.wantBlocks=true;bridge.nextDiscovery=0;bridge:Discover()
+    end
+    function tunnel:Stop()
+        if not self.scope then return end
+        self:Clear()
+        if self.indexed then self.indexed=nil;bridge:ReleaseBlocks(self) end
+        self.scope:Close();self.scope=nil;self.folder=nil;self.origin=nil;self.drawn=nil
+        table.clear(self.boxes);table.clear(self.cells)
+    end
+    return tunnel
 end
     end)()
     factories.BedPlates = (function()
