@@ -920,6 +920,12 @@ return function(ctx, factories)
     host.controls=ctx.runtime.controls
     host.factories=factories
     host.health=factories.HealthDisplay
+    -- Never guess black for a switched-on button: its fill is usually covered by a dark card.
+    function host:TextChanged(object)
+        local ui=self.ui
+        if ui and ui.nodes[object] then ui.dirty[object]=true
+        else object.TextColor3=Color3.new(1,1,1) end
+    end
     function host:Contrast(color) return factories.ColorContrast(color) end
     function host:SetAnimationsDisabled(disabled)
         ctx.runtime.disableAnimations=disabled==true
@@ -1105,7 +1111,7 @@ return function(ctx, factories)
                     button.Text=feature.OptionText and feature:OptionText(key) or label
                     button.BackgroundColor3=on and ctx.style().accent or Color3.fromRGB(40,40,40)
                     button.BackgroundTransparency=on and 0.3 or 0.6
-                    button.TextColor3=on and Color3.new(0,0,0) or Color3.new(1,1,1)
+                    host:TextChanged(button)
                 end
                 table.insert(self.refreshers,refresh);refresh()
                 self.controls:Choice(button,"check",function() return feature.settings[key] end)
@@ -1227,7 +1233,7 @@ return function(ctx, factories)
             table.insert(self.refreshers,function()
                 local on=feature.settings[feature.enabledKey]
                 button.BackgroundColor3=on and ctx.style().accent or Color3.fromRGB(40,40,40)
-                button.BackgroundTransparency=on and 0.3 or 0.6;button.TextColor3=on and Color3.new(0,0,0) or Color3.new(1,1,1)
+                button.BackgroundTransparency=on and 0.3 or 0.6;host:TextChanged(button)
             end)
         end
     end
@@ -1778,6 +1784,14 @@ return function(ctx: any)
         batch()
         return state.grid
     end
+    -- A loaded engine without a readable store must fall back to the tag index.
+    function bridge:HasBlockStore()
+        if self:Field("GetPlacedBlock") or type(getgenv().getPlacedBlock)=="function" then return true end
+        local controller=self:Field("BlockController")
+        if not controller then return false end
+        local ok,store=pcall(function() return controller:getStore() end)
+        return ok and store~=nil
+    end
     function bridge:PlacedBlock(position,index)
         local getter=self:Field("GetPlacedBlock") or getgenv().getPlacedBlock
         if type(getter)=="function" then local ok,block=pcall(getter,position);if ok then return block end end
@@ -1954,8 +1968,12 @@ return function(ctx: any)
                 return inventories and item(inventories:FindFirstChild(holder.Value))
             end
         end
-        for slot=1,3 do armor[slot]=equipped("ArmorInvItem_"..(slot-1)) end
-        return armor,equipped("HandInvItem") or item(character:FindFirstChildOfClass("Tool"))
+        -- The game leaves the plain references empty for other players and fills the Public ones.
+        for slot=1,3 do
+            local name="ArmorInvItem_"..(slot-1)
+            armor[slot]=equipped(name) or equipped("Public"..name)
+        end
+        return armor,equipped("HandInvItem") or equipped("PublicHandInvItem") or item(character:FindFirstChildOfClass("Tool"))
     end
     function bridge:ReadInventory(player,compact)
         if not self.wantInventory then self.wantInventory=true;self.nextDiscovery=0 end
@@ -4220,7 +4238,7 @@ return function(ctx)
             self.auto:Close();self.auto=nil
         end
         ctx.chickenAim:Sync(self.watch and self.settings or nil)
-        local widget=self.scope~=nil and self.settings.taliyahWidget
+        local widget=self.watch~=nil and self.settings.taliyahWidget
         if ctx.taliyahWidget and widget~=self.widget then self.widget=widget;ctx.taliyahWidget(widget) end
         render()
     end
@@ -4930,7 +4948,7 @@ return function(ctx)
                 if record.dirty or os.clock()>=(record.nextScan or 0) then
                     if not indexPrepared then
                         indexPrepared=true
-                        if not bridge:Field("BlockController") and not bridge:Field("GetPlacedBlock") and type(getgenv().getPlacedBlock)~="function" then
+                        if not bridge:HasBlockStore() then
                             self.blockIndex=self.blockIndex or bridge:BlockIndex(.0008,self)
                             index=self.blockIndex
                         end
@@ -5734,6 +5752,7 @@ return function(ctx)
                 if not self.screen or frame.Parent~=self.screen or self.screen.Parent~=self.gui then return end
                 local t=os.clock()
                 self.nextScan=t+0.65
+                if self.settings.tabGear and self:GearMissing() then self:TrackGear();self:GearRows(frame) end
                 self:Scan(frame,bridge:MatchGame(),true)
                 ctx.runtime:Measure("TabTeams",t)
             end)
@@ -5883,7 +5902,9 @@ return function(ctx)
         end
         for _,player in ipairs(ctx.Players:GetPlayers()) do
             local id=bridge:Team(player)
-            if id and player.Team and teamKey(player.Team.Name)~=teamKey(id) then aliases[teamKey(id)]=teamKey(player.Team.Name) end
+            local name=player.Team and teamKey(player.Team.Name)
+            -- Eliminated players keep their team id but sit in Spectators; they must not rename the team.
+            if id and name and name~="spectators" and not aliases[teamKey(id)] then aliases[teamKey(id)]=name end
         end
         local function keyOf(object)
             local part=bridge:Part(object)
@@ -5932,9 +5953,12 @@ return function(ctx)
     end
     function tab:ReadGear(record,player)
         local armor,hand=bridge:ReplicatedEquipment(record.character)
-        local inventory=player and bridge:Inventory(player,true)
+        -- Public references are complete, so the slower inventory read is only a fallback.
+        local public=record.character:FindFirstChild("PublicArmorInvItem_1")
+        local inventory=player and not public and bridge:Inventory(player,true)
         local other=inventory and inventory.armor or {}
         record.armor=armor[2] or other[2] or armor[1] or other[1] or armor[3] or other[3]
+            or (not player and record.armor or nil)
         hand=hand or (inventory and bridge:DisplayItem(inventory.hand))
         if not hand or not record.armor then
             for _,child in ipairs(record.character:GetChildren()) do
@@ -5952,6 +5976,14 @@ return function(ctx)
             if slot then record[slot]=hand end
         end
     end
+    -- First open after joining or a respawn: do not leave the columns empty until the next scan.
+    function tab:GearMissing()
+        for _,player in ipairs(ctx.Players:GetPlayers()) do
+            local record=self.gear[player]
+            if player.Character and (not record or record.character~=player.Character) then return true end
+        end
+        return false
+    end
     function tab:TrackGear()
         local seen={}
         for _,player in ipairs(ctx.Players:GetPlayers()) do
@@ -5968,7 +6000,7 @@ return function(ctx)
                 record={character=character}
                 self.gear[player]=record
             end
-            local holder=character:FindFirstChild("HandInvItem")
+            local holder=character:FindFirstChild("PublicHandInvItem") or character:FindFirstChild("HandInvItem")
             if record.holder~=holder then
                 if record.handScope then record.handScope:Close();record.handScope=nil end
                 record.holder=holder
@@ -6228,7 +6260,7 @@ return function(ctx)
             if self.settings.tabBeds then
                 local bed=beds[key]
                 if bed then
-                    if not bridge:Field("BlockController") and not bridge:Field("GetPlacedBlock") and not getgenv().getPlacedBlock then
+                    if not bridge:HasBlockStore() then
                         index=index or self:DefenseIndex()
                     end
                     items=host.features.BedPlates:Scan(bed,index)
@@ -6349,7 +6381,7 @@ return function(ctx)
         if mountOnly then
             if not self.nextScan then
                 self:GearRows(frame)
-                if not s.tabBeds and not s.tabChests and not self.events.settings.tabEvents then
+                if not s.tabBeds and not s.tabChests and not (s.tabGear and self:GearMissing()) and not self.events.settings.tabEvents then
                     self.nextScan=os.clock()+0.65
                 end
             end
@@ -10736,9 +10768,16 @@ return function(ctx)
         self.scope:Own({Destroy=function() for _,scope in pairs(screens) do scope:Close() end end})
         for _,obj in ipairs(self.gui:GetChildren()) do attach(obj) end
     end
+    -- The switch only arms the feature. Listeners exist while the local kit is Fisherman.
     function f:Start()
-        if self.scope then return end
+        if self.unwatch then return end
         if ctx.runtime.syncFisher then ctx.runtime.syncFisher(true) end
+        self.unwatch=ctx.kits:OnChanged(self,function()
+            if ctx.kits.ownKits.fisherman then self:Run();self:UpdatePonds(os.clock()) else self:Halt() end
+        end)
+    end
+    function f:Run()
+        if self.scope then return end
         self.scope=ctx.host:Scope()
         self.held=false;self.warned=false;self.state="IDLE"
         self.nextLoot=0;self.nextProbe=0;self.nextEvents=0;self.nextGroups=0;self.nextPond=0;self.readyAt=0;self.recoverAt=0
@@ -10747,7 +10786,6 @@ return function(ctx)
         self:WatchGui()
         self:Reset()
         aim:Subscribe("fish",self)
-        self.unwatch=ctx.kits:OnChanged(self,function() self:UpdatePonds(os.clock()) end)
         self:BindEvents()
         local function bobber(obj)
             if obj and obj.Name==bobberName then self.bobbers[obj]=true;self:CheckBobbers(os.clock()) end
@@ -10764,18 +10802,22 @@ return function(ctx)
             self.recovery=nil;self.clickAt=nil;self.launch=nil;self.own=nil;table.clear(self.bobbers)
         end)
     end
-    function f:Stop()
+    function f:Halt()
         if not self.scope then return end
         aim:Subscribe("fish",nil)
         self:Reset();self:RestoreSlot()
         if self.events then self.events:Close();self.events=nil end
         self.scope:Close();self.scope=nil
-        self.unwatch();self.unwatch=nil;self:ClearPonds()
+        self:ClearPonds()
         self:ResetTargets();self.badPoints=nil;self.params=nil;self.rows=nil;self.launch=nil
         self.own=nil;self.projectile=nil;self.projectileId=nil;self.spawnAt=nil;self.clickAt=nil;self.signals=nil
         self.FishGroupSpawn=nil;self.FishGroupDespawn=nil
         self.gui=nil;self.games=nil;self.bobbers=nil;self.game=nil;self.marker=nil;self.zone=nil;self.bound=nil
         self.state="IDLE";self.hadFishFound=false
+    end
+    function f:Stop()
+        if self.unwatch then self.unwatch();self.unwatch=nil end
+        self:Halt()
         if ctx.runtime.syncFisher then ctx.runtime.syncFisher(false) end
     end
     f.Dispose=f.Stop
@@ -11330,6 +11372,12 @@ local runtime = (function()
             self.connections[ownerConn] = true
         end
         return c
+    end
+
+    -- Buttons are painted over a translucent card, so only UIContrast knows the readable colour.
+    function self:TextChanged(object)
+        if self.featureHost then self.featureHost:TextChanged(object)
+        else object.TextColor3 = Color3.new(1, 1, 1) end
     end
 
     function self:Schedule(kind, delaySeconds, callback, ...)
@@ -12516,7 +12564,7 @@ local function toggleTaliyah(state)
     elseif not runtime.stopTaliyah and runtime.kits then
         runtime.stopTaliyah=runtime.kits:OnChanged("Taliyah",function(kits)
             if not runtime.widgetEditing then
-                local needed=kits.allKits.taliyah==true
+                local needed=kits.ownKits.taliyah==true
                 if needed~=(taliyahConnection~=nil) then showTaliyah(needed) end
             end
         end)
@@ -12570,11 +12618,11 @@ local function updateAllVisuals()
         if isActive then
             btn.BackgroundColor3 = currentThemeColor
             btn.BackgroundTransparency = 0.3 
-            btn.TextColor3 = Color3.new(0,0,0)
+            runtime:TextChanged(btn)
         else
             btn.BackgroundColor3 = Color3.fromRGB(40,40,40)
             btn.BackgroundTransparency = 0.6 
-            btn.TextColor3 = Color3.new(1,1,1)
+            runtime:TextChanged(btn)
         end
     end
 
@@ -13772,11 +13820,11 @@ local function createAutokitWindow()
         Instance.new("UICorner",main).CornerRadius=UDim.new(0,12)
         
         activeButtonStates[main] = isFisherEnabled
-        buttonSyncFns["fisher"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; main.TextColor3=st and Color3.new(0,0,0) or Color3.new(1,1,1) end
+        buttonSyncFns["fisher"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; runtime:TextChanged(main) end
         local function updMain()
             main.BackgroundColor3 = isFisherEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             main.BackgroundTransparency = isFisherEnabled and 0.3 or 0.6
-            main.TextColor3 = isFisherEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(main)
         end
         updMain()
         
@@ -13807,7 +13855,7 @@ local function createAutokitWindow()
         vdBtn.Text = "Auto Void Drop"
         vdBtn.BackgroundColor3 = isVoidDropEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
         vdBtn.BackgroundTransparency = isVoidDropEnabled and 0.3 or 0.6
-        vdBtn.TextColor3 = isVoidDropEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+        runtime:TextChanged(vdBtn)
         activeButtonStates[vdBtn] = isVoidDropEnabled
     end
     updVdBtn()
@@ -14538,7 +14586,7 @@ local function createVisualWindow()
         local function update()
             b.BackgroundColor3 = on and currentThemeColor or Color3.fromRGB(40,40,40)
             b.BackgroundTransparency = on and 0.3 or 0.6
-            b.TextColor3 = on and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(b)
         end
         update()
 
@@ -14577,11 +14625,11 @@ local function createVisualWindow()
         main.BackgroundTransparency = 0.6; main.BackgroundColor3 = Color3.fromRGB(40,40,40); main.TextColor3 = Color3.new(1,1,1)
         Instance.new("UICorner",main).CornerRadius = UDim.new(0,12)
         activeButtonStates[main] = false
-        buttonSyncFns["abaddonHud"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; main.TextColor3=st and Color3.new(0,0,0) or Color3.new(1,1,1) end
+        buttonSyncFns["abaddonHud"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; runtime:TextChanged(main) end
         local function updMaster()
             main.BackgroundColor3 = isAbaddonHudEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             main.BackgroundTransparency = isAbaddonHudEnabled and 0.3 or 0.6
-            main.TextColor3 = isAbaddonHudEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(main)
         end
 
         local arr = Instance.new("TextButton", top)
@@ -14611,7 +14659,7 @@ local function createVisualWindow()
             local function upd()
                 b.BackgroundColor3 = subOn[text] and currentThemeColor or Color3.fromRGB(35,35,35)
                 b.BackgroundTransparency = subOn[text] and 0.3 or 0.6
-                b.TextColor3 = subOn[text] and Color3.new(0,0,0) or Color3.new(1,1,1)
+                runtime:TextChanged(b)
             end
             -- Register sync function for config load
             local syncKey = ({["Main HUD"]="mainHud",["Staff Statistics"]="staffStats"})[text]
@@ -14659,11 +14707,11 @@ local function createVisualWindow()
         Instance.new("UICorner",main).CornerRadius=UDim.new(0,12)
         
         activeButtonStates[main] = isPlayerEspEnabled
-        buttonSyncFns["espEnabled"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; main.TextColor3=st and Color3.new(0,0,0) or Color3.new(1,1,1) end
+        buttonSyncFns["espEnabled"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; runtime:TextChanged(main) end
         local function updMain()
             main.BackgroundColor3 = isPlayerEspEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             main.BackgroundTransparency = isPlayerEspEnabled and 0.3 or 0.6
-            main.TextColor3 = isPlayerEspEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(main)
         end
         updMain()
         
@@ -14693,11 +14741,11 @@ local function createVisualWindow()
                 if currentEspMode == modeKey then
                     b.BackgroundColor3 = currentThemeColor
                     b.BackgroundTransparency = 0.3
-                    b.TextColor3 = Color3.new(0,0,0)
+                    runtime:TextChanged(b)
                 else
                     b.BackgroundColor3 = Color3.fromRGB(35,35,35)
                     b.BackgroundTransparency = 0.6
-                    b.TextColor3 = Color3.new(1,1,1)
+                    runtime:TextChanged(b)
                 end
             end
             
@@ -14732,7 +14780,7 @@ local function createVisualWindow()
         local function updateHpBtn()
             hpBtn.BackgroundColor3 = isEspHpEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             hpBtn.BackgroundTransparency = isEspHpEnabled and 0.3 or 0.6
-            hpBtn.TextColor3 = isEspHpEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(hpBtn)
             activeButtonStates[hpBtn] = isEspHpEnabled
         end
         activeButtonStates[hpBtn] = isEspHpEnabled
@@ -14801,12 +14849,12 @@ local function createVisualWindow()
             activeButtonStates[b] = st
             b.BackgroundColor3 = st and currentThemeColor or Color3.fromRGB(40,40,40)
             b.BackgroundTransparency = st and 0.3 or 0.6
-            b.TextColor3 = st and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(b)
         end
         local function upd()
             b.BackgroundColor3 = isTargetEspEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             b.BackgroundTransparency = isTargetEspEnabled and 0.3 or 0.6
-            b.TextColor3 = isTargetEspEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(b)
         end
         upd()
         runtime:Connect(b.MouseButton1Click, function()
@@ -14827,11 +14875,11 @@ local function createVisualWindow()
         Instance.new("UICorner",main).CornerRadius=UDim.new(0,12)
         
         activeButtonStates[main] = isBedAlarmEnabled
-        buttonSyncFns["bedAlarm"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; main.TextColor3=st and Color3.new(0,0,0) or Color3.new(1,1,1) end
+        buttonSyncFns["bedAlarm"] = function(st) activeButtonStates[main]=st; main.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); main.BackgroundTransparency=st and 0.3 or 0.6; runtime:TextChanged(main) end
         local function updMain()
             main.BackgroundColor3 = isBedAlarmEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             main.BackgroundTransparency = isBedAlarmEnabled and 0.3 or 0.6
-            main.TextColor3 = isBedAlarmEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(main)
         end
         updMain()
         
@@ -14944,7 +14992,7 @@ local function createVisualWindow()
             mainBtn.Text="Hit Chams"
             mainBtn.BackgroundColor3=isHitChamsEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             mainBtn.BackgroundTransparency=isHitChamsEnabled and 0.3 or 0.6
-            mainBtn.TextColor3=isHitChamsEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(mainBtn)
             activeButtonStates[mainBtn]=isHitChamsEnabled
         end
         updHCBtn()
@@ -15092,12 +15140,12 @@ local function createVisualWindow()
         toggleBtn.BackgroundTransparency = 0.6
         Instance.new("UICorner",toggleBtn).CornerRadius=UDim.new(0,12)
         activeButtonStates[toggleBtn] = false
-        buttonSyncFns["hitSound"] = function(st) activeButtonStates[toggleBtn]=st; toggleBtn.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); toggleBtn.BackgroundTransparency=st and 0.3 or 0.6; toggleBtn.TextColor3=st and Color3.new(0,0,0) or Color3.new(1,1,1) end
+        buttonSyncFns["hitSound"] = function(st) activeButtonStates[toggleBtn]=st; toggleBtn.BackgroundColor3=st and currentThemeColor or Color3.fromRGB(40,40,40); toggleBtn.BackgroundTransparency=st and 0.3 or 0.6; runtime:TextChanged(toggleBtn) end
         
         local function updTog()
             toggleBtn.BackgroundColor3 = isHitSoundEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             toggleBtn.BackgroundTransparency = isHitSoundEnabled and 0.3 or 0.6
-            toggleBtn.TextColor3 = isHitSoundEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(toggleBtn)
         end
         updTog()
         
@@ -15158,7 +15206,7 @@ local function createVisualWindow()
             isPrimeModeEnabled = st
             mainBtn.BackgroundColor3 = st and currentThemeColor or Color3.fromRGB(40, 40, 40)
             mainBtn.BackgroundTransparency = st and 0.3 or 0.6
-            mainBtn.TextColor3 = st and Color3.new(0, 0, 0) or Color3.new(1, 1, 1)
+            runtime:TextChanged(mainBtn)
             activeButtonStates[mainBtn] = st
         end
         runtime:Connect(mainBtn.MouseButton1Click, function()
@@ -15166,7 +15214,7 @@ local function createVisualWindow()
             local st = isPrimeModeEnabled
             mainBtn.BackgroundColor3 = st and currentThemeColor or Color3.fromRGB(40, 40, 40)
             mainBtn.BackgroundTransparency = st and 0.3 or 0.6
-            mainBtn.TextColor3 = st and Color3.new(0, 0, 0) or Color3.new(1, 1, 1)
+            runtime:TextChanged(mainBtn)
             activeButtonStates[mainBtn] = st
         end)
 
@@ -15209,7 +15257,7 @@ local function createVisualWindow()
             echoBtn.Text = "Echo"
             echoBtn.BackgroundColor3 = primeModeEcho and currentThemeColor or Color3.fromRGB(40, 40, 40)
             echoBtn.BackgroundTransparency = primeModeEcho and 0.3 or 0.6
-            echoBtn.TextColor3 = primeModeEcho and Color3.new(0, 0, 0) or Color3.new(1, 1, 1)
+            runtime:TextChanged(echoBtn)
         end
         updEchoBtn()
         sliderSyncFns["primeModeEcho"] = function(v)
@@ -15236,7 +15284,7 @@ local function createVisualWindow()
             fovToggleBtn.Text = "FOV Change"
             fovToggleBtn.BackgroundColor3 = primeModeChangeFov and currentThemeColor or Color3.fromRGB(40,40,40)
             fovToggleBtn.BackgroundTransparency = primeModeChangeFov and 0.3 or 0.6
-            fovToggleBtn.TextColor3 = primeModeChangeFov and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(fovToggleBtn)
         end
         updFovBtn()
         sliderSyncFns["primeModeChangeFov"] = function(v)
@@ -15364,7 +15412,7 @@ local function createVisualWindow()
         buttonSyncFns["worldColor"] = function(st)
             mainBtn.BackgroundColor3 = st and currentThemeColor or Color3.fromRGB(40, 40, 40)
             mainBtn.BackgroundTransparency = st and 0.3 or 0.6
-            mainBtn.TextColor3 = st and Color3.new(0, 0, 0) or Color3.new(1, 1, 1)
+            runtime:TextChanged(mainBtn)
             activeButtonStates[mainBtn] = st
         end
         runtime:Connect(mainBtn.MouseButton1Click, function()
@@ -15532,7 +15580,7 @@ local function createVisualWindow()
         local function _updMain()
             _main.BackgroundColor3 = isStrategicEspEnabled and currentThemeColor or Color3.fromRGB(40,40,40)
             _main.BackgroundTransparency = isStrategicEspEnabled and 0.3 or 0.6
-            _main.TextColor3 = isStrategicEspEnabled and Color3.new(0,0,0) or Color3.new(1,1,1)
+            runtime:TextChanged(_main)
             activeButtonStates[_main] = isStrategicEspEnabled
         end
         buttonSyncFns["strategicEsp"] = function(st)
@@ -15581,7 +15629,7 @@ local function createVisualWindow()
                 activeButtonStates[_b] = on
                 _b.BackgroundColor3 = on and currentThemeColor or Color3.fromRGB(40,40,40)
                 _b.BackgroundTransparency = on and 0.3 or 0.6
-                _b.TextColor3 = on and Color3.new(0,0,0) or Color3.new(1,1,1)
+                runtime:TextChanged(_b)
             end
             _upd()
             sliderSyncFns["strategic_"..key] = function(v)
@@ -16807,7 +16855,7 @@ do
                 if session.staff and not isStaffStatsEnabled then staffStatsGui:Destroy();staffStatsGui=nil
                 else updateStaffStatsList() end
             end
-            if isTaliyahEnabled and runtime.kits and runtime.kits.allKits.taliyah then
+            if isTaliyahEnabled and runtime.kits and runtime.kits.ownKits.taliyah then
                 if session.taliyah then showTaliyah(false) end
                 showTaliyah(true)
                 if taliyahGui then taliyahGui.Visible=true;taliyahRefreshRows() end
