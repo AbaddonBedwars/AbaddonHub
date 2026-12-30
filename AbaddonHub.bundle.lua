@@ -2054,7 +2054,8 @@ return function(ctx: any)
         local match=ok and type(state)=="table" and state.Game
         return type(match)=="table" and match.matchState==1 and not match.customMatch
     end
-    -- The game lists its open windows in the store: BedwarsItemShopApp, the team upgrade shop and others.
+    -- Exact ids only: popups such as TierUpgradeNotificationPopup are listed here during fights too.
+    local shopApps={BedwarsItemShopApp=true,TeamUpgradeApp=true}
     function bridge:ShopOpen()
         local store=self:Field("Store")
         if type(store)~="table" or type(store.getState)~="function" then return false end
@@ -2063,7 +2064,7 @@ return function(ctx: any)
         local apps=type(info)=="table" and info.openApps
         if type(apps)~="table" then return false end
         for _,id in pairs(apps) do
-            if type(id)=="string" and (id:find("Shop",1,true) or id:find("Upgrade",1,true)) then return true end
+            if shopApps[id] then return true end
         end
         return false
     end
