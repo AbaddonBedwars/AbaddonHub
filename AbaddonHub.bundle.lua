@@ -1056,7 +1056,7 @@ function display.Rail(color)
     if color.R*0.3+color.G*0.59+color.B*0.11<0.2 then return Color3.fromRGB(205,212,219) end
     return Color3.fromRGB(27,28,31)
 end
--- Horizontal HUD bars: smooth rounded rail with a hairline edge and a soft sheen, no divisions.
+-- Every HP bar, HUD and world: smooth rounded rail with a hairline edge and a soft sheen, no divisions.
 local function styleRail(bar,fill,overlay)
     for _,surface in ipairs({bar,fill,overlay}) do
         surface.BorderSizePixel=0
@@ -1070,68 +1070,33 @@ local function styleRail(bar,fill,overlay)
         sheen.Color=ColorSequence.new(Color3.new(1,1,1),Color3.fromRGB(196,203,211))
     end
 end
--- World ESP keeps a divided vertical scale: it has to be read at a distance.
-local function styleTrack(bar,fill,overlay)
-    for _,surface in ipairs({bar,fill,overlay}) do
-        surface.BorderSizePixel=0
-        local corner=surface:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",surface)
-        corner.CornerRadius=UDim.new(0,2)
-    end
-    local rim=Instance.new("UIStroke",bar)
-    rim.Name="TrackRim";rim.Color=Color3.fromRGB(10,14,24)
-    rim.Thickness=1;rim.Transparency=0.22
-    local scale=Instance.new("Frame")
-    scale.Name="HealthScale";scale.BackgroundTransparency=1;scale.Size=UDim2.new(1,0,1,0);scale.ZIndex=3
-    local function line(parent,name,position,color,alpha)
-        local f=Instance.new("Frame");f.Name="HPTrim";f.BorderSizePixel=0
-        f.Size=UDim2.new(1,0,0,1);f.Position=position;f.BackgroundColor3=color;f.BackgroundTransparency=alpha;f.ZIndex=3
-        f.Parent=parent
-        return f
-    end
-    scale.Parent=bar
-    for i=1,3 do
-        line(scale,"Tick",UDim2.new(0,0,i/4,0),Color3.fromRGB(12,16,26),i==2 and 0.2 or 0.5).AnchorPoint=Vector2.new(0,0.5)
-    end
-    line(overlay,"ShieldEdge",UDim2.new(0,0,1,-1),Color3.fromRGB(30,89,149),0.1)
-end
-local verticalState=setmetatable({},{__mode="k"})
-function display.Bar(bar,character,humanoid,color,vertical,ratio)
+local drawn=setmetatable({},{__mode="k"})
+function display.Bar(bar,character,humanoid,color,ratio)
     local health,maximum,shield=display.Read(character,humanoid)
-    if vertical then
-        local last=verticalState[bar]
-        if last and last.health==health and last.maximum==maximum and last.shield==shield
-            and last.color==color and last.ratio==ratio then return end
-        last=last or {}
-        last.health,last.maximum,last.shield,last.color,last.ratio=health,maximum,shield,color,ratio
-        verticalState[bar]=last
-    end
+    local last=drawn[bar]
+    if last and last.health==health and last.maximum==maximum and last.shield==shield
+        and last.color==color and last.ratio==ratio then return end
+    last=last or {}
+    last.health,last.maximum,last.shield,last.color,last.ratio=health,maximum,shield,color,ratio
+    drawn[bar]=last
     local fill=bar:FindFirstChild("HPFill")
     -- While protected, the health layer fills the track; the shield recedes from
     -- the opposite edge. Breaking it reveals the actual remaining base health.
     ratio=shield>0 and 1 or (ratio or math.clamp(health/maximum,0,1))
     if fill then
-        fill.Size=vertical and UDim2.new(1,0,ratio,0) or UDim2.new(ratio,0,1,0)
+        fill.Size=UDim2.new(ratio,0,1,0)
         fill.BackgroundColor3=color
     end
     local overlay=bar:FindFirstChild("ShieldFill")
     if not overlay then
         overlay=Instance.new("Frame",bar);overlay.Name="ShieldFill"
-        overlay.BorderSizePixel=0;overlay.BackgroundTransparency=0;overlay.ZIndex=2
-        Instance.new("UICorner",overlay).CornerRadius=UDim.new(1,0)
+        overlay.BackgroundTransparency=0;overlay.ZIndex=2
     end
-    if fill and not bar:FindFirstChild("TrackRim") then
-        (vertical and styleTrack or styleRail)(bar,fill,overlay)
-    end
-    if not vertical then
-        local rail=display.Rail(color)
-        if bar.BackgroundColor3~=rail then bar.BackgroundColor3=rail end
-        bar.BackgroundTransparency=0.15
-    end
+    if fill and not bar:FindFirstChild("TrackRim") then styleRail(bar,fill,overlay) end
+    bar.BackgroundColor3=display.Rail(color);bar.BackgroundTransparency=0.15
     overlay.BackgroundColor3=(color.G>0.74 and color.B>0.74) and Color3.fromRGB(45,101,197) or Color3.fromRGB(152,225,255)
-    overlay.AnchorPoint=vertical and Vector2.new(0,0) or Vector2.new(1,0)
-    overlay.Position=vertical and UDim2.new(0,0,0,0) or UDim2.new(1,0,0,0)
-    local shieldRatio=math.clamp(shield/maximum,0,1)
-    overlay.Size=vertical and UDim2.new(1,0,shieldRatio,0) or UDim2.new(shieldRatio,0,1,0)
+    overlay.AnchorPoint=Vector2.new(1,0);overlay.Position=UDim2.new(1,0,0,0)
+    overlay.Size=UDim2.new(math.clamp(shield/maximum,0,1),0,1,0)
     overlay.Visible=shield>0
     local label=bar:FindFirstChild("HPText")
     if label then label.Text=display.Text(character,humanoid);display.Badge(label,color) end
@@ -3448,7 +3413,7 @@ return function(ctx)
         local humanoid
         if sample then humanoid=sample.humanoid
         elseif character then humanoid=character:FindFirstChildOfClass("Humanoid") end
-        if sample and fill then ctx.host.health.Bar(fill.Parent,character,humanoid,ctx.style().accent,false) end
+        if sample and fill then ctx.host.health.Bar(fill.Parent,character,humanoid,ctx.style().accent) end
         self:ScannerHealth(frame,character,humanoid)
         local style=ctx.style()
         if record.scannerBg~=style.background or record.scannerAccent~=style.accent or record.scannerSlots~=#record.slots then
@@ -5847,7 +5812,7 @@ return function(ctx)
         host.presence:Bind(self.name,player.UserId)
         self.name.Text=player.DisplayName.."  @"..player.Name
         self.health.Text="Health: "..math.floor(health).." / "..math.floor(maximum).."    Shield: "..math.ceil(shield)
-        host.health.Bar(self.bar,char,hum,ctx.style().accent,false)
+        host.health.Bar(self.bar,char,hum,ctx.style().accent)
         local facts={"Team: "..(player.Team and player.Team.Name or bridge:Team(player) or "None"),hum and hum.Health>0 and "Alive" or "Dead / not spawned"}
         for _,key in ipairs({"Kills","FinalKills","BedsBroken","Deaths","MatchKills","MatchBedsBroken"}) do
             local value=player:GetAttribute(key) or char and char:GetAttribute(key)
@@ -9039,7 +9004,7 @@ return function(ctx)
         if row.hpValue==hp and row.maximum==maxHP and row.shield==shield and row.accent==style.accent then return end
         row.hpValue,row.maximum,row.shield,row.accent=hp,maxHP,shield,style.accent
         row.hp.Text=host.health.Compact(character,humanoid)
-        host.health.Bar(row.bar,character,humanoid,style.accent,false)
+        host.health.Bar(row.bar,character,humanoid,style.accent)
     end
 
     function feature:WatchHealth(row,player,character,humanoid)
@@ -12111,7 +12076,7 @@ runtime.playerLeft=function(p)
     if runtime.espInactive then runtime.espInactive[p]=nil end
     if runtime.playerEspHighlights then runtime:ClearPlayerOutlines(p) end
     if not espFolderPlayers or not espFolderPlayers.Parent then return end
-    for _, suffix in ipairs({"_ESP", "_HL", "_BB"}) do
+    for _, suffix in ipairs({"_ESP", "_HL", "_BB", "_HPBB", "_LBL2", "_PT"}) do
         local obj = espFolderPlayers:FindFirstChild(p.Name .. suffix)
         if obj then pcall(function() obj:Destroy() end) end
     end
@@ -13112,55 +13077,40 @@ local function updatePlayerEsp(dt)
                         if oldBox then oldBox:Destroy();boxRef=nil end
                     end
 
-                    -- One billboard contains compact metadata and the mode graphic.
-                    -- Health occupies a vertical strip beside the body graphic.
-                    local bbName = pName .. "_BB"
-                    local bb=cached and cached.bb
-                    if bb and bb.Parent~=espFolderPlayers then bb=nil end
-
-                    if bb and bb:GetAttribute("EspMode")~=currentEspMode then
-                        bb:Destroy();bb=nil
+                    -- Labels stand above the head and the HP bar below the feet. Both hang on
+                    -- world points, so they never slide over the body at close range.
+                    local view=cached
+                    if view and (view.mode~=currentEspMode or view.bb.Parent~=espFolderPlayers or view.hp.Parent~=espFolderPlayers) then
+                        view.bb:Destroy();view.hp:Destroy()
+                        if view.body then view.body:Destroy() end
+                        view=nil
                     end
-
-                    local bbW,bbH,bbStudY=currentEspMode=="Label2" and 64 or 84,80,0.5
-
-                    if not bb then
-                        bb = Instance.new("BillboardGui")
-                        bb.Name = bbName
-                        bb.Adornee = root
-                        bb.AlwaysOnTop = true
-                        bb.Size = UDim2.new(0, bbW, 0, bbH)
-                        bb.StudsOffset = Vector3.new(0, bbStudY, 0)
-                        bb:SetAttribute("EspMode", currentEspMode)
-                        bb.Parent = espFolderPlayers
-
-                        local hpSec=Instance.new("Frame",bb)
-                        hpSec.Name="HpSection";hpSec.Size=UDim2.new(0,4,1,0)
-                        hpSec.Position=UDim2.new(0,0,0,0);hpSec.BackgroundTransparency=1
-                        hpSec.BorderSizePixel=0;hpSec.Visible=isEspHpEnabled
-                        local hpBg=Instance.new("Frame",hpSec);hpBg.Name="BarBG"
-                        hpBg.Size=UDim2.new(1,0,1,0);hpBg.BorderSizePixel=0
-                        hpBg.BackgroundColor3=featureFactories.ColorContrast(teamColor);hpBg.BackgroundTransparency=0
-                        Instance.new("UICorner",hpBg).CornerRadius=UDim.new(0,2)
-                        local hpFill=Instance.new("Frame",hpBg);hpFill.Name="HPFill"
-                        hpFill.AnchorPoint=Vector2.new(0,1);hpFill.Position=UDim2.new(0,0,1,0)
-                        hpFill.Size=UDim2.new(1,0,0,0);hpFill.BorderSizePixel=0
-                        hpFill.BackgroundColor3=teamColor
-                        Instance.new("UICorner",hpFill).CornerRadius=UDim.new(0,2)
-
-                        -- Mode visual beside the HP strip
+                    if not view then
+                        local function board(suffix,width,height,offset,shift)
+                            local gui=Instance.new("BillboardGui")
+                            gui.Name=pName..suffix;gui.Adornee=root;gui.AlwaysOnTop=true
+                            gui.Size=UDim2.new(0,width,0,height)
+                            gui.StudsOffsetWorldSpace=Vector3.new(0,offset,0);gui.SizeOffset=Vector2.new(0,shift)
+                            gui.Parent=espFolderPlayers
+                            return gui
+                        end
+                        view={mode=currentEspMode,bb=board("_BB",84,12,4,0.5),hp=board("_HPBB",68,9,-3.2,-0.5)}
+                        view.bb:SetAttribute("EspMode",currentEspMode)
+                        local bar=Instance.new("Frame",view.hp);bar.Name="BarBG"
+                        bar.Position=UDim2.new(0,1,0,1);bar.Size=UDim2.new(1,-2,1,-2)
+                        local fill=Instance.new("Frame",bar);fill.Name="HPFill"
+                        view.bar=bar
                         if currentEspMode == "Label2" then
-                            local rect = Instance.new("Frame", bb)
+                            view.body=board("_LBL2",56,80,0.5,0)
+                            local rect = Instance.new("Frame", view.body)
                             rect.Name = "Rect"
-                            rect.Size = UDim2.new(1, -8, 0, 80)
-                            rect.Position = UDim2.new(0, 8, 0, 0)
+                            rect.Size = UDim2.new(1, 0, 1, 0)
                             rect.BackgroundTransparency = 1
                             rect.BorderSizePixel = 0
                             local function makeLine(xScale, yScale, wScale, hScale)
                                 local l = Instance.new("Frame", rect)
                                 l.Size = UDim2.new(wScale, 0, hScale, 0)
                                 l.Position = UDim2.new(xScale, 0, yScale, 0)
-                                l.BackgroundColor3 = teamColor
                                 l.BackgroundTransparency = 0
                                 l.BorderSizePixel = 0
                             end
@@ -13168,72 +13118,58 @@ local function updatePlayerEsp(dt)
                             makeLine(0,    0.975, 1,    0.025)
                             makeLine(0,    0,     0.06, 1)
                             makeLine(0.94, 0,     0.06, 1)
-
+                            view.rect=rect
                         elseif currentEspMode == "Point" then
-                            local outer = Instance.new("Frame", bb)
-                            outer.Name = "OuterDiamond"
-                            outer.AnchorPoint = Vector2.new(0.5, 0)
-                            outer.Position = UDim2.new(0.5, 0, 0.5, -6)
-                            outer.Size = UDim2.new(0, 13, 0, 13)
-                            outer.Rotation = 45
-                            outer.BackgroundColor3 = teamColor
-                            outer.BackgroundTransparency = 0.15
-                            outer.BorderSizePixel = 0
-                            Instance.new("UICorner", outer).CornerRadius = UDim.new(0, 5)
-
-                            local inner = Instance.new("Frame", bb)
-                            inner.Name = "InnerDiamond"
-                            inner.AnchorPoint = Vector2.new(0.5, 0)
-                            inner.Position = UDim2.new(0.5, 0, 0.5, -3)
-                            inner.Size = UDim2.new(0, 7, 0, 7)
-                            inner.Rotation = 45
-                            inner.BackgroundColor3 = Color3.new(1, 1, 1)
-                            inner.BackgroundTransparency = math.min(0.5 + 0.2, 1)
-                            inner.BorderSizePixel = 0
-                            Instance.new("UICorner", inner).CornerRadius = UDim.new(0, 3)
+                            view.body=board("_PT",20,20,0.5,0)
+                            local function diamond(name,size,color,transparency,radius)
+                                local shape=Instance.new("Frame",view.body);shape.Name=name
+                                shape.AnchorPoint=Vector2.new(0.5,0.5);shape.Position=UDim2.new(0.5,0,0.5,0)
+                                shape.Size=UDim2.new(0,size,0,size);shape.Rotation=45
+                                shape.BackgroundColor3=color;shape.BackgroundTransparency=transparency
+                                shape.BorderSizePixel=0
+                                Instance.new("UICorner",shape).CornerRadius=UDim.new(0,radius)
+                                return shape
+                            end
+                            view.diamond=diamond("OuterDiamond",13,teamColor,0.15,5)
+                            diamond("InnerDiamond",7,Color3.new(1,1,1),0.7,3)
                         end
-
-                    end
-                    local view=runtime.espViews[targetPlayer]
-                    if not view or view.bb~=bb then
-                        local hp=bb:FindFirstChild("HpSection",true)
-                        view={bb=bb,hp=hp,bar=hp and hp:FindFirstChild("BarBG"),
-                            rect=currentEspMode=="Label2" and bb:FindFirstChild("Rect",true),
-                            diamond=currentEspMode=="Point" and bb:FindFirstChild("OuterDiamond",true)}
                         runtime.espViews[targetPlayer]=view
                     end
                     view.box=boxRef
-                    if bb.Adornee~=root then bb.Adornee=root end
+                    local bb=view.bb
+                    if bb.Adornee~=root then
+                        bb.Adornee=root;view.hp.Adornee=root
+                        if view.body then view.body.Adornee=root end
+                    end
                     if not bb.Enabled then bb.Enabled=true end
-                    if view.hp and view.hp.Visible~=isEspHpEnabled then view.hp.Visible=isEspHpEnabled end
+                    if view.hp.Enabled~=isEspHpEnabled then view.hp.Enabled=isEspHpEnabled end
                     if view.color~=teamColor then
-                        if view.bar then view.bar.BackgroundColor3=featureFactories.ColorContrast(teamColor) end
-                        if currentEspMode=="Label2" then
-                            local rect=view.rect
-                            if rect then
-                                for _,line in rect:GetChildren() do
-                                    if line:IsA("Frame") then line.BackgroundColor3=teamColor end
-                                end
+                        if view.rect then
+                            for _,line in view.rect:GetChildren() do
+                                if line:IsA("Frame") then line.BackgroundColor3=teamColor end
                             end
-                        elseif currentEspMode=="Point" then
-                            local diamond=view.diamond
-                            if diamond then diamond.BackgroundColor3=teamColor end
-                        end
+                        elseif view.diamond then view.diamond.BackgroundColor3=teamColor end
                         view.color=teamColor
                     end
-                    if view.bar and isEspHpEnabled then
-                        featureFactories.HealthDisplay.Bar(view.bar,char,hum,teamColor,true)
+                    if isEspHpEnabled then
+                        featureFactories.HealthDisplay.Bar(view.bar,char,hum,teamColor)
                     end
                     if runtime.featureHost then
-                        runtime.featureHost.info:ESP(targetPlayer,bb,teamColor,bbW,bbH)
+                        -- The last 12 px keep the gear clear of the game's own name tag.
+                        runtime.featureHost.info:ESP(targetPlayer,bb,teamColor,84,12)
                     end
 
             elseif not runtime.espInactive[targetPlayer] then
                 runtime.espInactive[targetPlayer]=true
                 runtime:ClearPlayerOutlines(targetPlayer)
-                local bb=espFolderPlayers:FindFirstChild(targetPlayer.Name.."_BB")
-                if bb then bb.Enabled=false;bb.Adornee=nil end
-                for _,suffix in ipairs({"_ESP","_HL","_LBL","_LBL2","_PT","_HPBB"}) do
+                local view=runtime.espViews[targetPlayer]
+                if view then
+                    -- Kept for the respawn; without an adornee nothing is drawn.
+                    view.bb.Enabled=false;view.bb.Adornee=nil
+                    view.hp.Enabled=false;view.hp.Adornee=nil
+                    if view.body then view.body.Adornee=nil end
+                end
+                for _,suffix in ipairs({"_ESP","_HL","_LBL"}) do
                     local artifact=espFolderPlayers:FindFirstChild(targetPlayer.Name..suffix)
                     if artifact then artifact:Destroy() end
                 end
@@ -13888,7 +13824,7 @@ runtime.updateTargetHUD=function(tick)
 
                 local fillFrame = nodes.fill
                 if fillFrame then
-                    featureFactories.HealthDisplay.Bar(fillFrame.Parent,currentTarget.Parent,hum,currentThemeColor,false,scannerDisplayHp)
+                    featureFactories.HealthDisplay.Bar(fillFrame.Parent,currentTarget.Parent,hum,currentThemeColor,scannerDisplayHp)
                 end
 
                 local hpText = nodes.text
