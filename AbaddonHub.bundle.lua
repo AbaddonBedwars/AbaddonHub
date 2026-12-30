@@ -14653,79 +14653,81 @@ local function createRadar(editOnly)
 
     local half = RADAR_PX / 2
 
-    -- Update loop: 10 fps is smooth enough for radar
-    local lastTick = 0
-    local displayed={}
-    runtime:Connect(Players.PlayerRemoving,function(p)
+    -- 20 updates per second, 10 under load. Between roster refreshes a tick only projects
+    -- cached root parts: no instance searches, no tables, no writes for unchanged pixels.
+    local blips,roster={},{}
+    local nextTick,nextRoster,wasEditing=0,0,nil
+    local pixels=half/RADAR_RANGE
+    local edge=half+4
+    local function forget(p)
         local dot=_radarBlips[p]
         if dot then dot:Destroy();_radarBlips[p]=nil end
-        displayed[p]=nil
-    end,sg)
-    radarConn = runtime:Connect(RunService.Heartbeat, function()
-        if (not isRadarEnabled or not sg.Enabled or not bg.Visible) and not runtime.widgetEditing then return end
-        local now = tick()
-        if now - lastTick < 0.05 then return end
-        lastTick = now
-
-        local myChar = player.Character
-        local myRoot = runtime.widgetEditing and runtime.widgetSamples.origin or myChar and myChar:FindFirstChild("HumanoidRootPart")
-        if not myRoot then
-            for _,dot in pairs(_radarBlips) do dot.Visible=false end
-            return
-        end
-
-        local myPos = myRoot.Position
-        local myCF=myRoot.CFrame
-        local right,forward=myCF.RightVector,myCF.LookVector
-        local pixels=half/RADAR_RANGE
-        local seen,roster = {},{}
-
-        for _, p in pairs(runtime.widgetEditing and runtime.widgetSamples.players or runtime.Roster()) do
-            roster[p]=true
-            if p ~= player and p.Character then
-                local root = p.Character:FindFirstChild("HumanoidRootPart")
-                if root then
-                    local diff = root.Position - myPos
-                    do
-                        local nx = right:Dot(diff)*pixels
-                        local nz = forward:Dot(diff)*pixels
-                        -- dot color = team color, fallback = theme color
-                        local col = p.Team and p.TeamColor.Color or currentThemeColor
-                        local dot = _radarBlips[p]
-                        if not dot or not dot.Parent then
-                            dot = Instance.new("Frame", bg)
-                            dot.Size = UDim2.new(0, 7, 0, 7)
-                            dot.AnchorPoint = Vector2.new(0.5, 0.5)
-                            dot.BorderSizePixel = 0
-                            dot.ZIndex = 4
-                            Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
-                            _radarBlips[p] = dot
-                        end
-                        if dot.BackgroundColor3~=col then dot.BackgroundColor3=col end
-                        -- Smooth lerp to new position
-                        local point=displayed[p] or Vector2.new(0,0)
-                        local x,y=nx-point.X,-nz-point.Y
-                        if x~=0 or y~=0 then
-                            point=Vector2.new(math.abs(x)<=1 and nx or point.X+x*0.18,
-                                math.abs(y)<=1 and -nz or point.Y+y*0.18)
-                        end
-                        displayed[p]=point
-                        local px,py=math.round(point.X),math.round(point.Y)
-                        local pos=dot.Position
-                        if pos.X.Scale~=0.5 or pos.X.Offset~=px or pos.Y.Offset~=py then
-                            dot.Position=UDim2.new(0.5,px,0.5,py)
-                        end
-                        if not dot.Visible then dot.Visible=true end
-                        seen[p] = true
-                    end
-                end
+        blips[p]=nil
+    end
+    runtime:Connect(Players.PlayerRemoving,function(p) forget(p);nextRoster=0 end,sg)
+    local function refresh(editing)
+        roster=editing and runtime.widgetSamples.players or runtime.Roster()
+        for p,blip in pairs(blips) do blip.listed=false end
+        for _,p in ipairs(roster) do
+            if p~=player then
+                local blip=blips[p]
+                if not blip then blip={};blips[p]=blip end
+                blip.listed=true
+                blip.color=p.Team and p.TeamColor.Color or currentThemeColor
+                if blip.dot and blip.dot.BackgroundColor3~=blip.color then blip.dot.BackgroundColor3=blip.color end
             end
         end
-
-        for p, dot in pairs(_radarBlips) do
-            if not roster[p] and not runtime.widgetEditing then dot:Destroy();_radarBlips[p]=nil;displayed[p]=nil
-            elseif not seen[p] then dot.Visible=false end
+        for p,blip in pairs(blips) do if not blip.listed then forget(p) end end
+    end
+    radarConn = runtime:Connect(RunService.Heartbeat, function()
+        local now=os.clock()
+        if now<nextTick then return end
+        local editing=runtime.widgetEditing==true
+        if (not isRadarEnabled or not sg.Enabled or not bg.Visible) and not editing then return end
+        nextTick=now+(runtime.lowFPS and 0.1 or 0.05)
+        if editing~=wasEditing or now>=nextRoster then
+            wasEditing=editing;nextRoster=now+0.5
+            refresh(editing)
         end
+        local character=player.Character
+        local origin=editing and runtime.widgetSamples.origin or character and character:FindFirstChild("HumanoidRootPart")
+        if not origin then
+            for _,dot in pairs(_radarBlips) do if dot.Visible then dot.Visible=false end end
+            return
+        end
+        local frame,center=origin.CFrame,origin.Position
+        local right,forward=frame.RightVector,frame.LookVector
+        for p,blip in pairs(blips) do
+            local char=p.Character
+            local root=blip.root
+            if blip.character~=char or not root or root.Parent~=char then
+                root=char and char:FindFirstChild("HumanoidRootPart")
+                blip.character,blip.root=char,root
+            end
+            local dot=blip.dot
+            local x,y
+            if root then
+                local offset=root.Position-center
+                x,y=math.round(right:Dot(offset)*pixels),-math.round(forward:Dot(offset)*pixels)
+            end
+            -- Clipped dots would still be laid out and redrawn, so they are hidden.
+            if x and x>-edge and x<edge and y>-edge and y<edge then
+                if not dot then
+                    dot=Instance.new("Frame")
+                    dot.Size=UDim2.new(0,7,0,7);dot.AnchorPoint=Vector2.new(0.5,0.5)
+                    dot.BorderSizePixel=0;dot.ZIndex=4;dot.BackgroundColor3=blip.color
+                    Instance.new("UICorner",dot).CornerRadius=UDim.new(1,0)
+                    blip.dot=dot;_radarBlips[p]=dot
+                end
+                if blip.x~=x or blip.y~=y then
+                    blip.x,blip.y=x,y
+                    dot.Position=UDim2.new(0.5,x,0.5,y)
+                end
+                if dot.Parent~=bg then dot.Parent=bg end
+                if not dot.Visible then dot.Visible=true end
+            elseif dot and dot.Visible then dot.Visible=false end
+        end
+        runtime:Measure("Radar",now)
     end)
 
     -- Drag: only when menu visible
