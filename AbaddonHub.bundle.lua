@@ -11988,6 +11988,7 @@ return function(ctx)
     local jumpSpeed=48
     local memory=2 -- Seconds of movement kept per target.
     local steerSpeed=math.rad(10) -- Slower mouse drift is corrected, not treated as a turn.
+    local letGo=math.rad(4) -- A turn this far away from the target releases it.
     local lostAfter=1.5 -- Seconds out of reach before the lock is dropped.
     local heights={V(0,0,0),V(0,1.4,0),V(0,-1.6,0)}
     -- The game looks for a body 1.5 studs to the sides of the bullet, but for a wall only .5. A bullet that passes
@@ -12283,7 +12284,9 @@ return function(ctx)
         end
     end
     function f:Capture(origin,look,now,dt,picking)
-        if picking then
+        -- After turning away from one target the next one is taken at once, without filling the bar.
+        local quick=self.quickUntil and now<self.quickUntil
+        if picking or quick then
             local enemy=self:Nearest(origin,look,now)
             if enemy then
                 if not self.lock or self.lock.root~=enemy.root then self.lock={root=enemy.root,player=enemy.player,time=0} end
@@ -12295,9 +12298,26 @@ return function(ctx)
         if bridge:Alive(lock.player)~=lock.root then self.lock=nil;return end
         lock.time+=lock.held and dt or -2*dt
         if lock.time<=0 and not lock.held then self.lock=nil
-        elseif lock.time>=self.settings.vulcanLock then
+        elseif lock.time>=self.settings.vulcanLock or quick and lock.held and lock.root~=self.left then
             self.lock=nil;self.shot=nil
             self.target={root=lock.root,player=lock.player,seen=now,reached=true}
+        end
+    end
+    -- The player turns the gun while a target is held: whoever is closer to the crosshair becomes the target.
+    function f:Follow(origin,look,now,distance)
+        local target=self.target
+        local body=look:Dot((target.root.Position-origin).Unit)
+        distance=math.min(distance,math.acos(math.clamp(body,-1,1)))
+        target.near=math.min(target.near or distance,distance)
+        local enemy=self:Nearest(origin,look,now)
+        if enemy and enemy.root~=target.root and enemy.angle+math.rad(.5)<distance then
+            self.target={root=enemy.root,player=enemy.player,seen=now,reached=true}
+            self.shot=nil
+            return true
+        elseif distance>target.near+letGo then
+            self.left=target.root;self.quickUntil=now+1
+            self:Release()
+            return true
         end
     end
     -- Nearest mode: the closest enemy with a line of fire. The current one is kept unless another is clearly closer.
@@ -12340,55 +12360,77 @@ return function(ctx)
     end
 
     -- Bar --------------------------------------------------------------------------------------------------------
-    function f:Build()
-        local host,skin=ctx.host,ctx.runtime.skin
-        local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
-        screen.Name="Abaddon_VulcanLock";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=6
-        local frame=Instance.new("Frame",screen)
-        frame.Name="Lock";frame.BorderSizePixel=0;frame.AnchorPoint=Vector2.new(.5,0)
-        frame.Size=UDim2.new(0,280,0,70);frame.Position=UDim2.new(.5,0,.5,44)
+    local hints={"Aim at a player","Closest enemy","Manual control"}
+    local function card(host,skin,stack,index)
+        local frame=Instance.new("Frame",stack)
+        frame.Name="Mode"..index;frame.BorderSizePixel=0
+        frame.Size=UDim2.new(1,0,0,68);frame.Position=UDim2.new(0,0,0,(index-1)*76)
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,17)
-        local mode=host:Text(frame,"Mode","",UDim2.new(1,-104,0,14),UDim2.new(0,14,0,9),11)
+        local mode=host:Text(frame,"Mode","",UDim2.new(1,-104,0,20),UDim2.new(0,14,0,7),14)
         mode.TextXAlignment=Enum.TextXAlignment.Left
-        local label=host:Text(frame,"Target","",UDim2.new(1,-104,0,20),UDim2.new(0,14,0,25),14)
+        local label=host:Text(frame,"Target","",UDim2.new(1,-104,0,16),UDim2.new(0,14,0,28),12)
         label.TextXAlignment=Enum.TextXAlignment.Left;label.TextTruncate=Enum.TextTruncate.AtEnd
-        local state=host:Text(frame,"State","",UDim2.new(0,72,0,24),UDim2.new(1,-84,0,16),12)
+        local state=host:Text(frame,"State","",UDim2.new(0,72,0,24),UDim2.new(1,-84,0,14),12)
         state.BackgroundTransparency=0;state.BorderSizePixel=0
         Instance.new("UICorner",state).CornerRadius=UDim.new(0,7)
         local track=Instance.new("Frame",frame)
-        track.Name="Track";track.BorderSizePixel=0;track.Size=UDim2.new(1,-28,0,8);track.Position=UDim2.new(0,14,0,52)
+        track.Name="Track";track.BorderSizePixel=0;track.Size=UDim2.new(1,-28,0,8);track.Position=UDim2.new(0,14,0,51)
         Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
         local rim=Instance.new("UIStroke",track)
         rim.Name="TrackRim";rim.Color=Color3.new(1,1,1);rim.Thickness=1;rim.Transparency=.8
         local fill=Instance.new("Frame",track);fill.Name="Fill";fill.BorderSizePixel=0
         Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
         if skin then skin:Card(frame,"surface");skin:Typography(state,"number") end
-        self.bar={frame=frame,mode=mode,label=label,state=state,track=track,fill=fill}
+        return {frame=frame,mode=mode,label=label,state=state,track=track,fill=fill}
+    end
+    -- One card per mode, to the left of the crosshair.
+    function f:Build()
+        local screen=self.scope:Own(Instance.new("ScreenGui",ctx.gui.Parent))
+        screen.Name="Abaddon_VulcanLock";screen.ResetOnSpawn=false;screen.IgnoreGuiInset=true;screen.DisplayOrder=6
+        local stack=Instance.new("Frame",screen)
+        stack.Name="Modes";stack.BackgroundTransparency=1;stack.BorderSizePixel=0;stack.AnchorPoint=Vector2.new(1,.5)
+        stack.Size=UDim2.new(0,250,0,220);stack.Position=UDim2.new(.5,-180,.5,0)
+        local scale=Instance.new("UIScale",stack)
+        self.bar={frame=stack,scale=scale,cards={}}
+        for index=1,3 do self.bar.cards[index]=card(ctx.host,ctx.runtime.skin,stack,index) end
     end
     function f:Draw()
         if not self.bar then self:Build() end
         local bar,style,settings=self.bar,ctx.style(),self.settings
         local host,need=ctx.host,settings.vulcanLock
-        local target,lock,off=self.target,self.lock,settings.vulcanMode==OFF
+        local target,lock=self.target,self.lock
         -- The bar of the next target covers the current one.
         local shown=lock or target
         local held=target and not lock and self.shot and self.shot.open
-        local text=off and "OFF" or lock and string.format("%.1f s",math.max(0,need-lock.time))
-            or held and "LOCKED" or target and self.shot and self.shot.thin and "WALL" or target and "HIDDEN" or "READY"
-        local bright=lock or held
         local ink=host:Contrast(style.background)
-        local names=ctx.host.factories.Schema.vulcanMode.names
+        local names=host.factories.Schema.vulcanMode.names
         local key=settings.vulcanBind
+        local camera=ctx.camera()
+        local width=camera and camera.ViewportSize and camera.ViewportSize.X or 1280
+        bar.scale.Scale=math.clamp(width/1000,.6,1)
         bar.frame.Visible=true
-        bar.frame.BackgroundColor3=style.background;bar.frame.BackgroundTransparency=style.transparency
-        bar.mode.Text=names[settings.vulcanMode]:upper()..(key~="Unknown" and "  ["..key.."]" or "")
-        bar.mode.TextColor3=ink;bar.mode.TextTransparency=.35
-        bar.label.TextColor3=ink;bar.label.Text=shown and shown.player.DisplayName or off and "Manual control" or "No target"
-        bar.track.BackgroundColor3=host.factories.HealthDisplay.Rail(style.accent);bar.track.BackgroundTransparency=.25
-        bar.fill.BackgroundColor3=style.accent
-        bar.fill.Size=UDim2.new(lock and math.clamp(lock.time/need,0,1) or target and 1 or 0,0,1,0)
-        bar.state.BackgroundColor3=style.accent;bar.state.BackgroundTransparency=bright and 0 or .7
-        bar.state.TextColor3=host:Contrast(bright and style.accent or style.background);bar.state.Text=text
+        for index,c in ipairs(bar.cards) do
+            local active=index==settings.vulcanMode
+            if active then bar.active=c end
+            c.frame.BackgroundColor3=style.background
+            c.frame.BackgroundTransparency=active and style.transparency or math.max(style.transparency,.45)
+            c.mode.Text=names[index]..(active and key~="Unknown" and "  ["..key.."]" or "")
+            c.mode.TextColor3=ink;c.mode.TextTransparency=active and 0 or .2
+            c.label.Text=active and shown and shown.player.DisplayName or hints[index]
+            c.label.TextColor3=ink;c.label.TextTransparency=active and .1 or .3
+            c.state.Visible=active
+            c.track.Visible=active and index~=OFF
+            if active then
+                local bright=lock or held or index==OFF
+                c.state.Text=index==OFF and "OFF" or lock and string.format("%.1f s",math.max(0,need-lock.time))
+                    or held and "LOCKED" or target and self.shot and self.shot.thin and "WALL" or target and "HIDDEN" or "READY"
+                c.state.BackgroundColor3=style.accent;c.state.BackgroundTransparency=bright and 0 or .7
+                c.state.TextColor3=host:Contrast(bright and style.accent or style.background)
+                c.track.BackgroundColor3=host.factories.HealthDisplay.Rail(style.accent);c.track.BackgroundTransparency=.25
+                c.fill.BackgroundColor3=style.accent
+                c.fill.Size=UDim2.new(lock and math.clamp(lock.time/need,0,1) or target and 1 or 0,0,1,0)
+            end
+        end
     end
     -- Target Scanner shows the player the turret is locking or holding.
     function f:Scanned()
@@ -12460,11 +12502,11 @@ return function(ctx)
         if not keep then self.target=nil;self.leftAt=nil end
         self:Clean(false)
         self.lock=nil;self.shot=nil;self.look=nil;self.turret=nil
-        self.angleX=nil;self.angleY=nil;self.steeredAt=nil
+        self.angleX=nil;self.angleY=nil;self.steeredAt=nil;self.quickUntil=nil;self.left=nil
         if self.bar then self.bar.frame.Visible=false end
     end
     function f:Release() self.target=nil;self.shot=nil end
-    function f:Attack(turret,control,origin,now,dt,steering)
+    function f:Attack(turret,control,origin,look,now,dt,steering)
         local target=self.target
         if bridge:Alive(target.player)~=target.root then return self:Release() end
         local shot=self:Shot(origin,target.root,now)
@@ -12480,7 +12522,7 @@ return function(ctx)
         if distance<cone then target.reached=true end
         -- Never pull against the player's hand. A turn away from the target lets it go.
         if steering then
-            if self.settings.vulcanMode==LOCK and target.reached and distance>cone then return self:Release() end
+            if self.settings.vulcanMode==LOCK and target.reached and self:Follow(origin,look,now,distance) then return end
         else self:Turn(control,shot.unit,dt) end
         if not self.settings.vulcanFire or not (shot.open or shot.thin) or not aligned(self.look,shot,origin) then return end
         local gun=bridge:Controller("CameraTurretFireController")
@@ -12504,15 +12546,19 @@ return function(ctx)
             if self.target then self.target.carried=true;self.target.reached=nil;self.target.seen=now end
         end
         self.look=rotate.CFrame.LookVector
+        -- Where the player points the gun; the barrel follows through a spring.
+        local flatness=math.cos(control.angleY)
+        local look=V(-math.sin(control.angleX)*flatness,math.sin(control.angleY),-math.cos(control.angleX)*flatness)
         local steering=self:Steered(control,now,dt)
+        if steering and self.quickUntil and now<self.quickUntil then self.quickUntil=now+1 end
         local picking=now>=self.nextPick
         if picking then self:Refresh(now) end
         for _,enemy in ipairs(self.enemies) do self:Sample(enemy.root,now) end
         local mode=self.settings.vulcanMode
         if mode==NEAREST and picking then self:Closest(origin,now) end
-        if self.target then self:Attack(turret,control,origin,now,dt,steering) end
+        if self.target then self:Attack(turret,control,origin,look,now,dt,steering) end
         local target=self.target
-        if mode==LOCK and (not target or target.carried or steering and not target.reached) then self:Capture(origin,self.look,now,dt,picking)
+        if mode==LOCK and (not target or target.carried or steering and not target.reached) then self:Capture(origin,look,now,dt,picking)
         else self.lock=nil end
         self.angleX=control.angleX;self.angleY=control.angleY
         self:Clean(self.settings.vulcanClean)
@@ -14728,6 +14774,12 @@ end
 
 -- === BED ALARM ===
 -- === CROSSHAIR HP ===
+-- The tablet view of a camera turret: the character's own HUD does not belong there.
+function runtime.inTurret()
+    local host=runtime.featureHost
+    local turret=host and host.ctx.bridge:MatchGame().selectedTurret
+    return typeof(turret)=="Instance" and turret.Parent~=nil
+end
 local function destroyCrosshairHp()
     runtime.updateCrosshairHP=nil
     if crosshairHpConn then pcall(function() crosshairHpConn:Disconnect() end); crosshairHpConn = nil end
@@ -14754,7 +14806,8 @@ local function createCrosshairHpGui()
         if not sg.Parent then return end
         local host=runtime.featureHost
         local shopping=not runtime.widgetEditing and host and host.ctx.bridge:ShopOpen()
-        sg.Enabled=not shopping and (isCrosshairHpEnabled or runtime.widgetEditing==true)
+        local hidden=shopping or not runtime.widgetEditing and runtime.inTurret and runtime.inTurret()
+        sg.Enabled=not hidden and (isCrosshairHpEnabled or runtime.widgetEditing==true)
         if not sg.Enabled then return end
         local character=runtime.widgetEditing and runtime.widgetSamples.players[1].Character or player.Character
         local hum=character and character:FindFirstChild("Humanoid")
@@ -15367,7 +15420,6 @@ local function updateScanner(skipSearch)
         -- In the turret camera the card follows the turret's target, however far it is from the character.
         local vulcan=runtime.featureHost and runtime.featureHost.features.VulcanHelper
         local turretTarget=vulcan and vulcan:Scanned()
-        runtime.scannerTurret=turretTarget
         if turretTarget then bestTarget=turretTarget end
 
         for _, p in ipairs(turretTarget and {} or runtime.Roster()) do
@@ -15427,6 +15479,8 @@ local function updateScanner(skipSearch)
 
     if scannerGui and currentTarget then
         scannerGui.Adornee = currentTarget
+        -- The turret has its own crosshair.
+        scannerGui.Enabled = not (runtime.inTurret and runtime.inTurret())
 
         local myChar2 = player.Character
         local myRoot2 = myChar2 and myChar2:FindFirstChild("HumanoidRootPart")
@@ -15434,7 +15488,7 @@ local function updateScanner(skipSearch)
             local dist = (currentTarget.Position - myRoot2.Position).Magnitude
             local container = scannerGui:FindFirstChild("ScannerContainer")
             if container then
-                container.Visible = (dist <= 50 or runtime.scannerTurret == currentTarget)
+                container.Visible = (dist <= 50)
             end
         end
 
