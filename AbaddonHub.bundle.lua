@@ -589,6 +589,7 @@ return {
     itemDistanceUpdated={type="boolean",default=false},
     farLabels={type="boolean",default=true},
     itemTesla={type="boolean",default=true},itemYourTraps={type="boolean",default=true},
+    espPointTransparency={type="number",min=0,max=.95,step=.05,default=.15},
     espInfoName={type="boolean",default=true}, espInfoHand={type="boolean",default=true},
     espInfoArmor={type="boolean",default=true}, espInfoKit={type="boolean",default=true},
     espInfoRank={type="boolean",default=true}, espInfoEnchant={type="boolean",default=true},
@@ -869,8 +870,8 @@ return function(ctx)
 end
     end)()
     factories.HitChams = (function()
--- Recolours the highlight that the game's CombatController flashes on every hit.
--- The native instance is reused, so a hit creates no extra effect and scans no character parts.
+-- The hit flash belongs to the game: CombatController turns its own highlight on and off.
+-- Only its colour is replaced for your hits, so timing, softness and range stay the original ones.
 return function(ctx,read)
     local chams={active={}}
     local runtime=ctx.runtime
@@ -880,37 +881,31 @@ return function(ctx,read)
         self.active[highlight]=nil
         for _,link in ipairs(flash.links) do link:Disconnect();runtime.connections[link]=nil end
         if flash.layer then runtime.highlights:Release(flash.owner,"hit",flash.layer) end
-        if highlight.Parent then
-            highlight.Enabled=false
-            -- Hits by other players keep the original colour.
-            highlight.FillColor=flash.color;highlight.FillTransparency=flash.transparency
-        end
+        -- Hits by other players keep the original colour.
+        highlight.FillColor=flash.color;highlight.FillTransparency=flash.transparency
     end
     function chams:Flash(owner,character)
         local highlight=character and character:FindFirstChild(name)
         -- Absent or off means the game itself does not flash this hit (range, queue or damage type).
         if not highlight or not highlight:IsA("Highlight") or not highlight.Enabled then return end
-        local color,transparency,duration=read()
-        if duration<=0 then return end
+        local color,intensity=read()
         local flash=self.active[highlight]
         if not flash then
             flash={owner=owner,links={},color=highlight.FillColor,transparency=highlight.FillTransparency}
             self.active[highlight]=flash
-            -- The game switches it off 0.2 s after each hit, including older ones.
             table.insert(flash.links,runtime:Connect(highlight:GetPropertyChangedSignal("Enabled"),function()
-                if self.active[highlight]==flash and not highlight.Enabled then highlight.Enabled=true end
+                if not highlight.Enabled then self:Finish(highlight,flash) end
             end))
             table.insert(flash.links,runtime:Connect(highlight.Destroying,function() self:Finish(highlight,flash) end))
         end
+        -- Full intensity is exactly as see-through as the game's own flash.
+        local transparency=1-(1-flash.transparency)*math.clamp(intensity,0,1)
         highlight.FillColor=color;highlight.FillTransparency=transparency
         -- Roblox shows one Highlight per model: an outline that is already there takes the same fill.
         if runtime.highlights and runtime.highlights.records[owner] then
             flash.layer={fillColor=color,outlineColor=color,fillTransparency=transparency,outlineTransparency=1}
             runtime.highlights:Set(owner,"hit",character,flash.layer)
         end
-        -- Only the latest hit ends the flash.
-        local hit={};flash.hit=hit
-        runtime:Delay(duration,function() if flash.hit==hit then self:Finish(highlight,flash) end end)
     end
     function chams:Stop()
         for highlight,flash in pairs(table.clone(self.active)) do self:Finish(highlight,flash) end
@@ -1627,7 +1622,8 @@ return function(ctx, factories)
     })
     host:Register("ESPInfo",{
         options={{"espInfoName","Name"},{"espInfoHand","Held item"},{"espInfoArmor","Chestplate"},
-            {"espInfoKit","Kit"},{"espInfoRank","Rank"},{"espInfoEnchant","Enchantments"}},
+            {"espInfoKit","Kit"},{"espInfoRank","Rank"},{"espInfoEnchant","Enchantments"},
+            {"espPointTransparency","Diamond transparency"}},
         Changed=function() if ctx.runtime.updatePlayerESP then ctx.runtime.updatePlayerESP() end end,
         Stop=function() end,
     })
@@ -6033,81 +6029,103 @@ return function(ctx)
     local function owner(object)
         return object:GetAttribute("TeamId") or object:GetAttribute("Team") or object:GetAttribute("teamId")
     end
+    -- The card stands beside its team, outside the native list. In a second column it goes to the right.
+    function tab:Place(block,row)
+        local screen=self.screen
+        local at,size=block.AbsolutePosition,block.AbsoluteSize
+        if not screen or not at or not size or not screen.AbsolutePosition then return end
+        local width,height=row:GetAttribute("CardWidth"),row:GetAttribute("CardHeight")
+        local before,after=false,false
+        for other in pairs(self.blocks or {}) do
+            local p,s=other.AbsolutePosition,other.AbsoluteSize
+            if other~=block and other.Parent and p.Y<at.Y+size.Y and at.Y<p.Y+s.Y then
+                if p.X+s.X<=at.X+1 then before=true elseif p.X>=at.X+size.X-1 then after=true end
+            end
+        end
+        local right=before and not after
+        local x,y=at.X-screen.AbsolutePosition.X,at.Y-screen.AbsolutePosition.Y
+        local room=(right and screen.AbsoluteSize.X-x-size.X or x)-14
+        local factor=math.clamp(math.min(room/width,size.Y/height),0.4,1)
+        row.Fit.Scale=factor
+        row.AnchorPoint=Vector2.new(right and 0 or 1,0)
+        row.Position=UDim2.new(0,right and x+size.X+8 or x-8,0,y)
+        row.Visible=self.frame~=nil and self.frame.Visible and size.Y>0
+    end
+    function tab:PlaceAll()
+        for block,row in pairs(self.rows) do if row.Parent and block.Parent then self:Place(block,row) end end
+    end
     function tab:DrawTeam(block,defense,chest,style)
         local row=self.rows[block]
         local groups={{name="Bed",items=defense or {}},{name="Chest",items=chest or {}}}
         local signature={}
-        local count=0
-        local amounts=false
+        local longest,lines=0,0
         for _,group in ipairs(groups) do
             table.insert(signature,group.name)
+            longest=math.max(longest,#group.items)
+            if #group.items>0 then lines+=1 end
             for _,item in ipairs(group.items) do
-                count+=1
                 local image=item.image or bridge:ItemImage(item.itemType) or ""
                 table.insert(signature,item.itemType.."|"..tostring(item.amount).."|"..tostring(image))
-                if (item.amount or 1)>1 then amounts=true end
             end
         end
-        if count==0 then
+        if longest==0 then
             if row then row:Destroy();self.rows[block]=nil end
             return
         end
         if not row or not row.Parent then
             row=box(nil,"AbaddonTeamDetails")
-            row.LayoutOrder=10000
+            row.ZIndex=20
+            Instance.new("UIScale",row).Name="Fit"
+            if ctx.runtime.skin then ctx.runtime.skin:Card(row,"surface") end
             self.rows[block]=row
+            local function place() if self.rows[block]==row then self:PlaceAll() end end
+            for _,property in ipairs({"AbsolutePosition","AbsoluteSize"}) do
+                ctx.runtime:Connect(block:GetPropertyChangedSignal(property),place,row)
+            end
+            ctx.runtime:Connect(self.frame:GetPropertyChangedSignal("Visible"),place,row)
         end
-        row.BackgroundColor3=Color3.new(style.background.R*0.65,style.background.G*0.65,style.background.B*0.65)
-        row.BackgroundTransparency=0.18
+        row.BackgroundColor3=style.background
+        row.BackgroundTransparency=style.transparency
         local key=table.concat(signature,";")
         if row:GetAttribute("Items")~=key then
             row:SetAttribute("Items",key)
-            row:ClearAllChildren()
-            Instance.new("UICorner",row).CornerRadius=UDim.new(0,6)
-            local list=Instance.new("UIListLayout",row)
-            list.FillDirection=Enum.FillDirection.Horizontal
-            list.SortOrder=Enum.SortOrder.LayoutOrder
-            list.HorizontalAlignment=Enum.HorizontalAlignment.Center
-            list.VerticalAlignment=Enum.VerticalAlignment.Center
-            list.Padding=UDim.new(0,4)
-            local order=0
+            for _,name in ipairs({"BedLine","ChestLine","Divider"}) do
+                local old=row:FindFirstChild(name);if old then old:Destroy() end
+            end
+            local width,height=longest*32-4+16,lines*28+(lines-1)*9+14
+            local y=7
             for _,group in ipairs(groups) do
-                if group.name=="Chest" and #group.items>0 and order>0 then
+                if #group.items==0 then continue end
+                if y>7 then
                     local divider=Instance.new("Frame",row)
-                    divider.Name="Divider"
-                    divider.BorderSizePixel=0
-                    divider.Size=UDim2.new(0,2,0,26)
-                    order+=1
-                    divider.LayoutOrder=order
+                    divider.Name="Divider";divider.BorderSizePixel=0;divider.ZIndex=21
+                    divider.Position=UDim2.new(0,8,0,y-5);divider.Size=UDim2.new(1,-16,0,1)
+                    divider.BackgroundColor3=Color3.new(1,1,1);divider.BackgroundTransparency=0.86
                 end
-                for _,item in ipairs(group.items) do
-                    local slot=host:Slot(row,32)
-                    order+=1
+                local line=Instance.new("Frame",row)
+                line.Name=group.name.."Line";line.BackgroundTransparency=1;line.ZIndex=21
+                line.Position=UDim2.new(0,8,0,y);line.Size=UDim2.new(1,-16,0,28)
+                for index,item in ipairs(group.items) do
+                    local slot=host:Slot(line,28)
                     slot.Frame.Name=group.name
-                    slot.Frame.LayoutOrder=order
-                    slot.Frame.Size=UDim2.new(0,32,0,amounts and 44 or 32)
-                    slot.Icon.Size=UDim2.new(0,28,0,28)
+                    slot.Frame.Position=UDim2.new(0,(index-1)*32,0,0)
                     slot.Icon.ScaleType=Enum.ScaleType.Fit
-                    slot.Amount.Position=UDim2.new(0,0,0,32)
-                    slot.Amount.Size=UDim2.new(1,0,0,12)
-                    slot.Amount.TextXAlignment=Enum.TextXAlignment.Center
-                    slot.Amount.Visible=(item.amount or 1)>1
                     host:Item(slot,item,true)
                     slot.Text.TextScaled=true
-                    slot.Text.Size=UDim2.new(1,-2,0,29)
+                end
+                y+=37
+            end
+            row:SetAttribute("CardWidth",width);row:SetAttribute("CardHeight",height)
+            row.Size=UDim2.new(0,width,0,height)
+        end
+        for _,line in ipairs(row:GetChildren()) do
+            if line.Name=="BedLine" or line.Name=="ChestLine" then
+                for _,slot in ipairs(line:GetChildren()) do
+                    slot.BackgroundColor3=style.background;slot.BackgroundTransparency=0.2
                 end
             end
-            local scale=Instance.new("UIScale",row)
-            scale.Name="Fit"
         end
-        local divider=row:FindFirstChild("Divider")
-        if divider then divider.BackgroundColor3=style.accent end
-        local available=block.AbsoluteSize and block.AbsoluteSize.X or 0
-        local width=count*36+(divider and 6 or 0)
-        local factor=available>0 and math.min(1,available/width) or 1
-        row.Fit.Scale=factor
-        row.Size=UDim2.new(1/factor,0,0,amounts and 48 or 36)
-        if row.Parent~=block then row.Parent=block end
+        if row.Parent~=self.screen then row.Parent=self.screen end
     end
     function tab:Teams(gameState)
         local aliases,beds,chests={},{},{}
@@ -6457,7 +6475,7 @@ return function(ctx)
     function tab:Scan(frame,state,alreadyMounted)
         for node in pairs(self.hidden) do if not node.Parent then self.hidden[node]=nil end end
         if not alreadyMounted then self:GearRows(frame) end
-        local seen={}
+        local seen,blocks={},{}
         local style=ctx.style()
         local beds,chests,index
         if self.settings.tabBeds or self.settings.tabChests then beds,chests=self:Teams(state) end
@@ -6469,6 +6487,7 @@ return function(ctx)
             local parent=node.Parent
             local block=parent and parent.Parent and parent.Parent.Parent
             if not block or not block:FindFirstChildOfClass("UIListLayout") then continue end
+            blocks[block]=true
             local key=teamKey(node.Text)
             local items
             if self.settings.tabBeds then
@@ -6485,6 +6504,8 @@ return function(ctx)
             seen[block]=true
         end
         for block,row in pairs(self.rows) do if not seen[block] then row:Destroy();self.rows[block]=nil end end
+        self.blocks=blocks
+        self:PlaceAll()
     end
     local warningColor=Color3.fromRGB(255,176,48)
     function tab:Events(events)
@@ -6546,7 +6567,7 @@ return function(ctx)
         for node in pairs(self.hidden) do if node.Parent then node.Visible=true end end
         table.clear(self.rows);table.clear(self.hidden)
         self.nodes=nil;self.nodesFrame=nil;self.teamRequest=nil
-        self.frame=nil;self.nextScan=nil;self:ResetIndex()
+        self.frame=nil;self.blocks=nil;self.nextScan=nil;self:ResetIndex()
     end
     function tab:UpdateList(state,mountOnly)
         local s=self.settings
@@ -11964,7 +11985,6 @@ local isFisherEnabled = false
 local isHitChamsEnabled  = false
 local hitChamsR, hitChamsG, hitChamsB = 255, 50, 50
 local hitChamsIntensity  = 1.0
-local hitChamsDuration   = 0.5
 -- Crosshair HP
 local isCrosshairHpEnabled = false
 local crosshairHpGui      = nil
@@ -12901,11 +12921,6 @@ local function updateAllVisuals()
         end
     end
     
-    -- Main HUD accent line + button colors
-    if mainHudGui then
-        local accent = mainHudGui:FindFirstChild("AccentLine", true)
-        if accent then accent.BackgroundColor3 = currentThemeColor end
-    end
     if uninjectBtn then
         uninjectBtn.TextColor3 = Color3.new(1, 1, 1) 
     end
@@ -13131,7 +13146,7 @@ local function updatePlayerEsp(dt)
                                 return shape
                             end
                             view.diamond=diamond("OuterDiamond",13,teamColor,0.15,5)
-                            diamond("InnerDiamond",7,Color3.new(1,1,1),0.7,3)
+                            view.core=diamond("InnerDiamond",7,Color3.new(1,1,1),0.7,3)
                         end
                         runtime.espViews[targetPlayer]=view
                     end
@@ -13150,6 +13165,15 @@ local function updatePlayerEsp(dt)
                             end
                         elseif view.diamond then view.diamond.BackgroundColor3=teamColor end
                         view.color=teamColor
+                    end
+                    if view.diamond then
+                        local info=runtime.featureHost and runtime.featureHost.features.ESPInfo
+                        local alpha=info and info.settings.espPointTransparency or 0.15
+                        if view.alpha~=alpha then
+                            view.alpha=alpha
+                            view.diamond.BackgroundTransparency=alpha
+                            view.core.BackgroundTransparency=1-(1-alpha)*0.35
+                        end
                     end
                     if isEspHpEnabled then
                         featureFactories.HealthDisplay.Bar(view.bar,char,hum,teamColor)
@@ -14168,14 +14192,6 @@ local function createMainHud()
     local corner = Instance.new("UICorner", frame)
     corner.CornerRadius = UDim.new(0, 10)
 
-    -- Theme accent line at very bottom
-    local accent = Instance.new("Frame", frame)
-    accent.Name = "AccentLine"
-    accent.Size = UDim2.new(1, 0, 0, 2)
-    accent.Position = UDim2.new(0, 0, 1, -2)
-    accent.BackgroundColor3 = currentThemeColor
-    accent.BorderSizePixel = 0
-
     -- DisplayName
     local nameLabel = Instance.new("TextLabel", frame)
     nameLabel.Name = "NameLabel"
@@ -14547,7 +14563,7 @@ end
 local function hitChamsFlash(p)
     if not runtime.hitChams then
         runtime.hitChams=featureFactories.HitChams({runtime=runtime},function()
-            return Color3.fromRGB(hitChamsR,hitChamsG,hitChamsB),math.clamp(1-hitChamsIntensity,0,0.9),hitChamsDuration
+            return Color3.fromRGB(hitChamsR,hitChamsG,hitChamsB),hitChamsIntensity
         end)
     end
     runtime.hitChams:Flash(p,p.Character)
@@ -15284,38 +15300,7 @@ local function createVisualWindow()
             end
         end)
 
-        -- Duration slider 0.0-1.0s
-        local durFr=Instance.new("Frame",drop); durFr.Size=UDim2.new(1,0,0,30); durFr.BackgroundTransparency=1
-        local durLl=Instance.new("TextLabel",durFr); durLl.Size=UDim2.new(1,0,0,14); durLl.BackgroundTransparency=1
-        durLl.TextColor3=currentThemeColor; durLl.Font=Enum.Font.GothamBold; durLl.TextSize=10
-        durLl.TextXAlignment=Enum.TextXAlignment.Left
-        durLl.Text="Duration: "..string.format("%.1f",hitChamsDuration).."s"
-        local durBg=Instance.new("TextButton",durFr)
-        durBg.Size=UDim2.new(1,0,0,10); durBg.Position=UDim2.new(0,0,0,18)
-        durBg.BackgroundColor3=Color3.fromRGB(40,40,40); durBg.BackgroundTransparency=0.5
-        durBg.AutoButtonColor=false; durBg.Text=""; durBg.BorderSizePixel=0
-        Instance.new("UICorner",durBg).CornerRadius=UDim.new(1,0)
-        local durFill=Instance.new("Frame",durBg)
-        durFill.Name="HCSliderFill"; durFill.Size=UDim2.new(hitChamsDuration,0,1,0)
-        durFill.BackgroundColor3=currentThemeColor; durFill.BorderSizePixel=0
-        Instance.new("UICorner",durFill).CornerRadius=UDim.new(1,0)
-        local durDrag=false
-        local function applyDur(v)
-            v=math.clamp(math.floor(v*10+0.5)/10,0,1)
-            hitChamsDuration=v; durFill.Size=UDim2.new(v,0,1,0)
-            durLl.Text="Duration: "..string.format("%.1f",v).."s"
-        end
-        sliderSyncFns["hitChamsDur"]=function(v) applyDur(v) end
-        runtime:Connect(durBg.InputBegan, function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then durDrag=true end end)
-        runtime:Connect(durBg.InputEnded, function(i) if i.UserInputType==Enum.UserInputType.MouseButton1 then durDrag=false end end)
-        runtime:Connect(UIS.InputChanged, function(i)
-            if durDrag and i.UserInputType==Enum.UserInputType.MouseMovement then
-                local sz=durBg.AbsoluteSize.X; if sz<1 then return end
-                applyDur((i.Position.X-durBg.AbsolutePosition.X)/sz)
-            end
-        end)
-
-        local HC_EXPANDED=5*(30+4)+(36+4)
+        local HC_EXPANDED=4*(30+4)+(36+4)
         local hcExpanded=false
         runtime:Connect(arr.MouseButton1Click, function()
             hcExpanded=not hcExpanded; runtime.controls:Disclosure(arr,hcExpanded)
@@ -16369,7 +16354,6 @@ pcall(function()
             hitChamsG      = hitChamsG,
             hitChamsB      = hitChamsB,
             hitChamsInt    = hitChamsIntensity,
-            hitChamsDur    = hitChamsDuration,
             voidDrop       = isVoidDropEnabled,
             voidDropDelay  = voidDropDelay,
             voidDropOwlCheck = voidDropOwlCheck,
@@ -16478,7 +16462,6 @@ pcall(function()
             if d.hitChamsG   ~= nil then hitChamsG=d.hitChamsG; if sliderSyncFns["hitChamsG"]   then sliderSyncFns["hitChamsG"](d.hitChamsG)   end end
             if d.hitChamsB   ~= nil then hitChamsB=d.hitChamsB; if sliderSyncFns["hitChamsB"]   then sliderSyncFns["hitChamsB"](d.hitChamsB)   end end
             if d.hitChamsInt ~= nil then hitChamsIntensity=d.hitChamsInt; if sliderSyncFns["hitChamsIntensity"] then sliderSyncFns["hitChamsIntensity"](d.hitChamsInt) end end
-            if d.hitChamsDur  ~= nil then hitChamsDuration=d.hitChamsDur;  if sliderSyncFns["hitChamsDur"]  then sliderSyncFns["hitChamsDur"](d.hitChamsDur)   end end
             if d.hitChams    ~= nil then toggleHitChams(d.hitChams); if buttonSyncFns["hitChams"] then buttonSyncFns["hitChams"](d.hitChams) end end
             if d.voidDropDelay  ~= nil then
                 voidDropDelay = d.voidDropDelay
