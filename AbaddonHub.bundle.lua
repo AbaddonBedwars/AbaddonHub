@@ -5065,7 +5065,7 @@ end
 -- Fastest way to dig to the nearest enemy bed with the tools in the hotbar.
 return function(ctx)
     local bridge=ctx.bridge
-    local tunnel={boxes={},path={},cells={}}
+    local tunnel={boxes={},blocks={},path={},cells={}}
     local CELL,RANGE=3,45
     local COOLDOWN,BASE_DAMAGE=0.3,2          -- block-break-util and calculateBlockDamage defaults
     local WALK,TURN,SWITCH=1/20,0.15,0.4      -- seconds per stud, per bend, and to replace a shown tunnel
@@ -5245,8 +5245,34 @@ return function(ctx)
         end
     end
     function tunnel:Clear()
-        for _,box in ipairs(self.boxes) do box.Visible=false end
+        for _,box in ipairs(self.boxes) do box.Visible=false;box.Adornee=nil end
+        table.clear(self.blocks)
         self.scan=nil;self.bed=nil;self.entry=nil;self.open=nil;self.solved=nil;self.dirty=true;table.clear(self.path)
+    end
+    function tunnel:Read(origin,index)
+        if self.store then
+            local x,y,z=coords(index)
+            return self.store:getBlockAt(Vector3.new(origin.X+x,origin.Y+y,origin.Z+z))
+        end
+        return bridge:PlacedBlock(world(origin,index),self.index)
+    end
+    -- A broken tunnel block uncovers the next one at once, without waiting for a rescan.
+    function tunnel:Broken()
+        local origin,broken=self.drawn,false
+        for order,block in pairs(self.blocks) do
+            local index=self.path[order]
+            if index and (not block.Parent or self:Read(origin,index)~=block) then
+                self.boxes[order].Visible=false
+                if self.cells[index]>0 then self.cells[index]=AIR;broken=true end
+            end
+        end
+        if not broken then return end
+        self.dirty=true
+        local root=self.bed and self.bed.Parent and self.open and bridge:Part(ctx.player.Character)
+        if root then
+            self.open=self:Outside(self.cells)
+            self:Finish(root)
+        end
     end
     function tunnel:Draw(path,origin)
         if not self.folder then
@@ -5257,21 +5283,35 @@ return function(ctx)
             local box=self.boxes[order]
             if not box then
                 box=Instance.new("BoxHandleAdornment",self.folder);box.Name="TunnelBlock"
-                box.Adornee=ctx.workspace.Terrain;box.AlwaysOnTop=true;box.ZIndex=3
+                box.AlwaysOnTop=true;box.ZIndex=3
                 box.Size=Vector3.new(CELL+.06,CELL+.06,CELL+.06)
                 box.Transparency=order==1 and .3 or .6
                 self.boxes[order]=box
             end
-            if self.path[order]~=index or self.drawn~=origin then box.CFrame=CFrame.new(world(origin,index)) end
+            -- Attached to the block itself: a destroyed block takes its box away in the same frame.
+            local block=self:Read(origin,index)
+            local part=typeof(block)=="Instance" and bridge:Part(block)
+            if self.path[order]~=index or self.drawn~=origin or self.blocks[order]~=block then
+                self.blocks[order]=block
+                box.Adornee=part or nil
+                if part then
+                    local cell=world(origin,index)
+                    -- Merged map blocks are larger than one cell.
+                    if (part.Position-cell).Magnitude<.1 then box.CFrame=CFrame.new(0,0,0)
+                    else box.CFrame=part.CFrame:ToObjectSpace(CFrame.new(cell)) end
+                end
+            end
             if box.Color3~=color then box.Color3=color end
-            if not box.Visible then box.Visible=true end
+            if box.Visible~=(part~=nil and part~=false) then box.Visible=not box.Visible end
         end
-        for order=#path+1,#self.boxes do self.boxes[order].Visible=false end
+        for order=#path+1,#self.boxes do self.boxes[order].Visible=false;self.boxes[order].Adornee=nil;self.blocks[order]=nil end
         self.path=path;self.drawn=origin
     end
     function tunnel:Begin(now)
         local bed,root=self:Target()
         local tools=bed and self:Tools()
+        if bed and #tools==0 and not bridge:Field("Store") then bridge:LoadStore() end
+        if bed and not bridge:Field("BlockController") then bridge:Discover() end
         if not bed or #tools==0 then self:Clear();return end
         local signature={}
         for _,tool in ipairs(tools) do
@@ -5302,8 +5342,9 @@ return function(ctx)
             index=bridge:BlockIndex(.0008,self);self.indexed=true
         end
         local foot=part.CFrame*Vector3.new(0,0,CELL)
+        self.store=store;self.index=index
         self.dirty=nil;self.nextRead=now+RECHECK
-        self.scan={bed=bed,root=root,tools=tools,origin=origin,index=index,store=store,cursor=1,changed=not self.open,
+        self.scan={bed=bed,root=root,tools=tools,origin=origin,index=index,cursor=1,changed=not self.open,
             foot=(math.round(foot.X/CELL)-x+R)*STRIDE_X+(math.round(foot.Y/CELL)-y-LOW)*SIDE+math.round(foot.Z/CELL)-z+R+1}
     end
     function tunnel:Finish(root)
@@ -5323,13 +5364,9 @@ return function(ctx)
             end
             return
         end
-        local store,index=scan.store,scan.cursor
+        local index=scan.cursor
         while index<=TOTAL do
-            local block
-            if store then
-                local x,y,z=coords(index)
-                block=store:getBlockAt(Vector3.new(origin.X+x,origin.Y+y,origin.Z+z))
-            else block=bridge:PlacedBlock(world(origin,index),scan.index) end
+            local block=self:Read(origin,index)
             local value=AIR
             -- The tag index knows only the root cell of a bed.
             if index==CENTER or index==scan.foot and (scan.index and not block or block and block.Name=="bed") then value=BED
@@ -5344,6 +5381,7 @@ return function(ctx)
     end
     function tunnel:Update()
         if not self.scope then return end
+        if next(self.blocks) then self:Broken() end
         local now=os.clock()
         if now<(self.nextStep or 0) then return end
         local start=now
@@ -5357,6 +5395,9 @@ return function(ctx)
         if self.scope then return end
         self.scope=ctx.host:Scope();self.nextScan=0;self.nextStep=0;self.nextRead=0;self.dirty=true
         local function changed(block)
+            for order,shown in pairs(self.blocks) do
+                if shown==block and not block.Parent then self.boxes[order].Visible=false end
+            end
             local origin=self.origin
             if self.dirty or not self.bed or not origin then return end
             local position=bridge:Position(block)
@@ -5370,7 +5411,7 @@ return function(ctx)
         if not self.scope then return end
         self:Clear()
         if self.indexed then self.indexed=nil;bridge:ReleaseBlocks(self) end
-        self.scope:Close();self.scope=nil;self.folder=nil;self.origin=nil;self.drawn=nil
+        self.scope:Close();self.scope=nil;self.folder=nil;self.origin=nil;self.drawn=nil;self.store=nil;self.index=nil
         table.clear(self.boxes);table.clear(self.cells)
     end
     return tunnel
