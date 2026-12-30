@@ -542,7 +542,7 @@ return {
     tabListEnabled={type="boolean",default=false},
     tabGear={type="boolean",default=false}, tabMaxHP={type="boolean",default=true},
     tabBeds={type="boolean",default=false}, tabChests={type="boolean",default=false},
-    tabEvents={type="boolean",default=false}, tabEventsAlways={type="boolean",default=false},
+    tabEvents={type="boolean",default=false}, tabOres={type="boolean",default=true}, tabEventsAlways={type="boolean",default=false},
     fisher={type="boolean",default=false},
     umaEnabled={type="boolean",default=false},
     umaBind={type="keybind",default="Unknown"},
@@ -588,6 +588,7 @@ return {
     taliyahAimAngle={type="number",min=10,max=180,step=5,default=60},
     taliyahVoid={type="boolean",default=true},
     taliyahDelay={type="number",min=.05,max=2,step=.05,default=.2},
+    cropMelonGuard={type="boolean",default=true},
     cropAuto={type="boolean",default=false},
     cropReach={type="number",min=6,max=9,step=.5,default=9},
     cropDelay={type="number",min=.05,max=2,step=.05,default=.2},
@@ -4174,6 +4175,7 @@ return function(ctx)
     local helper={category="Autokit",eventDriven=true,title="Farmer Helper",enabledKey="cropEnabled",records={},
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
             {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"},{"cropLossAlert","Crop loss alerts"},
+            {"cropMelonGuard","Block melons over 2 emeralds"},
             {"cropAuto","Auto harvest"},{"cropReach","Harvest range (studs)"},{"cropDelay","Harvest delay (s)"}}}
     local kits,cs=ctx.kits,ctx.CollectionService
     local function clock() return ctx.cropClock and ctx.cropClock() or os.clock() end
@@ -4333,12 +4335,83 @@ return function(ctx)
             self.auto:Close();self.auto=nil
         end
     end
+    -- Melon seeds cost 2 emeralds plus 1 for every 6 bought (FarmerCletusUtil). The shop sends each
+    -- purchase through Client:Get("BedwarsPurchaseItem"), so only that remote is wrapped.
+    local MELON_MAX=2
+    local function settled(value)
+        local promise={}
+        function promise:andThen(done) return settled(done and done(value)) end
+        function promise:catch() return self end
+        function promise:finally(done) if done then done() end;return self end
+        return promise
+    end
+    local function guardMelons(client,scope)
+        local guard={}
+        local seen,inflight,at=0,0,0
+        -- Clicks still on their way to the server count too: fast clicking must not slip through.
+        local function price(now)
+            local bought=tonumber(ctx.player:GetAttribute("MelonSeedsPurchased")) or 0
+            if bought>seen then inflight=math.max(0,inflight-(bought-seen)) end
+            seen=bought
+            if now-at>3 then inflight=0 end
+            return 2+math.floor((bought+inflight)/6)
+        end
+        local original,own=client.Get,rawget(client,"Get")
+        local function wrapped(self,name,...)
+            local remote=original(self,name,...)
+            if name~="BedwarsPurchaseItem" or not scope.active or type(remote)~="table" then return remote end
+            return setmetatable({CallServerAsync=function(_,request,...)
+                local melon=type(request)=="table" and request.itemType=="melon_seeds"
+                if melon and scope.active then
+                    local now=clock()
+                    if price(now)>MELON_MAX then guard.denied=true;return settled(false) end
+                    inflight+=1;at=now
+                end
+                local promise=remote:CallServerAsync(request,...)
+                if melon and type(promise)=="table" and type(promise.andThen)=="function" then
+                    local function failed() inflight=math.max(0,inflight-1) end
+                    promise:andThen(function(ok) if not ok then failed() end end,failed)
+                end
+                return promise
+            end},{__index=remote})
+        end
+        rawset(client,"Get",wrapped)
+        scope:Own({Destroy=function() if rawget(client,"Get")==wrapped then rawset(client,"Get",own) end end})
+        return guard
+    end
+    function helper:SyncGuard()
+        local on=self.watch and self.settings.cropMelonGuard
+        if on and not self.guard then
+            local scope=ctx.host:Scope();self.guard=scope
+            local guard
+            local retry,notice=0,-math.huge
+            -- The game's shop thread cannot draw our notification, so this loop does.
+            scope:Connect(ctx.RunService.Heartbeat,function()
+                if guard and not guard.denied then return end
+                local now=clock()
+                if guard then
+                    guard.denied=nil
+                    if now-notice>=2 then
+                        notice=now;ctx.notify("Farmer Helper","Melon seeds blocked: they now cost more than "..MELON_MAX.." emeralds")
+                    end
+                elseif now>=retry then
+                    retry=now+1
+                    local remotes=ctx.bridge:Field("Remotes")
+                    local client=ctx.bridge:Source().Client or type(remotes)=="table" and remotes.Client
+                    if type(client)=="table" and type(client.Get)=="function" then guard=guardMelons(client,scope)
+                    else ctx.bridge:Discover() end
+                end
+            end)
+        elseif not on and self.guard then
+            self.guard:Close();self.guard=nil
+        end
+    end
     function helper:VisibleSetting(key)
         return (key~="cropReach" and key~="cropDelay") or self.settings.cropAuto
     end
     function helper:Changed()
         if not self.settings.cropLossAlert then cancelLosses() end
-        self:SyncAuto()
+        self:SyncAuto();self:SyncGuard()
     end
     local function flushLosses()
         helper.lossTask=nil
@@ -4465,7 +4538,7 @@ return function(ctx)
     function helper:Unwatch()
         self.batch=true
         local watch=self.watch;self.watch=nil
-        self:SyncAuto()
+        self:SyncAuto();self:SyncGuard()
         cancelLosses()
         if watch then watch:Close() end
         for obj in pairs(self.records) do self:Remove(obj) end
@@ -4489,7 +4562,7 @@ return function(ctx)
             kits:Watch(self.watch,"Crop",2,accepts,function(obj) self:Add(obj) end,function(obj) self:Remove(obj) end,true)
             kits:Watch(self.watch,"HarvestableCrop",2,accepts,changed,changed,true)
             self.batch=nil;self:RenderCounter()
-            self:SyncAuto()
+            self:SyncAuto();self:SyncGuard()
         end)
     end
     function helper:Stop()
@@ -6387,7 +6460,7 @@ return function(ctx)
         end
         self.scope:Connect(ctx.Players.PlayerAdded,rosterChanged)
         self.scope:Connect(ctx.Players.PlayerRemoving,rosterChanged)
-        self.events={title="Match Events",enabledKey="tabEvents",options={{"tabEvents","Enabled"}}}
+        self.events={title="Match Events",enabledKey="tabEvents",options={{"tabEvents","Enabled"},{"tabOres","Ore spawn timer"}}}
         function self.events:Start()
             bridge.wantMatchState=true
             tab:Tick()
@@ -7019,13 +7092,24 @@ return function(ctx)
         self:PlaceAll()
     end
     local warningColor=Color3.fromRGB(255,176,48)
-    function tab:Events(events)
+    -- The game never announces ores. The server places a wave every 3 minutes of the match clock.
+    local ORE_PERIOD=180
+    function tab:OreEvent(state)
+        local started=tonumber(state.startTime)
+        if not self.events.settings.tabOres or state.matchState~=1 or not started or started<=0 then return end
+        if ctx.late and ctx.late:Hides("lateOres") then return end
+        local elapsed=ctx.workspace:GetServerTimeNow()-started
+        if elapsed<0 then return end
+        return {name="Ores",time=started+(math.floor(elapsed/ORE_PERIOD)+1)*ORE_PERIOD,image=bridge:ItemImage("iron")}
+    end
+    function tab:Events(events,ore)
         local entries={}
         for id,event in pairs(type(events)=="table" and events or {}) do
             if type(event)=="table" then
                 table.insert(entries,{name=tostring(event.name or id),time=tonumber(event.time),image=event.image})
             end
         end
+        if ore then table.insert(entries,ore) end
         table.sort(entries,function(a,b)
             if a.time==b.time then return a.name<b.name end
             return (a.time or math.huge)<(b.time or math.huge)
@@ -7152,7 +7236,7 @@ return function(ctx)
         local state=(show or enabled) and bridge:MatchGame() or {}
         local previous=#self.cards
         local live=self.liveEvents
-        if show or previous>0 then self:Events(show and state.matchEvents or nil) end
+        if show or previous>0 then self:Events(show and state.matchEvents or nil,show and self:OreEvent(state) or nil) end
         if previous~=#self.cards or live~=self.liveEvents then self.nextScan=nil end
         if enabled then
             local ok,err=pcall(self.UpdateList,self,state)
