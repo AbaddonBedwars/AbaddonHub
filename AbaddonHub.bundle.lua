@@ -387,7 +387,8 @@ return function(runtime, tweens)
         local line=pane(card,"Divider",white,.86,4)
         line.Position=rect(0,18,0,45);line.Size=rect(1,-36,0,1)
         for _,child in ipairs(node:GetChildren()) do
-            if child:IsA("Frame") and not header:IsDescendantOf(child) and not child:GetAttribute("GlassOptions") then
+            if child:IsA("Frame") and not child:GetAttribute("GlassDecoration") and not header:IsDescendantOf(child)
+                and not child:GetAttribute("GlassOptions") then
                 child:SetAttribute("GlassOptions",true)
                 local pad=child:FindFirstChildOfClass("UIPadding") or Instance.new("UIPadding",child)
                 pad.PaddingLeft=UDim.new(0,8);pad.PaddingRight=UDim.new(0,8)
@@ -1041,40 +1042,57 @@ function display.Badge(label,color)
         padding.PaddingLeft=UDim.new(0,6);padding.PaddingRight=UDim.new(0,6)
     end
 end
--- Keep the scale fixed as HP changes. Build the trim only once per bar.
-local function styleTrack(bar,fill,overlay,vertical)
-    local radius=UDim.new(0,vertical and 2 or 4)
+-- Big number of the scanner card; a shield goes on its own line.
+function display.Tile(label,character,humanoid)
+    local health,_,shield=display.Read(character,humanoid)
+    local number=tostring(math.floor(health))
+    local text=number..(shield>0 and "\n+"..math.ceil(shield) or "")
+    if label.Text~=text then label.Text=text end
+    local size=(#number>3 and 18) or (shield>0 and 22) or 26
+    if label.TextSize~=size then label.TextSize=size end
+end
+-- Dark glass rail as in the menu sliders; a near-black theme colour gets a light one.
+function display.Rail(color)
+    if color.R*0.3+color.G*0.59+color.B*0.11<0.2 then return Color3.fromRGB(205,212,219) end
+    return Color3.fromRGB(27,28,31)
+end
+-- Horizontal HUD bars: smooth rounded rail with a hairline edge and a soft sheen, no divisions.
+local function styleRail(bar,fill,overlay)
     for _,surface in ipairs({bar,fill,overlay}) do
         surface.BorderSizePixel=0
         local corner=surface:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",surface)
-        corner.CornerRadius=radius
+        corner.CornerRadius=UDim.new(1,0)
+    end
+    local rim=Instance.new("UIStroke",bar)
+    rim.Name="TrackRim";rim.Color=Color3.new(1,1,1);rim.Thickness=1;rim.Transparency=0.8
+    for _,surface in ipairs({fill,overlay}) do
+        local sheen=Instance.new("UIGradient",surface);sheen.Name="Sheen";sheen.Rotation=90
+        sheen.Color=ColorSequence.new(Color3.new(1,1,1),Color3.fromRGB(196,203,211))
+    end
+end
+-- World ESP keeps a divided vertical scale: it has to be read at a distance.
+local function styleTrack(bar,fill,overlay)
+    for _,surface in ipairs({bar,fill,overlay}) do
+        surface.BorderSizePixel=0
+        local corner=surface:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",surface)
+        corner.CornerRadius=UDim.new(0,2)
     end
     local rim=Instance.new("UIStroke",bar)
     rim.Name="TrackRim";rim.Color=Color3.fromRGB(10,14,24)
     rim.Thickness=1;rim.Transparency=0.22
     local scale=Instance.new("Frame")
     scale.Name="HealthScale";scale.BackgroundTransparency=1;scale.Size=UDim2.new(1,0,1,0);scale.ZIndex=3
-    local function line(parent,name,size,position,color,alpha)
+    local function line(parent,name,position,color,alpha)
         local f=Instance.new("Frame");f.Name="HPTrim";f.BorderSizePixel=0
-        f.Size=size;f.Position=position;f.BackgroundColor3=color;f.BackgroundTransparency=alpha;f.ZIndex=3
+        f.Size=UDim2.new(1,0,0,1);f.Position=position;f.BackgroundColor3=color;f.BackgroundTransparency=alpha;f.ZIndex=3
         f.Parent=parent
         return f
     end
     scale.Parent=bar
-    local count=vertical and 4 or 10
-    for i=1,count-1 do
-        local t=i/count
-        local width=(not vertical and t==0.5) and 2 or 1
-        local tick=line(scale,"Tick",vertical and UDim2.new(1,0,0,1) or UDim2.new(0,width,1,0),
-            vertical and UDim2.new(0,0,t,0) or UDim2.new(t,0,0,0),Color3.fromRGB(12,16,26),t==0.5 and 0.2 or 0.5)
-        tick.AnchorPoint=vertical and Vector2.new(0,0.5) or Vector2.new(0.5,0)
+    for i=1,3 do
+        line(scale,"Tick",UDim2.new(0,0,i/4,0),Color3.fromRGB(12,16,26),i==2 and 0.2 or 0.5).AnchorPoint=Vector2.new(0,0.5)
     end
-    if not vertical then
-        line(scale,"Highlight",UDim2.new(1,-8,0,2),UDim2.new(0,4,0,1),Color3.new(1,1,1),0.69)
-        line(scale,"Shade",UDim2.new(1,-8,0,2),UDim2.new(0,4,1,-3),Color3.new(0,0,0),0.78)
-    end
-    line(overlay,"ShieldEdge",vertical and UDim2.new(1,0,0,1) or UDim2.new(0,2,1,0),
-        vertical and UDim2.new(0,0,1,-1) or UDim2.new(),Color3.fromRGB(30,89,149),0.1)
+    line(overlay,"ShieldEdge",UDim2.new(0,0,1,-1),Color3.fromRGB(30,89,149),0.1)
 end
 local verticalState=setmetatable({},{__mode="k"})
 function display.Bar(bar,character,humanoid,color,vertical,ratio)
@@ -1101,7 +1119,14 @@ function display.Bar(bar,character,humanoid,color,vertical,ratio)
         overlay.BorderSizePixel=0;overlay.BackgroundTransparency=0;overlay.ZIndex=2
         Instance.new("UICorner",overlay).CornerRadius=UDim.new(1,0)
     end
-    if fill and not bar:FindFirstChild("HealthScale") then styleTrack(bar,fill,overlay,vertical) end
+    if fill and not bar:FindFirstChild("TrackRim") then
+        (vertical and styleTrack or styleRail)(bar,fill,overlay)
+    end
+    if not vertical then
+        local rail=display.Rail(color)
+        if bar.BackgroundColor3~=rail then bar.BackgroundColor3=rail end
+        bar.BackgroundTransparency=0.15
+    end
     overlay.BackgroundColor3=(color.G>0.74 and color.B>0.74) and Color3.fromRGB(45,101,197) or Color3.fromRGB(152,225,255)
     overlay.AnchorPoint=vertical and Vector2.new(0,0) or Vector2.new(1,0)
     overlay.Position=vertical and UDim2.new(0,0,0,0) or UDim2.new(1,0,0,0)
@@ -3347,7 +3372,7 @@ return function(ctx)
             end
         end
         record.strip.Visible=#items>0
-        record.strip.Size=UDim2.new(1,0,0,#items>0 and pixels or 0)
+        record.strip.Size=UDim2.new(1,-(record.inset or 0),0,#items>0 and pixels or 0)
         return #items>0 and pixels+4 or 0
     end
     local function cached(frame,record,name)
@@ -3360,12 +3385,14 @@ return function(ctx)
     function info:ScannerHealth(frame,character,humanoid)
         local text=cached(frame,self:Record(frame),"HPText")
         if not text then return end
-        local hp,_,shield=ctx.host.health.Read(character,humanoid)
-        text.Text=math.floor(hp)..(shield>0 and " + "..math.ceil(shield) or "")
+        ctx.host.health.Tile(text,character,humanoid)
     end
     function info:Scanner(player,frame,sample)
         local record=self:Record(frame)
-        record.scanner=true
+        if not record.scanner then
+            record.scanner=true;record.inset=20
+            record.strip:FindFirstChildOfClass("UIListLayout").HorizontalAlignment=Enum.HorizontalAlignment.Left
+        end
         local settings=ctx.host.features.TargetScanner.settings
         local items={}
         if sample then
@@ -3379,32 +3406,44 @@ return function(ctx)
             if kit then table.insert(items,kit) end
         elseif player then items=self:Items(player,true) end
         local height=self:Strip(record,items,42)
-        local y=4
+        -- Gear on top, name and bar below it, HP in one large tile on the right.
+        local health=settings.scannerHealth
+        local pad,rail=10,8
+        local left=math.max(150,#items*45-3)
+        local below=(settings.scannerName and 18 or 0)+(health and rail+(settings.scannerName and 4 or 0) or 0)
+        local gear=#items>0 and 42+(below>0 and 8 or 0) or 0
+        local content=math.max(gear+below,health and 46 or 0)
+        local y=pad+(content-gear-below)/2
+        record.strip.Position=UDim2.new(0,pad,0,y)
+        y=y+gear
         local name=frame:FindFirstChild("NameLabel")
         if name then
-            name.Visible=settings.scannerName;name.Position=UDim2.new(0,6,0,y)
+            name.Visible=settings.scannerName
+            name.Position=UDim2.new(0,pad,0,y);name.Size=UDim2.new(0,left,0,18)
+            name.TextXAlignment=Enum.TextXAlignment.Left
             if sample then name.Text=sample.name or "player" end
         end
-        if settings.scannerName then y=y+28 end
+        if settings.scannerName then y=y+22 end
         local fill=cached(frame,record,"HPFill")
-        if fill then fill.Parent.Visible=settings.scannerHealth;fill.Parent.Position=UDim2.new(0.05,0,0,y+18) end
+        if fill then
+            local bar=fill.Parent
+            bar.Visible=health;bar.Position=UDim2.new(0,pad,0,y);bar.Size=UDim2.new(0,left,0,rail)
+        end
         local hpText=cached(frame,record,"HPText")
         if hpText then
-            -- Reserve a caption row inside the card, immediately above the bar.
             if record.caption~=hpText then
-                record.caption=hpText;record.captionY=nil
+                record.caption=hpText
                 hpText.Parent=frame;hpText:SetAttribute("HPBadge",nil)
-                hpText.AnchorPoint=Vector2.new(0.5,0)
-                hpText.Size=UDim2.new(1,-12,0,16);hpText.AutomaticSize=Enum.AutomaticSize.None
-                hpText.BackgroundTransparency=1
-                local corner=hpText:FindFirstChildOfClass("UICorner");if corner then corner:Destroy() end
+                hpText.AnchorPoint=Vector2.new(0,0);hpText.AutomaticSize=Enum.AutomaticSize.None
+                hpText.TextWrapped=false;hpText.BorderSizePixel=0
+                hpText.TextXAlignment=Enum.TextXAlignment.Center;hpText.TextYAlignment=Enum.TextYAlignment.Center
+                local corner=hpText:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",hpText)
+                corner.CornerRadius=UDim.new(0,8)
                 local padding=hpText:FindFirstChildOfClass("UIPadding");if padding then padding:Destroy() end
             end
-            if hpText.Visible~=settings.scannerHealth then hpText.Visible=settings.scannerHealth end
-            if record.captionY~=y then hpText.Position=UDim2.new(0.5,0,0,y);record.captionY=y end
+            hpText.Visible=health
+            hpText.Position=UDim2.new(0,pad+left+pad,0,pad);hpText.Size=UDim2.new(0,66,0,content)
         end
-        if settings.scannerHealth then y=y+45 end
-        record.strip.Position=UDim2.new(0,0,0,y)
         local character=sample and sample.character or player and player.Character
         local humanoid
         if sample then humanoid=sample.humanoid
@@ -3415,8 +3454,8 @@ return function(ctx)
         if record.scannerBg~=style.background or record.scannerAccent~=style.accent or record.scannerSlots~=#record.slots then
             self:ScannerTheme(frame,record)
         end
-        local width=math.max(200,#items>0 and #items*45-3+16 or 0)
-        ctx.host:HUD(frame,(player~=nil or sample~=nil) and (y>4 or height>0),width,(player or sample) and y+height+4 or 0)
+        local visible=(player~=nil or sample~=nil) and content>0
+        ctx.host:HUD(frame,visible,pad+left+pad+(health and 66+pad or 0),visible and content+pad*2 or 0)
     end
     function info:ScannerTheme(frame,record)
         local style=ctx.style()
@@ -3424,18 +3463,19 @@ return function(ctx)
         local foreground=ctx.host:Contrast(style.background)
         local name=frame:FindFirstChild("NameLabel")
         if name then
-            name.TextColor3=foreground;name.TextSize=18
+            name.TextColor3=foreground;name.TextSize=12
             name.TextStrokeTransparency=1
         end
         local fill=cached(frame,record,"HPFill")
         if fill then
             fill.BackgroundColor3=style.accent
             local bar=fill.Parent
-            bar.BackgroundColor3=ctx.host:Contrast(style.accent);bar.BackgroundTransparency=0
+            bar.BackgroundColor3=ctx.host.health.Rail(style.accent);bar.BackgroundTransparency=0.15
         end
         local text=cached(frame,self:Record(frame),"HPText")
         if text then
-            text.TextColor3=foreground;text.TextSize=14;text.TextStrokeTransparency=1
+            text.BackgroundColor3=style.background;text.BackgroundTransparency=0.15
+            text.TextColor3=foreground;text.TextStrokeTransparency=1
         end
         for _,slot in ipairs(record.slots) do
             slot.Frame.BackgroundColor3=style.background;slot.Frame.BackgroundTransparency=0.15
@@ -5512,7 +5552,7 @@ return function(ctx)
         local detailLayout=Instance.new("UIListLayout",detail);detailLayout.Padding=UDim.new(0,8);detailLayout.SortOrder=Enum.SortOrder.LayoutOrder
         self.name=self:Label(detail,"Identity","Select a player",26,19);self.name.LayoutOrder=1;self.name.TextWrapped=true;self.name.AutomaticSize=Enum.AutomaticSize.Y
         self.health=self:Label(detail,"Health","",24);self.health.LayoutOrder=2
-        self.bar=Instance.new("Frame",detail);self.bar.Name="HealthBar";self.bar.Size=UDim2.new(1,-4,0,16);self.bar.BorderSizePixel=0;self.bar.LayoutOrder=3
+        self.bar=Instance.new("Frame",detail);self.bar.Name="HealthBar";self.bar.Size=UDim2.new(1,-4,0,8);self.bar.BorderSizePixel=0;self.bar.LayoutOrder=3
         Instance.new("UICorner",self.bar).CornerRadius=UDim.new(1,0)
         local fill=Instance.new("Frame",self.bar);fill.Name="HPFill";fill.Size=UDim2.new(1,0,1,0);fill.BorderSizePixel=0
         Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
@@ -5875,7 +5915,7 @@ return function(ctx)
             panel.title.TextColor3=host:Contrast(panel.frame.BackgroundColor3)
             panel.count.TextColor3=host:Contrast(panel.card);panel.tag.TextColor3=panel.title.TextColor3
         end
-        self.bar.BackgroundColor3=host:Contrast(style.accent)
+        self.bar.BackgroundColor3=host.health.Rail(style.accent)
         for _,button in ipairs({self.stopHudButton,self.spectateButton,self.inventoryDiagnostics}) do button.BackgroundColor3=style.accent;button.BackgroundTransparency=0.25;button.TextColor3=host:Contrast(style.accent) end
         self.spectateHUD.BackgroundColor3=style.background;self.spectateHUD.BackgroundTransparency=style.transparency
         self.spectateName.TextColor3=host:Contrast(style.background)
@@ -8984,7 +9024,7 @@ return function(ctx)
         local hp=host:Text(frame,"HPText","",UDim2.new(0,72,0,22),UDim2.new(1,-76,0,2),13)
         hp.TextXAlignment=Enum.TextXAlignment.Right
         local bar=Instance.new("Frame",frame)
-        bar.Size=UDim2.new(1,-58,0,13);bar.Position=UDim2.new(0,54,0,29);bar.BorderSizePixel=0
+        bar.Size=UDim2.new(1,-58,0,8);bar.Position=UDim2.new(0,54,0,32);bar.BorderSizePixel=0
         Instance.new("UICorner",bar).CornerRadius=UDim.new(1,0)
         local fill=Instance.new("Frame",bar);fill.Name="HPFill";fill.BorderSizePixel=0
         Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
@@ -8999,7 +9039,6 @@ return function(ctx)
         if row.hpValue==hp and row.maximum==maxHP and row.shield==shield and row.accent==style.accent then return end
         row.hpValue,row.maximum,row.shield,row.accent=hp,maxHP,shield,style.accent
         row.hp.Text=host.health.Compact(character,humanoid)
-        row.bar.BackgroundColor3=host:Contrast(style.accent)
         host.health.Bar(row.bar,character,humanoid,style.accent,false)
     end
 
@@ -13854,7 +13893,7 @@ runtime.updateTargetHUD=function(tick)
 
                 local hpText = nodes.text
                 if hpText then
-                    hpText.Text = math.floor(baseHealth)..(shield>0 and " + "..math.ceil(shield) or "")
+                    featureFactories.HealthDisplay.Tile(hpText,currentTarget.Parent,hum)
                 end
 
                 -- Перевірка урону → запуск обертання
