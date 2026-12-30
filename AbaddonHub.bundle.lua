@@ -589,6 +589,10 @@ return {
     taliyahVoid={type="boolean",default=true},
     taliyahDelay={type="number",min=.05,max=2,step=.05,default=.2},
     cropMelonGuard={type="boolean",default=true},
+    cropBombBind={type="keybind",default="Unknown"},
+    cropBombAim={type="boolean",default=false},
+    cropBombAngle={type="number",min=10,max=180,step=5,default=60},
+    cropBombVoid={type="boolean",default=true},
     cropAuto={type="boolean",default=false},
     cropReach={type="number",min=6,max=9,step=.5,default=9},
     cropDelay={type="number",min=.05,max=2,step=.05,default=.2},
@@ -1698,7 +1702,12 @@ return function(ctx, factories)
     ctx.runtime.bosses=factories.Bosses(ctx)
     ctx.late=factories.LateGame(ctx);host:Register("LateGame",ctx.late)
     ctx.aim=factories.ProjectileAim(ctx)
-    ctx.chickenAim=factories.ChickenAim(ctx)
+    ctx.throwAim=function(spec) return factories.ChickenAim(ctx,spec) end
+    ctx.chickenAim=ctx.throwAim({kind="chicken",lifetime=3,velocity=60,
+        aim="taliyahAim",angle="taliyahAimAngle",void="taliyahVoid",
+        title="Taliyah Helper",notice="Throw blocked: the chicken could fall into the void",
+        meta=function() return "deploy_chicken",50 end})
+    ctx.pumpkins=factories.PumpkinThrow(ctx)
     if ctx.runtime.espGui then
         ctx.overlay=factories.SharedESP(ctx,ctx.runtime.espGui);ctx.runtime.overlay=ctx.overlay
     end
@@ -1715,6 +1724,7 @@ return function(ctx, factories)
         if key==uma.settings.umaBind and ctx.kits:HasLocalKit("spirit_summoner") then
             host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
         end
+        if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
     local visual={TeamHP=true,StorageESP=true,BedPlates=true,ItemESP=true,CropESP=true,BeehiveESP=true,DraftKitDisplay=true}
@@ -4176,6 +4186,8 @@ return function(ctx)
         options={{"cropEnabled","Enabled"},{"cropGrowing","Growing"},{"cropReady","Ready"},
             {"cropOwn","Only my crops"},{"cropTimer","Growth timer"},{"cropWidget","Crop counter"},{"cropLossAlert","Crop loss alerts"},
             {"cropMelonGuard","Block melons over 2 emeralds"},
+            {"cropBombBind","Throw pumpkin at enemy"},{"cropBombAim","Aim manual pumpkin throws"},
+            {"cropBombAngle","Aim angle (degrees)"},{"cropBombVoid","Block pumpkins into the void"},
             {"cropAuto","Auto harvest"},{"cropReach","Harvest range (studs)"},{"cropDelay","Harvest delay (s)"}}}
     local kits,cs=ctx.kits,ctx.CollectionService
     local function clock() return ctx.cropClock and ctx.cropClock() or os.clock() end
@@ -4406,12 +4418,15 @@ return function(ctx)
             self.guard:Close();self.guard=nil
         end
     end
+    function helper:SyncBombs()
+        ctx.pumpkins:Sync(self.watch and self.settings or nil)
+    end
     function helper:VisibleSetting(key)
         return (key~="cropReach" and key~="cropDelay") or self.settings.cropAuto
     end
     function helper:Changed()
         if not self.settings.cropLossAlert then cancelLosses() end
-        self:SyncAuto();self:SyncGuard()
+        self:SyncAuto();self:SyncGuard();self:SyncBombs()
     end
     local function flushLosses()
         helper.lossTask=nil
@@ -4538,7 +4553,7 @@ return function(ctx)
     function helper:Unwatch()
         self.batch=true
         local watch=self.watch;self.watch=nil
-        self:SyncAuto();self:SyncGuard()
+        self:SyncAuto();self:SyncGuard();self:SyncBombs()
         cancelLosses()
         if watch then watch:Close() end
         for obj in pairs(self.records) do self:Remove(obj) end
@@ -4562,7 +4577,7 @@ return function(ctx)
             kits:Watch(self.watch,"Crop",2,accepts,function(obj) self:Add(obj) end,function(obj) self:Remove(obj) end,true)
             kits:Watch(self.watch,"HarvestableCrop",2,accepts,changed,changed,true)
             self.batch=nil;self:RenderCounter()
-            self:SyncAuto();self:SyncGuard()
+            self:SyncAuto();self:SyncGuard();self:SyncBombs()
         end)
     end
     function helper:Stop()
@@ -10799,7 +10814,8 @@ return function(ctx)
     local aim={providers={}}
     local kinds={fishing_rod="fish",fishing_rod_1="fish",fishing_rod_2="fish",fishing_rod_3="fish",
         fisherman_bobber="fish",spirit_staff="uma",attack_spirit="uma",heal_spirit="uma",
-        chicken_deploy="chicken",deploy_chicken="chicken"}
+        chicken_deploy="chicken",deploy_chicken="chicken",
+        pumpkin_bomb_1="pumpkin",pumpkin_bomb_2="pumpkin",pumpkin_bomb_3="pumpkin"}
     local function nameOf(item)
         if type(item)=="string" then return item end
         if typeof(item)=="Instance" then return item.Name end
@@ -10945,13 +10961,14 @@ return function(ctx)
 end
     end)()
     factories.ChickenAim = (function()
--- Chicken throws for Taliyah Helper: direction to the enemy nearest the crosshair and a void check for every throw.
-return function(ctx)
+-- Arc throws of Taliyah Helper (chickens) and Farmer Helper (pumpkins): direction to the enemy nearest the
+-- crosshair and a void check for every throw. spec names the projectile kind, its numbers and its setting keys.
+return function(ctx,spec)
     local bridge,aim,cs,world=ctx.bridge,ctx.aim,ctx.CollectionService,ctx.workspace
     local V=Vector3.new
     local down=V(0,-1,0)
     local chicken={settings={}}
-    local lifetime,drop=3,40
+    local lifetime,drop=spec.lifetime,40
     -- ProjectileUtil spawns the model beside the launch point, relative to its direction.
     local function spawnPoint(origin,unit)
         local flat=math.sqrt(unit.X*unit.X+unit.Z*unit.Z)
@@ -11036,9 +11053,10 @@ return function(ctx)
     end
     local function numbers(handler)
         local all=bridge:Field("ProjectileMeta")
-        local meta=type(all)=="table" and all.deploy_chicken or {}
-        return (tonumber(meta.launchVelocity) or 60)*(tonumber(handler.velocityMultiplier) or 1),
-            (tonumber(meta.gravitationalAcceleration) or 50)*(tonumber(handler.gravityMultiplier) or 1)
+        local name,gravity=spec.meta(handler)
+        local meta=type(all)=="table" and all[name] or {}
+        return (tonumber(meta.launchVelocity) or spec.velocity)*(tonumber(handler.velocityMultiplier) or 1),
+            (tonumber(meta.gravitationalAcceleration) or gravity)*(tonumber(handler.gravityMultiplier) or 1)
     end
     local function solve(origin,body,v,g,high)
         local pos=body.root.Position
@@ -11068,7 +11086,8 @@ return function(ctx)
         end
     end
     function chicken:LaunchTarget(origin,handler,prediction)
-        if not self.settings.taliyahAim then return end
+        -- A forced handler comes from our own key press, not from the player's click.
+        if not self.settings[spec.aim] and not handler.forced then return end
         local camera=ctx.camera()
         if not camera then return end
         local v,g=numbers(handler)
@@ -11076,12 +11095,12 @@ return function(ctx)
         local now=os.clock()
         local cache=self.cache
         if prediction and cache and now-cache.at<.05 and (cache.origin-origin).Magnitude<.05
-            and cache.v==v and cache.look==camera.CFrame.LookVector then
+            and cache.v==v and cache.g==g and cache.look==camera.CFrame.LookVector then
             return cache.unit and origin+cache.unit*50
         end
         local list,params=bodies()
         local eye,look=camera.CFrame.Position,camera.CFrame.LookVector
-        local limit=math.cos(math.rad(self.settings.taliyahAimAngle/2))
+        local limit=math.cos(math.rad(self.settings[spec.angle]/2))
         local targets={}
         for _,body in ipairs(list) do
             local away=body.root.Position-eye
@@ -11097,12 +11116,12 @@ return function(ctx)
             unit=self:Shot(origin,body,v,g,list,params)
             if unit then break end
         end
-        self.cache={at=now,origin=origin,look=look,v=v,unit=unit}
+        self.cache={at=now,origin=origin,look=look,v=v,g=g,unit=unit}
         return unit and origin+unit*50
     end
     -- Runs after the game computed the launch, for aimed and manual throws alike.
-    function chicken:Filter(result,_,prediction)
-        if not self.settings.taliyahVoid or type(result)~="table" then return result end
+    function chicken:Filter(result,handler,prediction)
+        if type(result)~="table" or not self.settings[spec.void] and not handler.forced then return result end
         local origin,velocity,g=result.positionFrom,result.initialVelocity,result.gravitationalAcceleration
         local now=os.clock()
         local old=self.checked
@@ -11121,17 +11140,121 @@ return function(ctx)
             return hidden
         end
         if now-(self.noticeAt or -9)>1.5 then
-            self.noticeAt=now;ctx.notify("Taliyah Helper","Throw blocked: the chicken could fall into the void")
+            self.noticeAt=now;ctx.notify(spec.title,spec.notice)
         end
     end
     function chicken:Sync(settings)
         self.cache,self.checked=nil,nil
         if settings then self.settings=settings end
-        local on=settings and (settings.taliyahAim or settings.taliyahVoid)
-        if on and aim.providers.chicken~=self then aim:Subscribe("chicken",self)
-        elseif not on and aim.providers.chicken==self then aim:Subscribe("chicken",nil) end
+        local on=settings and (settings[spec.aim] or settings[spec.void] or spec.bind and settings[spec.bind]~="Unknown")
+        if on and aim.providers[spec.kind]~=self then aim:Subscribe(spec.kind,self)
+        elseif not on and aim.providers[spec.kind]==self then aim:Subscribe(spec.kind,nil) end
     end
     return chicken
+end
+    end)()
+    factories.PumpkinThrow = (function()
+-- One key press for Farmer Helper: take a Jack o'Boom, throw it at the enemy nearest the crosshair, return to the old slot.
+return function(ctx)
+    local bridge,aim=ctx.bridge,ctx.aim
+    -- Largest first. A heavier pumpkin flies less far, so a smaller one may still reach the target.
+    local bombs={"pumpkin_bomb_3","pumpkin_bomb_2","pumpkin_bomb_1"}
+    local gravity={pumpkin_bomb_1=65,pumpkin_bomb_2=75,pumpkin_bomb_3=85}
+    local launch=Vector3.new(0,2,0)
+    local provider=ctx.throwAim({kind="pumpkin",lifetime=2.8,velocity=100,
+        aim="cropBombAim",angle="cropBombAngle",void="cropBombVoid",bind="cropBombBind",
+        title="Farmer Helper",notice="Throw blocked: the pumpkin could fall into the void",
+        meta=function(handler)
+            local name=gravity[handler.projectile] and handler.projectile or aim:Hand()
+            return name,gravity[name] or 75
+        end})
+    local throw={provider=provider}
+    local said=-math.huge
+    local function say(text)
+        local now=os.clock()
+        if now-said<1 then return end
+        said=now;ctx.notify("Farmer Helper",text)
+    end
+    -- The fields ProjectileHandler.new would set for a fully charged throw.
+    local function handlerFor(name,source)
+        return {projectile=name,gravityMultiplier=1,velocityMultiplier=1,fromPositionOffset=launch,
+            drawDurationSeconds=source and source.maxStrengthChargeSec or .25,player=ctx.player,forced=true,
+            getProjectileMeta=function(self)
+                local all=bridge:Field("ProjectileMeta")
+                return type(all)=="table" and all[self.projectile] or {launchVelocity=100,gravitationalAcceleration=gravity[self.projectile],
+                    lifetimeSec=2.8,predictionLifetimeSec=2}
+            end}
+    end
+    function throw:Cancel()
+        local job=self.job
+        if not job then return end
+        self.job=nil
+        job.scope:Close()
+        -- A slot chosen by the player in the meantime stays selected.
+        local state=job.back and bridge:ToolState()
+        if state and state.slot==job.slot then bridge:SwitchHotbar(job.back) end
+    end
+    function throw:Fire(job,tool)
+        local origin=aim:Origin(tool,job.handler)
+        local target=origin and provider:LaunchTarget(origin,job.handler,false)
+        if not target then say("No safe throw at an enemy near the crosshair");return end
+        job.handler.targetPoint=target
+        local ok,err=pcall(aim.pc.launchProjectile,aim.pc,job.name,job.name,job.handler,tool,job.source)
+        if not ok then warn("[AbaddonHub PumpkinThrow] "..tostring(err)) end
+        return ok
+    end
+    function throw:Step(job)
+        local now=os.clock()
+        if not bridge:Alive(ctx.player) or now>job.deadline then self:Cancel();return end
+        if job.fired then
+            if now-job.fired>=.2 then self:Cancel() end
+            return
+        end
+        local name,tool=aim:Hand()
+        if name~=job.name or not tool then job.held=nil;return end
+        -- The server expects the item to be held as long as a full charge takes.
+        job.held=job.held or now
+        if now-job.held<(job.handler.drawDurationSeconds or .25) then return end
+        if self:Fire(job,tool) then job.fired=now;job.deadline=now+1 else self:Cancel() end
+    end
+    function throw:Press()
+        if not self.settings or self.job or not bridge:Alive(ctx.player) then return end
+        aim:Refresh()
+        if not aim.pc or type(aim.pc.launchProjectile)~="function" then bridge:Discover();say("The throw is not ready yet, try again");return end
+        local state=bridge:ToolState()
+        local slots={}
+        for index,entry in pairs(state and state.hotbar or {}) do
+            local item=type(entry)=="table" and entry.item
+            if type(item)=="table" and gravity[item.itemType] then slots[item.itemType]=index-1 end
+        end
+        if not next(slots) then say("No Jack o'Boom in the hotbar");return end
+        for _,name in ipairs(bombs) do
+            if slots[name] then
+                local meta=bridge:ItemMetadata(name)
+                local source=meta and meta.projectileSource
+                local handler=handlerFor(name,source)
+                local origin=aim:Origin(nil,handler)
+                -- Checked before touching the hotbar, and again from the real launch point.
+                if source and origin and provider:LaunchTarget(origin,handler,false) then
+                    local job={name=name,source=source,handler=handler,slot=slots[name],deadline=os.clock()+1.5,scope=ctx.host:Scope()}
+                    self.job=job
+                    if state.slot~=job.slot then
+                        job.back=state.slot
+                        if not bridge:SwitchHotbar(job.slot) then self:Cancel();return end
+                    end
+                    job.scope:Connect(ctx.RunService.Heartbeat,function() if self.job==job then self:Step(job) end end)
+                    return
+                end
+            end
+        end
+        say("No safe throw at an enemy near the crosshair")
+    end
+    function throw:Sync(settings)
+        self.settings=settings
+        if not settings then self:Cancel() end
+        provider:Sync(settings)
+    end
+    return throw
 end
     end)()
     factories.FishTarget = (function()
