@@ -14295,7 +14295,6 @@ local function createMainHud()
                     or mainHudPing < 150 and Color3.fromRGB(219,229,238) or Color3.fromRGB(184,188,194)
                 if previousAccent~=currentThemeColor then
                 previousAccent=currentThemeColor
-                accent.BackgroundColor3 = currentThemeColor
                 nameLabel.TextColor3 = currentThemeColor
                 fpsLbl.TextColor3 = currentThemeColor
                 pingLbl.TextColor3 = currentThemeColor
