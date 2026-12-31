@@ -494,7 +494,7 @@ return function(runtime, tweens)
         end
     end
     local panels={HudFrame=true,StaffStats_Main=true,TaliyahPredictor_Main=true,TargetInfoFrame=true,
-        TeamHp_HUD=true,FarmerCrops_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
+        TeamHp_HUD=true,FarmerCrops_HUD=true,BarbarianRage_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
         Notification=true,NotificationBadge=true,Confirmation=true,SpectateHUD=true,Timings=true}
     local counts={FpsVal=true,PingVal=true,HWID=true,Count=true,Time=true}
     function skin:Observe(o)
@@ -557,6 +557,8 @@ return {
     vulcanCone={type="number",min=3,max=30,step=1,default=8},
     vulcanTurn={type="number",min=60,max=720,step=10,default=300},
     vulcanRange={type="number",min=50,max=450,step=10,default=250},
+    barbarian={type="boolean",default=false},
+    barbarianHits={type="boolean",default=true},
     raven={type="boolean",default=false},
     ravenDetonate={type="boolean",default=true},
     ravenAvoid={type="boolean",default=true},
@@ -1748,7 +1750,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","UmaCorrector","FarLabels"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","BarbarianHelper","UmaCorrector","FarLabels"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -1993,6 +1995,7 @@ return function(ctx: any)
             }
             if (self.wantTools or self.wantMatchState or self.wantInventory) and not self.modules.Store then self:LoadStore() end
             if self.wantTools then known.Knit={"client","knit"} end
+            if self.wantRage then known.BarbarianKit={"shared","games","bedwars","kit","kits","barbarian","barbarian-kit"} end
             if self.wantDamage then
                 known.ZapNetworking={"client","lib","network"}
                 known.CombatConstant={"shared","combat","combat-constant"}
@@ -13199,6 +13202,168 @@ return function(ctx)
     return f
 end
     end)()
+    factories.BarbarianHelper = (function()
+-- Rage of the local Barbarian: how much is left to the next sword. The server counts it in the player attribute
+-- BarbarianRageLevel; the sword steps come from the game's own table. Nothing is polled, the widget follows the attribute.
+return function(ctx)
+    local helper={category="Autokit",eventDriven=true,title="Barbarian Helper",enabledKey="barbarian",
+        options={{"barbarian","Enabled"},{"barbarianHits","Show hits left"}}}
+    local kits=ctx.kits
+    local attribute="BarbarianRageLevel"
+    -- Used until the game's table is loaded.
+    local known={{rage=0,item="wood_sword"},{rage=80,item="stone_sword"},{rage=260,item="iron_sword"},
+        {rage=660,item="diamond_sword"},{rage=1240,item="rageblade"}}
+    local images={wood_sword="rbxassetid://77272345986931",stone_sword="rbxassetid://137384330544130",
+        iron_sword="rbxassetid://105003818556151",diamond_sword="rbxassetid://101367062745506",rageblade="rbxassetid://82979531402833"}
+    local function steps()
+        local kit=ctx.bridge:Field("BarbarianKit")
+        local list=type(kit)=="table" and kit.SwordProgression
+        if type(list)~="table" or #list<2 then return known end
+        local last=-1
+        for _,step in ipairs(list) do
+            if type(step)~="table" or type(step.rage)~="number" or type(step.item)~="string" or step.rage<=last then return known end
+            last=step.rage
+        end
+        return list
+    end
+    local function rage()
+        local value=tonumber(ctx.player:GetAttribute(attribute))
+        return value and value==value and math.max(value,0) or 0
+    end
+    -- Current step, the next one or nil with the last sword.
+    local function progress(value)
+        local list=steps()
+        local current,following=list[1],nil
+        for _,step in ipairs(list) do
+            if step.rage<=value then current=step else following=step;break end
+        end
+        return current,following
+    end
+    local function title(item)
+        return (item:gsub("_"," "):gsub("(%a)(%w*)",function(a,b) return a:upper()..b end))
+    end
+    local function image(item) return ctx.bridge:ItemImage(item) or images[item] or "" end
+
+    -- The next hits give about as much as the last ones with the same sword.
+    local gains={}
+    local function hits(left)
+        if #gains==0 then return end
+        local sum=0
+        for _,gain in ipairs(gains) do sum+=gain end
+        return math.ceil(left/(sum/#gains))
+    end
+    function helper:Gained()
+        local value=rage()
+        local before=self.last or value
+        self.last=value
+        if value<before or progress(value)~=progress(before) then table.clear(gains)
+        elseif value>before then
+            table.insert(gains,value-before)
+            if #gains>5 then table.remove(gains,1) end
+        end
+        self:Render()
+    end
+
+    function helper:Build()
+        local scope=ctx.host:Scope()
+        local frame=scope:Own(Instance.new("Frame"))
+        frame.Name="BarbarianRage_HUD";frame.BorderSizePixel=0;frame.Visible=false
+        frame.Size=UDim2.new(0,264,0,62)
+        frame.Position=(ctx.widgetPosition and ctx.widgetPosition(frame.Name)) or UDim2.new(.5,-132,.68,0)
+        Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10)
+        local function icon(name,x)
+            local o=Instance.new("ImageLabel",frame)
+            o.Name=name;o.BackgroundTransparency=1;o.ScaleType=Enum.ScaleType.Fit;o.ZIndex=3
+            o.Size=UDim2.new(0,34,0,34);o.Position=UDim2.new(0,x,0,14)
+            return o
+        end
+        local view={frame=frame,scope=scope,now=icon("Sword",8),next=icon("NextSword",222)}
+        view.label=ctx.host:Text(frame,"Left","",UDim2.new(1,-100,0,20),UDim2.new(0,50,0,6),15)
+        view.detail=ctx.host:Text(frame,"Rage","",UDim2.new(1,-100,0,14),UDim2.new(0,50,0,42),11)
+        for _,label in ipairs({view.label,view.detail}) do label.ZIndex=4;label.TextTruncate=Enum.TextTruncate.AtEnd end
+        local track=Instance.new("Frame",frame)
+        track.Name="Track";track.BorderSizePixel=0;track.Size=UDim2.new(1,-100,0,8);track.Position=UDim2.new(0,50,0,30);track.ZIndex=3
+        Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
+        local rim=Instance.new("UIStroke",track)
+        rim.Name="TrackRim";rim.Color=Color3.new(1,1,1);rim.Thickness=1;rim.Transparency=.8
+        local fill=Instance.new("Frame",track)
+        fill.Name="Fill";fill.BorderSizePixel=0;fill.ZIndex=4
+        Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
+        view.track=track;view.fill=fill
+        self.view=view;self.window=frame
+        frame.Parent=ctx.gui
+    end
+    function helper:Render(theme)
+        local editing=ctx.runtime.widgetEditing==true
+        if not editing and not self.watch then
+            if self.view then self.view.scope:Close();self.view=nil;self.window=nil end
+            self.preview=nil
+            return
+        end
+        if editing and self.preview and not theme then return end
+        self.preview=editing
+        if not self.view then self:Build();theme=true end
+        local view=self.view
+        if theme then
+            local style=ctx.style()
+            local ink=ctx.host:Contrast(style.background)
+            view.frame.BackgroundColor3=style.background;view.frame.BackgroundTransparency=style.transparency
+            view.label.TextColor3=ink;view.detail.TextColor3=ink;view.detail.TextTransparency=.15
+            view.track.BackgroundColor3=ctx.host.factories.HealthDisplay.Rail(style.accent);view.track.BackgroundTransparency=.25
+            view.fill.BackgroundColor3=style.accent
+        end
+        local value=editing and 140 or rage()
+        local current,following=progress(value)
+        view.now.Image=image(current.item)
+        view.next.Visible=following~=nil
+        if following then
+            local left=math.ceil(following.rage-value)
+            local count=self.settings.barbarianHits and (editing and 9 or hits(left))
+            view.next.Image=image(following.item)
+            view.label.Text=left.." to "..title(following.item)
+            view.detail.Text=math.floor(value).." / "..following.rage..(count and "  ·  ~"..count..(count==1 and " hit" or " hits") or "")
+            view.fill.Size=UDim2.new(math.clamp((value-current.rage)/(following.rage-current.rage),0,1),0,1,0)
+        else
+            view.label.Text=title(current.item)
+            view.detail.Text=math.floor(value).."  ·  last sword"
+            view.fill.Size=UDim2.new(1,0,1,0)
+        end
+        if not view.frame.Visible then view.frame.Visible=true end
+    end
+    function helper:Theme() self:Render(true) end
+    function helper:Changed() self:Render(true) end
+    function helper:Unwatch()
+        local watch=self.watch;self.watch=nil
+        if watch then watch:Close() end
+        table.clear(gains);self.last=nil
+        ctx.bridge.wantRage=nil
+        self:Render()
+    end
+    function helper:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope()
+        self.unsubscribe=kits:OnChanged(self,function()
+            if not kits.ownKits.barbarian then
+                if self.watch then self:Unwatch() end
+                return
+            end
+            if self.watch then return end
+            self.watch=ctx.host:Scope()
+            ctx.bridge.wantRage=true
+            if not ctx.bridge:Field("BarbarianKit") then ctx.bridge:Discover() end
+            self.last=rage()
+            self.watch:Connect(ctx.player:GetAttributeChangedSignal(attribute),function() self:Gained() end)
+            self:Render()
+        end)
+    end
+    function helper:Stop()
+        if self.unsubscribe then self.unsubscribe();self.unsubscribe=nil end
+        self:Unwatch()
+        if self.scope then self.scope:Close();self.scope=nil end
+    end
+    return helper
+end
+    end)()
     factories.UmaCorrector = (function()
 -- Only tagged resources can be candidates. The staff deploys on the first surface hit.
 return function(ctx)
@@ -18334,7 +18499,7 @@ local function validateState(input)
             local positions = {}
             local supported={StaffStats_Main=true,TargetInfoFrame_Center=true,TargetInfoFrame=true,
                 TaliyahPredictor_Main=true,HudFrame=true,RadarBg=true,CrosshairHP_Label=true,AlertFrame=true,
-                TeamHp_HUD=true,FarmerCrops_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
+                TeamHp_HUD=true,FarmerCrops_HUD=true,BarbarianRage_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
                 Visuals_Main=true,Autokit_Main=true}
             local count = 0
             for name, position in pairs(value) do
@@ -19111,6 +19276,7 @@ do
         beginWidgets=function()
             runtime.widgetSession={}
             runtime.featureHost.features.CropESP:RenderCounter()
+            runtime.featureHost.features.BarbarianHelper:Render()
             local function missing(frame) return not frame or not frame.Parent end
             local session=runtime.widgetSession
             if missing(staffStatsGui) then createStaffStatsWindow();session.staff=true end
@@ -19128,6 +19294,7 @@ do
             taliyahRefreshRows({price=120,currency="iron",min=80,max=180,wave=12})
             local host=runtime.featureHost
             if not host.features.CropESP.preview then host.features.CropESP:RenderCounter() end
+            if not host.features.BarbarianHelper.preview then host.features.BarbarianHelper:Render() end
             host.info:Scanner(nil,runtime.ensureTargetInfoUI(),runtime.widgetSamples:Scanner())
             host.features.TeamHP:Update()
             local main=mainHudGui and mainHudGui:FindFirstChild("HudFrame")
@@ -19168,6 +19335,7 @@ do
             local host=runtime.featureHost
             if host then
                 host.features.CropESP:RenderCounter(true)
+                host.features.BarbarianHelper:Render(true)
                 host.features.TeamHP:Update()
             end
             runtime.updateTargetHUD()
@@ -19188,6 +19356,7 @@ do
             local host=runtime.featureHost
             add("TeamHp_HUD","Team HP",host and host.features.TeamHP.window)
             add("FarmerCrops_HUD","Farmer Crops",host and host.features.CropESP.window)
+            add("BarbarianRage_HUD","Barbarian Rage",host and host.features.BarbarianHelper.window)
             return result
         end,
         uiRoots=function()
