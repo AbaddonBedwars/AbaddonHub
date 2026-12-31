@@ -557,6 +557,16 @@ return {
     vulcanCone={type="number",min=3,max=30,step=1,default=8},
     vulcanTurn={type="number",min=60,max=720,step=10,default=300},
     vulcanRange={type="number",min=50,max=450,step=10,default=250},
+    kitTimer={type="boolean",default=false},
+    kitTimerAgni={type="boolean",default=true},
+    kitTimerFrosty={type="boolean",default=true},
+    kitTimerMarina={type="boolean",default=true},
+    kitTimerFlora={type="boolean",default=true},
+    kitTimerRaven={type="boolean",default=true},
+    kitTimerAbaddon={type="boolean",default=true},
+    kitTimerAres={type="boolean",default=true},
+    kitTimerUma={type="boolean",default=true},
+    kitTimerOther={type="boolean",default=true},
     barbarian={type="boolean",default=false},
     barbarianHits={type="boolean",default=true},
     raven={type="boolean",default=false},
@@ -1750,7 +1760,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","BarbarianHelper","UmaCorrector","FarLabels"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -13399,6 +13409,194 @@ return function(ctx)
     return helper
 end
     end)()
+    factories.KitTimers = (function()
+-- Time to the next kit item, in place of the game's own pill with a bar and no number.
+-- The game keeps the exact server time of the next item in the player attribute Next<Item>ReceiveTime and draws
+-- the pill <Item>Timer in its StatusInfoList. Any such pair works, so a kit the list below lacks is shown too.
+return function(ctx)
+    local WIDTH,HEIGHT,GAP=98,34,4
+    -- Found by equipping all 120 kits in the training room: pill, option, name, seconds between items.
+    local known={
+        cluster_bomb={"kitTimerAgni","Agni",35},frosted_snowball={"kitTimerFrosty","Frosty",3},
+        Jellyfish={"kitTimerMarina","Marina",35},beehive_grenade={"kitTimerFlora","Flora",45},
+        Raven={"kitTimerRaven","Raven",45},scarab_spawner={"kitTimerAbaddon","Abaddon",20},
+        spear={"kitTimerAres","Ares",40},SummonStone={"kitTimerUma","Uma",20},
+    }
+    local options={{"kitTimer","Enabled"}}
+    for _,key in ipairs({"cluster_bomb","frosted_snowball","Jellyfish","beehive_grenade","Raven","scarab_spawner","spear","SummonStone"}) do
+        table.insert(options,{known[key][1],known[key][2]})
+    end
+    table.insert(options,{"kitTimerOther","Other kits"})
+    local helper={category="Autokit",title="Kit Timers",enabledKey="kitTimer",interval=.1,options=options}
+    local records={}
+
+    local function list()
+        local found=helper.list
+        if found and found.Parent then return found end
+        local node=ctx.player:FindFirstChild("PlayerGui")
+        for _,name in ipairs({"StatusInfoListGui","FakeHotbar","StatusInfoList"}) do node=node and node:FindFirstChild(name) end
+        helper.list=node
+        return node
+    end
+    local function wanted(key)
+        local entry=known[key]
+        return helper.settings[entry and entry[1] or "kitTimerOther"]==true
+    end
+    local function image(pill)
+        local container=pill:FindFirstChild("Container")
+        for _,o in ipairs(container and container:GetDescendants() or {}) do
+            if o:IsA("ImageLabel") and o.Image and o.Image~="" then return o.Image end
+        end
+        return ""
+    end
+    -- The game compares the amount with the limit itself and writes MAX into its pill, hidden or not.
+    local function full(pill)
+        local container=pill:FindFirstChild("Container")
+        for _,o in ipairs(container and container:GetDescendants() or {}) do
+            if o:IsA("TextLabel") and o.Text=="MAX" then return true end
+        end
+        return false
+    end
+    local function format(left)
+        if left>=60 then return string.format("%d:%02d",left//60,math.floor(left%60)) end
+        return string.format("%.1f",left)
+    end
+
+    local function release(pill)
+        records[pill]=nil
+        if pill.Parent then pill.Visible=true end
+    end
+    local function releaseAll() for pill in pairs(records) do release(pill) end end
+    local function card(view,index)
+        local host=ctx.host
+        local frame=Instance.new("Frame",view.frame)
+        frame.Name="KitTimer";frame.BorderSizePixel=0
+        frame.Size=UDim2.new(0,WIDTH,0,HEIGHT);frame.Position=UDim2.new(0,(index-1)*(WIDTH+GAP),0,0)
+        Instance.new("UICorner",frame).CornerRadius=UDim.new(0,17)
+        local icon=Instance.new("ImageLabel",frame)
+        icon.Name="Item";icon.BackgroundTransparency=1;icon.ScaleType=Enum.ScaleType.Fit;icon.ZIndex=3
+        icon.Size=UDim2.new(0,26,0,26);icon.Position=UDim2.new(0,8,0,4)
+        local label=host:Text(frame,"Left","",UDim2.new(1,-50,0,18),UDim2.new(0,38,0,5),15)
+        label.ZIndex=4
+        local track=Instance.new("Frame",frame)
+        track.Name="Track";track.BorderSizePixel=0;track.ZIndex=3
+        track.Size=UDim2.new(1,-50,0,4);track.Position=UDim2.new(0,38,0,24)
+        Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
+        local fill=Instance.new("Frame",track)
+        fill.Name="Fill";fill.BorderSizePixel=0;fill.ZIndex=4
+        Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
+        local skin=ctx.runtime.skin
+        if skin then skin:Card(frame,"surface");skin:Typography(label,"number") end
+        return {frame=frame,icon=icon,label=label,track=track,fill=fill}
+    end
+    local function paint(view)
+        local style=ctx.style()
+        for _,c in ipairs(view.cards) do
+            c.frame.BackgroundColor3=style.background;c.frame.BackgroundTransparency=style.transparency
+            c.label.TextColor3=ctx.host:Contrast(style.background)
+            c.track.BackgroundColor3=ctx.host.factories.HealthDisplay.Rail(style.accent);c.track.BackgroundTransparency=.25
+            c.fill.BackgroundColor3=style.accent
+        end
+    end
+    local function close()
+        if helper.view then helper.view.scope:Close();helper.view=nil;helper.window=nil end
+    end
+    -- In the game's row until the user moves the widget, then where the user put it.
+    local function place(view,width)
+        local frame=view.frame
+        local editing=ctx.runtime.widgetEditing==true
+        local row=list()
+        local saved=ctx.widgetPosition and ctx.widgetPosition(frame.Name)
+        local parent=(saved or editing or not row) and ctx.gui or row
+        local moved=frame.Parent~=parent
+        if moved then frame.Parent=parent end
+        if parent==row then return end
+        if saved then
+            if moved or not editing then frame.Position=saved end
+        elseif moved then
+            local at,size,origin=row and row.AbsolutePosition,row and row.AbsoluteSize,ctx.gui.AbsolutePosition
+            frame.Position=at and size and origin
+                and UDim2.new(0,at.X+size.X-width-origin.X,0,at.Y+(size.Y-HEIGHT)/2-origin.Y) or UDim2.new(.5,240,.79,0)
+        end
+    end
+    -- items: image, left, share, max.
+    local function draw(items)
+        local view=helper.view
+        if view and not view.frame.Parent then close();view=nil end
+        if #items==0 then close();return end
+        if not view then
+            local scope=ctx.host:Scope()
+            local frame=scope:Own(Instance.new("Frame"))
+            frame.Name="KitTimers_HUD";frame.BackgroundTransparency=1;frame.BorderSizePixel=0
+            view={frame=frame,scope=scope,cards={}}
+            helper.view=view;helper.window=frame
+        end
+        local width=#items*(WIDTH+GAP)-GAP
+        if view.width~=width then
+            view.width=width;view.frame.Size=UDim2.new(0,width,0,HEIGHT)
+            while #view.cards<#items do table.insert(view.cards,card(view,#view.cards+1)) end
+            paint(view)
+        end
+        for index,c in ipairs(view.cards) do
+            local item=items[index]
+            c.frame.Visible=item~=nil
+            if item then
+                if c.icon.Image~=item.image then c.icon.Image=item.image end
+                local text=item.max and "MAX" or format(item.left)
+                if c.label.Text~=text then c.label.Text=text end
+                c.fill.Size=UDim2.new(item.max and 1 or math.clamp(item.share,0,1),0,1,0)
+            end
+        end
+        place(view,width)
+        view.frame.Visible=true
+    end
+    function helper:Update()
+        if ctx.runtime.widgetEditing then return end
+        local now=ctx.workspace:GetServerTimeNow()
+        local row,seen,items=list(),{},{}
+        for _,pill in ipairs(row and row:GetChildren() or {}) do
+            local key=pill:IsA("GuiObject") and pill.Name:match("^(.+)Timer$")
+            local at=key and wanted(key) and ctx.player:GetAttribute("Next"..key.."ReceiveTime")
+            if type(at)=="number" and at==at and math.abs(at)<math.huge then
+                seen[pill]=true
+                local r=records[pill]
+                if not r then
+                    r={image=image(pill),every=known[key] and known[key][3],at=at}
+                    records[pill]=r
+                end
+                -- A new term tells the real pause: perks and modes change it.
+                if r.at~=at then r.at=at;if at-now>.5 then r.every=at-now end end
+                if pill.Visible then pill.Visible=false end
+                local left=math.max(at-now,0)
+                r.every=math.max(r.every or left,left,.1)
+                table.insert(items,{image=r.image,left=left,share=1-left/r.every,max=full(pill)})
+            end
+        end
+        for pill in pairs(records) do if not seen[pill] then release(pill) end end
+        draw(items)
+    end
+    -- Widgets editor: a sample instead of the live timers.
+    function helper:Render()
+        if ctx.runtime.widgetEditing then
+            draw({{image="rbxassetid://100301578336072",left=12.4,share=.65}})
+        elseif self.scope then self:Update()
+        else close() end
+    end
+    function helper:Theme() if self.view then paint(self.view) end end
+    function helper:Changed() self:Render() end
+    function helper:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope()
+        self:Render()
+    end
+    function helper:Stop()
+        if self.scope then self.scope:Close();self.scope=nil end
+        releaseAll();self.list=nil
+        self:Render()
+    end
+    return helper
+end
+    end)()
     factories.UmaCorrector = (function()
 -- Only tagged resources can be candidates. The staff deploys on the first surface hit.
 return function(ctx)
@@ -18534,7 +18732,7 @@ local function validateState(input)
             local positions = {}
             local supported={StaffStats_Main=true,TargetInfoFrame_Center=true,TargetInfoFrame=true,
                 TaliyahPredictor_Main=true,HudFrame=true,RadarBg=true,CrosshairHP_Label=true,AlertFrame=true,
-                TeamHp_HUD=true,FarmerCrops_HUD=true,BarbarianRage_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
+                TeamHp_HUD=true,FarmerCrops_HUD=true,BarbarianRage_HUD=true,KitTimers_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
                 Visuals_Main=true,Autokit_Main=true}
             local count = 0
             for name, position in pairs(value) do
@@ -19312,6 +19510,7 @@ do
             runtime.widgetSession={}
             runtime.featureHost.features.CropESP:RenderCounter()
             runtime.featureHost.features.BarbarianHelper:Render()
+            runtime.featureHost.features.KitTimers:Render()
             local function missing(frame) return not frame or not frame.Parent end
             local session=runtime.widgetSession
             if missing(staffStatsGui) then createStaffStatsWindow();session.staff=true end
@@ -19371,6 +19570,7 @@ do
             if host then
                 host.features.CropESP:RenderCounter(true)
                 host.features.BarbarianHelper:Render(true)
+                host.features.KitTimers:Render()
                 host.features.TeamHP:Update()
             end
             runtime.updateTargetHUD()
@@ -19392,6 +19592,7 @@ do
             add("TeamHp_HUD","Team HP",host and host.features.TeamHP.window)
             add("FarmerCrops_HUD","Farmer Crops",host and host.features.CropESP.window)
             add("BarbarianRage_HUD","Barbarian Rage",host and host.features.BarbarianHelper.window)
+            add("KitTimers_HUD","Kit Timers",host and host.features.KitTimers.window)
             return result
         end,
         uiRoots=function()
