@@ -7424,7 +7424,7 @@ local KIT_ESP_MAP = {
 			{ Tag = "bee", Label = "Bee", Icon = "bee", Filter = function(obj)
                 local id=tonumber(obj:GetAttribute("BeeId"))
                 return id~=nil and id>=0
-            end },
+            end, Watch = { "BeeId" } },
 			{ Tag = "beehive", Label = "Beehive", Icon = "beehive" },
 		},
 	},
@@ -7481,7 +7481,13 @@ local KIT_ESP_MAP = {
 	santa = {
 		DisplayName = "Santa",
 		Tags = {
-			{ Tag = "SantaChimney", Label = "Santa Chimney", Icon = "silver_present" },
+			{ Tag = "SantaChimney", Label = "Santa Chimney", Icon = "silver_present",
+				-- The game paints its own card over a chimney; the player's claimed ones need no second icon.
+				Watch = { "ClaimPresent", "IsClaimed", "ClaimPlayerId" },
+				Variant = function(obj) return obj:GetAttribute("ClaimPresent") end,
+				Filter = function(obj, player)
+					return not (obj:GetAttribute("IsClaimed") and obj:GetAttribute("ClaimPlayerId") == player.UserId)
+				end },
 		},
 	},
 	sheep_herder = {
@@ -7571,14 +7577,19 @@ return function(ctx)
             meta={KitId=id,Tag=info.Tag,Label=info.Label,Icon=variants[obj.Name] or info.Icon}}
         records[obj]=r
         local function sync()
-            local part=(not info.Filter or info.Filter(obj)) and obj:IsDescendantOf(world) and bridge:Part(obj) or nil
+            local part=(not info.Filter or info.Filter(obj,ctx.player)) and obj:IsDescendantOf(world) and bridge:Part(obj) or nil
+            local icon=info.Variant and info.Variant(obj)
+            if icon and icon~=r.meta.Icon then
+                r.meta.Icon=icon
+                if r.gui then recycle(r.gui);r.gui=nil;r.part=nil end
+            end
             if part==r.part then return end
             if r.gui and part then r.gui.Adornee=part;r.part=part;return end
             if r.gui then recycle(r.gui);r.gui=nil end
             r.part=part
             if part then r.gui=draw(part,r.meta) end
         end
-        if info.Tag=="bee" then scope:Connect(obj:GetAttributeChangedSignal("BeeId"),sync) end
+        for _,name in ipairs(info.Watch or {}) do scope:Connect(obj:GetAttributeChangedSignal(name),sync) end
         scope:Connect(obj.AncestryChanged,sync)
         if obj:IsA("Model") then
             scope:Connect(obj:GetPropertyChangedSignal("PrimaryPart"),sync)
