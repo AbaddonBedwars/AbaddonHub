@@ -13264,20 +13264,47 @@ return function(ctx)
         self:Render()
     end
 
+    -- The widget stands in for the game's own bar: that one is switched off while the helper works and comes back after.
+    local WIDTH,HEIGHT=400,62
+    local original={name="BarbarianRageBar"}
+    local function place()
+        local view=helper.view
+        if not view then return end
+        local saved=ctx.widgetPosition and ctx.widgetPosition(view.frame.Name)
+        local at=original.position or UDim2.new(.5,0,.84,0)
+        -- The game's bar is anchored by the middle of its bottom edge.
+        view.frame.Position=saved or UDim2.new(at.X.Scale,at.X.Offset-WIDTH/2,at.Y.Scale,at.Y.Offset-HEIGHT)
+    end
+    local function release()
+        local gui=original.gui
+        original.gui=nil
+        if original.scope then original.scope:Close();original.scope=nil end
+        if gui and gui.Parent then gui.Enabled=true end
+    end
+    local function replace(gui)
+        if gui.Name~=original.name or not gui:IsA("ScreenGui") or gui==original.gui then return end
+        release()
+        local scope=ctx.host:Scope()
+        original.gui=gui;original.scope=scope
+        gui.Enabled=false
+        scope:Connect(gui:GetPropertyChangedSignal("Enabled"),function() if gui.Enabled then gui.Enabled=false end end)
+        local bar=gui:FindFirstChildOfClass("Frame")
+        if bar then original.position=bar.Position end
+        if not ctx.runtime.widgetEditing then place() end
+    end
     function helper:Build()
         local scope=ctx.host:Scope()
         local frame=scope:Own(Instance.new("Frame"))
         frame.Name="BarbarianRage_HUD";frame.BorderSizePixel=0;frame.Visible=false
-        frame.Size=UDim2.new(0,264,0,62)
-        frame.Position=(ctx.widgetPosition and ctx.widgetPosition(frame.Name)) or UDim2.new(.5,-132,.68,0)
+        frame.Size=UDim2.new(0,WIDTH,0,HEIGHT)
         Instance.new("UICorner",frame).CornerRadius=UDim.new(0,10)
         local function icon(name,x)
             local o=Instance.new("ImageLabel",frame)
             o.Name=name;o.BackgroundTransparency=1;o.ScaleType=Enum.ScaleType.Fit;o.ZIndex=3
-            o.Size=UDim2.new(0,34,0,34);o.Position=UDim2.new(0,x,0,14)
+            o.Size=UDim2.new(0,34,0,34);o.Position=UDim2.new(x<0 and 1 or 0,x,0,14)
             return o
         end
-        local view={frame=frame,scope=scope,now=icon("Sword",8),next=icon("NextSword",222)}
+        local view={frame=frame,scope=scope,now=icon("Sword",8),next=icon("NextSword",-42)}
         view.label=ctx.host:Text(frame,"Left","",UDim2.new(1,-100,0,20),UDim2.new(0,50,0,6),15)
         view.detail=ctx.host:Text(frame,"Rage","",UDim2.new(1,-100,0,14),UDim2.new(0,50,0,42),11)
         for _,label in ipairs({view.label,view.detail}) do label.ZIndex=4;label.TextTruncate=Enum.TextTruncate.AtEnd end
@@ -13291,6 +13318,7 @@ return function(ctx)
         Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
         view.track=track;view.fill=fill
         self.view=view;self.window=frame
+        place()
         frame.Parent=ctx.gui
     end
     function helper:Render(theme)
@@ -13335,6 +13363,7 @@ return function(ctx)
     function helper:Unwatch()
         local watch=self.watch;self.watch=nil
         if watch then watch:Close() end
+        release()
         table.clear(gains);self.last=nil
         ctx.bridge.wantRage=nil
         self:Render()
@@ -13354,6 +13383,12 @@ return function(ctx)
             self.last=rage()
             self.watch:Connect(ctx.player:GetAttributeChangedSignal(attribute),function() self:Gained() end)
             self:Render()
+            local gui=ctx.player:FindFirstChild("PlayerGui")
+            if gui then
+                for _,o in ipairs(gui:GetChildren()) do replace(o) end
+                -- The game makes a new bar each time the kit is activated.
+                self.watch:Connect(gui.ChildAdded,replace)
+            end
         end)
     end
     function helper:Stop()
