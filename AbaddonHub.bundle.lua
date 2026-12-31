@@ -551,8 +551,9 @@ return {
     vulcanGuards={type="boolean",default=true},
     vulcanTitan={type="boolean",default=true},
     vulcanClean={type="boolean",default=false},
-    vulcanMode={type="number",min=1,max=3,step=1,default=1,names={"Lock-on","Nearest","Off"}},
+    vulcanMode={type="number",min=1,max=4,step=1,default=1,names={"Lock-on","Nearest","Off","Team"}},
     vulcanBind={type="keybind",default="Unknown"},
+    vulcanTeamBind={type="keybind",default="Unknown"},
     vulcanLock={type="number",min=.2,max=3,step=.1,default=1},
     vulcanCone={type="number",min=3,max=30,step=1,default=8},
     vulcanTurn={type="number",min=60,max=720,step=10,default=300},
@@ -1769,6 +1770,7 @@ return function(ctx, factories)
         if key==uma.settings.umaBind and ctx.kits:HasLocalKit("spirit_summoner") then
             host:Set(uma,"umaEnabled",not uma.settings.umaEnabled)
         end
+        if key==host.features.VulcanHelper.settings.vulcanTeamBind then host.features.VulcanHelper:NextTeam() end
         if key==host.features.VulcanHelper.settings.vulcanBind then host.features.VulcanHelper:NextMode() end
         if key==host.features.RavenHelper.settings.ravenBind then host.features.RavenHelper:NextMode() end
         if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
@@ -12031,6 +12033,7 @@ end
 return function(ctx)
     local cards={}
     local low,tall,gap=68,96,8
+    local listWidth,listHead,listRow=160,34,28
     local function card(host,skin,stack,index)
         local frame=Instance.new("Frame",stack)
         frame.Name="Mode"..index;frame.BorderSizePixel=0
@@ -12092,13 +12095,65 @@ return function(ctx)
         local color=team and team.TeamColor and team.TeamColor.Color or player.TeamColor and player.TeamColor.Color
         return image,team and team.Name or ctx.bridge:Team(player) or "",color
     end
-    -- spec: names, hints, mode, key, player, state, bright, fill (nil hides the track).
+    -- A list beside the active card. spec: title, items {key,name,color,note}, selected. Items is a new table on every change.
+    function cards:List(bar,spec,style)
+        local host,skin=ctx.host,ctx.runtime.skin
+        local list=bar.list
+        if not list then
+            local frame=Instance.new("Frame",bar.frame)
+            frame.Name="List";frame.BorderSizePixel=0;frame.AnchorPoint=Vector2.new(1,1);frame.Position=UDim2.new(0,-gap,1,0)
+            Instance.new("UICorner",frame).CornerRadius=UDim.new(0,17)
+            local title=host:Text(frame,"Title","",UDim2.new(1,-24,0,20),UDim2.new(0,14,0,8),13)
+            title.TextXAlignment=Enum.TextXAlignment.Left;title.TextTruncate=Enum.TextTruncate.AtEnd
+            if skin then skin:Card(frame,"surface") end
+            list={frame=frame,title=title,rows={}};bar.list=list
+        end
+        if list.items==spec.items and list.selected==spec.selected and list.title.Text==spec.title then return end
+        list.items=spec.items;list.selected=spec.selected
+        local ink=host:Contrast(style.background)
+        list.frame.BackgroundColor3=style.background;list.frame.BackgroundTransparency=style.transparency
+        list.title.Text=spec.title;list.title.TextColor3=ink
+        for index=1,math.max(#spec.items,#list.rows) do
+            local item,row=spec.items[index],list.rows[index]
+            if not row then
+                local frame=Instance.new("Frame",list.frame)
+                frame.Name="Row"..index;frame.BorderSizePixel=0
+                frame.Size=UDim2.new(1,-12,0,listRow-2);frame.Position=UDim2.new(0,6,0,listHead+(index-1)*listRow)
+                Instance.new("UICorner",frame).CornerRadius=UDim.new(0,9)
+                local mark=Instance.new("Frame",frame)
+                mark.Name="TeamMark";mark.BorderSizePixel=0;mark.Size=UDim2.new(0,10,0,10);mark.Position=UDim2.new(0,8,.5,-5)
+                Instance.new("UICorner",mark).CornerRadius=UDim.new(1,0)
+                local name=host:Text(frame,"Name","",UDim2.new(1,-66,1,0),UDim2.new(0,25,0,0),13)
+                name.TextXAlignment=Enum.TextXAlignment.Left;name.TextTruncate=Enum.TextTruncate.AtEnd
+                local note=host:Text(frame,"Note","",UDim2.new(0,32,1,0),UDim2.new(1,-39,0,0),12)
+                note.TextXAlignment=Enum.TextXAlignment.Right
+                local rim=Instance.new("UIStroke",mark);rim.Name="MarkRim";rim.Thickness=1;rim.Transparency=.3
+                row={frame=frame,mark=mark,rim=rim,name=name,note=note};list.rows[index]=row
+            end
+            row.frame.Visible=item~=nil
+            if item then
+                local on=item.key==spec.selected
+                local text=on and host:Contrast(style.accent) or ink
+                row.frame.BackgroundColor3=style.accent;row.frame.BackgroundTransparency=on and 0 or 1
+                row.mark.BackgroundColor3=item.color or text;row.rim.Color=text
+                row.name.Text=item.name;row.name.TextColor3=text
+                row.note.Text=item.note or "";row.note.TextColor3=text
+            end
+        end
+        list.frame.Size=UDim2.new(0,listWidth,0,listHead+#spec.items*listRow+6)
+    end
+    -- spec: names, hints, mode, key, player, state, bright, fill (nil hides the track), list (nil hides the side list).
     function cards:Draw(bar,spec)
         local host,style=ctx.host,ctx.style()
         local ink=host:Contrast(style.background)
         local camera=ctx.camera()
         local width=camera and camera.ViewportSize and camera.ViewportSize.X or 1280
-        bar.scale.Scale=math.clamp(width/1000,.6,1)
+        local scale=math.clamp(width/1000,.6,1)
+        -- A side list needs its own room to the left of the cards.
+        if spec.list then scale=math.clamp((width/2-180)/(250+gap+listWidth+gap),.4,scale) end
+        bar.scale.Scale=scale
+        if bar.list then bar.list.frame.Visible=spec.list~=nil end
+        if spec.list then self:List(bar,spec.list,style) end
         bar.frame.Visible=true
         local y=0
         for index,c in ipairs(bar.cards) do
@@ -12239,15 +12294,15 @@ end
     factories.VulcanHelper = (function()
 -- Lock-on for the camera turret the player controls through the tablet. Holding the view near an enemy fills a bar;
 -- a full bar locks the target, then the turret follows it with lead and fires. Turning the view away releases the lock.
--- A key switches between the lock, the nearest open enemy and manual control. The widget lives in the turret view only.
+-- A key switches between the lock, the nearest open enemy, manual control and one team; a second key picks the team. The widget lives in the turret view only.
 -- Turning goes through the game's own angles and spring and shots through its own fire method: no mouse event is sent.
 return function(ctx)
     local bridge,aim,cs,world=ctx.bridge,ctx.aim,ctx.CollectionService,ctx.workspace
     local V=Vector3.new
     local f={category="Autokit",enabledKey="vulcan",title="Vulcan Helper",interval=0}
     f.clock,f.gameTime=os.clock,time
-    f.options={{"vulcan","Enabled"},{"vulcanMode","Mode"},{"vulcanBind","Switch mode key"},{"vulcanFire","Auto fire"},{"vulcanEdge","Shoot past cover"},{"vulcanMilo","Ignore Milo in a still block"},{"vulcanGuards","Target Diamond Guardians"},{"vulcanTitan","Target Titan"},{"vulcanClean","Clean screen"},{"vulcanLock","Lock time (s)"},{"vulcanCone","Lock angle (deg)"},{"vulcanTurn","Turn speed (deg/s)"},{"vulcanRange","Range (studs)"}}
-    local LOCK,NEAREST,OFF=1,2,3
+    f.options={{"vulcan","Enabled"},{"vulcanMode","Mode"},{"vulcanBind","Switch mode key"},{"vulcanTeamBind","Switch team key"},{"vulcanFire","Auto fire"},{"vulcanEdge","Shoot past cover"},{"vulcanMilo","Ignore Milo in a still block"},{"vulcanGuards","Target Diamond Guardians"},{"vulcanTitan","Target Titan"},{"vulcanClean","Clean screen"},{"vulcanLock","Lock time (s)"},{"vulcanCone","Lock angle (deg)"},{"vulcanTurn","Turn speed (deg/s)"},{"vulcanRange","Range (studs)"}}
+    local LOCK,NEAREST,OFF,TEAM=1,2,3,4
     local pitchLimit=.8 -- The game clamps the turret to this angle.
     local walkLimit=26
     local jumpSpeed=48
@@ -12652,7 +12707,51 @@ return function(ctx)
             return true
         end
     end
-    -- Nearest mode: the closest enemy with a line of fire. The current one is kept unless another is clearly closer.
+    -- Team mode --------------------------------------------------------------------------------------------------
+    local function sideOf(player)
+        local team=player.Team
+        local name=team and team.Name or bridge:Team(player)
+        if name~="Spectators" then return name end
+    end
+    -- Enemy teams of the match in the game's own order. A team stays listed while its players respawn.
+    function f:Sides()
+        local found,list={},{}
+        for _,player in ipairs(ctx.dummies:Roster()) do
+            local name=player~=ctx.player and player:GetAttribute("Spectator")~=true and bridge:Enemy(player) and sideOf(player)
+            if name then
+                local side=found[name]
+                if not side then
+                    local color=player.Team and player.Team.TeamColor or player.TeamColor
+                    side={key=name,name=name,color=color and color.Color,order=tonumber(bridge:Team(player)) or math.huge,alive=0,total=0}
+                    found[name]=side;table.insert(list,side)
+                end
+                side.total+=1
+                if bridge:Alive(player) then side.alive+=1 end
+            end
+        end
+        table.sort(list,function(a,b)
+            if a.order~=b.order then return a.order<b.order end
+            return a.name<b.name
+        end)
+        for _,side in ipairs(list) do side.note=side.alive.."/"..side.total end
+        self.sides=list
+        -- A chosen team that left is not replaced silently: the turret would open fire on somebody else.
+        if not self.side and list[1] then self.side=list[1].key end
+        self.sideOut=self.side~=nil and found[self.side]==nil
+    end
+    function f:Wanted(enemy) return not enemy.boss and sideOf(enemy.player)==self.side end
+    -- Called by the team key. Works only in the turret view with the team card chosen.
+    function f:NextTeam()
+        if not self.turret or self.settings.vulcanMode~=TEAM then return end
+        self:Sides()
+        if #self.sides==0 then return end
+        local index=0
+        for i,side in ipairs(self.sides) do if side.key==self.side then index=i end end
+        local old=self.side
+        self.side=self.sides[index%#self.sides+1].key;self.sideOut=false
+        if self.side~=old then self:Release();self.nextPick=0 end
+    end
+    -- Nearest and team modes: the closest enemy with a line of fire. The current one is kept unless another is clearly closer.
     function f:Closest(origin,now)
         local current=self.target and self.target.root
         -- A post or a corner in passing is not a reason to turn away.
@@ -12667,7 +12766,7 @@ return function(ctx)
         end)
         local tries=0
         for _,enemy in ipairs(self.enemies) do
-            local near=(enemy.root.Position-origin).Magnitude<=self.settings.vulcanRange
+            local near=(self.settings.vulcanMode~=TEAM or self:Wanted(enemy)) and (enemy.root.Position-origin).Magnitude<=self.settings.vulcanRange
             if near then tries+=1 end
             if tries>8 then return end
             local shot=near and self:Shot(origin,enemy.root,now)
@@ -12681,7 +12780,7 @@ return function(ctx)
     end
     -- Called by the mode key. Works only in the turret view.
     function f:NextMode()
-        if self.turret then ctx.host:Set(self,"vulcanMode",self.settings.vulcanMode%3+1) end
+        if self.turret then ctx.host:Set(self,"vulcanMode",self.settings.vulcanMode%4+1) end
     end
     function f:Changed(key)
         if self.scope and f.Dropped(self.settings,key,self.lock) then self.lock=nil end
@@ -12689,7 +12788,9 @@ return function(ctx)
         if key=="vulcanGuards" or key=="vulcanTitan" then self.nextPick=0 end
         if key~="vulcanMode" or not self.scope then return end
         self.lock=nil
-        if self.settings.vulcanMode==OFF then self:Release()
+        self.nextPick=0
+        if self.settings.vulcanMode==TEAM then self:Sides() end
+        if self.settings.vulcanMode==OFF or self.settings.vulcanMode==TEAM and self.target and not self:Wanted(self.target) then self:Release()
         elseif self.target then self.target.reached=true;self.target.carried=nil end
     end
     -- The game adds mouse movement to the angles between two updates. Whatever this module did not add is the player.
@@ -12702,18 +12803,26 @@ return function(ctx)
     end
 
     -- Bar --------------------------------------------------------------------------------------------------------
-    local hints={"Aim at a player","Closest enemy","Manual control"}
+    local hints={"Aim at a player","Closest enemy","Manual control","Closest of one team"}
+    local teamHints=table.clone(hints)
     function f:Draw()
-        if not self.bar then self.bar=ctx.lockCards:Build(self.scope,"Abaddon_VulcanLock",3) end
+        if not self.bar then self.bar=ctx.lockCards:Build(self.scope,"Abaddon_VulcanLock",4) end
         local settings,need=self.settings,self.settings.vulcanLock
         local target,lock=self.target,self.lock
         -- The bar of the next target covers the current one.
         local shown=lock or target
         local held=target and not lock and self.shot and self.shot.open
         local off=settings.vulcanMode==OFF
-        ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.vulcanMode.names,hints=hints,mode=settings.vulcanMode,
+        local list
+        if settings.vulcanMode==TEAM then
+            if not self.sides then self:Sides() end
+            teamHints[TEAM]=self.sideOut and self.side.." is out" or self.side or "No enemy teams"
+            list={title=settings.vulcanTeamBind~="Unknown" and "Teams  ["..settings.vulcanTeamBind.."]" or "Teams: set a key",
+                items=self.sides,selected=self.side}
+        end
+        ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.vulcanMode.names,hints=list and teamHints or hints,mode=settings.vulcanMode,list=list,
             key=settings.vulcanBind,player=shown and shown.player,bright=(lock or held or off) and true or false,
-            state=off and "OFF" or lock and string.format("%.1f s",math.max(0,need-lock.time))
+            state=off and "OFF" or list and not target and (self.sideOut or not self.side) and "NO TEAM" or lock and string.format("%.1f s",math.max(0,need-lock.time))
                 or held and "LOCKED" or target and self.shot and self.shot.thin and "WALL" or target and "HIDDEN" or "READY",
             fill=not off and (lock and math.clamp(lock.time/need,0,1) or target and 1 or 0) or nil})
     end
@@ -12841,7 +12950,11 @@ return function(ctx)
         for _,enemy in ipairs(self.around) do self:Sample(enemy.root,now) end
         if self:Spot(origin,now,self.settings.vulcanMilo) then self:Release() end
         local mode=self.settings.vulcanMode
-        if mode==NEAREST and picking then self:Closest(origin,now) end
+        if mode==TEAM and picking then
+            self:Sides()
+            if self.target and (self.sideOut or not self:Wanted(self.target)) then self:Release() end
+        end
+        if (mode==NEAREST or mode==TEAM) and picking then self:Closest(origin,now) end
         if self.target then self:Attack(turret,control,origin,look,now,dt,steering) end
         local target=self.target
         if mode==LOCK and (not target or target.carried or steering and not target.reached) then self:Capture(origin,look,now,dt,picking)
@@ -12873,7 +12986,7 @@ return function(ctx)
         self.unwatch();self.unwatch=nil
         aim:Subscribe("vulcan",nil)
         self:Idle();self.live=false
-        self.scope:Close();self.scope=nil;self.bar=nil
+        self.scope:Close();self.scope=nil;self.bar=nil;self.side=nil;self.sides=nil;self.sideOut=nil
         self.tracks=nil;self.enemies=nil;self.around=nil;self.blocks=nil;self.params=nil
     end
     f.Dispose=f.Stop
