@@ -548,6 +548,7 @@ return {
     vulcanFire={type="boolean",default=true},
     vulcanEdge={type="boolean",default=true},
     vulcanMilo={type="boolean",default=true},
+    vulcanGuards={type="boolean",default=true},
     vulcanClean={type="boolean",default=false},
     vulcanMode={type="number",min=1,max=3,step=1,default=1,names={"Lock-on","Nearest","Off"}},
     vulcanBind={type="keybind",default="Unknown"},
@@ -561,6 +562,7 @@ return {
     ravenMode={type="number",min=1,max=4,step=1,default=1,names={"Lock-on","Nearest","Low HP","Manual"}},
     ravenRange={type="number",min=50,max=1000,step=10,default=300},
     ravenMilo={type="boolean",default=true},
+    ravenGuards={type="boolean",default=true},
     ravenClean={type="boolean",default=true},
     ravenBind={type="keybind",default="Unknown"},
     ravenLock={type="number",min=.2,max=3,step=.1,default=1},
@@ -12032,7 +12034,14 @@ return function(ctx)
         for index=1,count do bar.cards[index]=card(ctx.host,ctx.runtime.skin,stack,index) end
         return bar
     end
+    local guardIcon="rbxassetid://113153447727845" -- Kill feed portrait of the game.
     local function identity(player)
+        local bosses=ctx.runtime.bosses
+        if bosses and bosses.proxies[player] then
+            local model=player.Character
+            local health,maximum=ctx.host.factories.HealthDisplay.Read(model,model and model:FindFirstChildOfClass("Humanoid"))
+            return guardIcon,math.floor(health).." / "..math.floor(maximum).." HP",player.TeamColor.Color
+        end
         local kit=player:GetAttribute("PlayingAsKits")
         local image
         if type(kit)~="string" or kit=="" then
@@ -12198,7 +12207,7 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="vulcan",title="Vulcan Helper",interval=0}
     f.clock,f.gameTime=os.clock,time
-    f.options={{"vulcan","Enabled"},{"vulcanMode","Mode"},{"vulcanBind","Switch mode key"},{"vulcanFire","Auto fire"},{"vulcanEdge","Shoot past cover"},{"vulcanMilo","Ignore Milo in a still block"},{"vulcanClean","Clean screen"},{"vulcanLock","Lock time (s)"},{"vulcanCone","Lock angle (deg)"},{"vulcanTurn","Turn speed (deg/s)"},{"vulcanRange","Range (studs)"}}
+    f.options={{"vulcan","Enabled"},{"vulcanMode","Mode"},{"vulcanBind","Switch mode key"},{"vulcanFire","Auto fire"},{"vulcanEdge","Shoot past cover"},{"vulcanMilo","Ignore Milo in a still block"},{"vulcanGuards","Target Diamond Guardians"},{"vulcanClean","Clean screen"},{"vulcanLock","Lock time (s)"},{"vulcanCone","Lock angle (deg)"},{"vulcanTurn","Turn speed (deg/s)"},{"vulcanRange","Range (studs)"}}
     local LOCK,NEAREST,OFF=1,2,3
     local pitchLimit=.8 -- The game clamps the turret to this angle.
     local walkLimit=26
@@ -12220,6 +12229,22 @@ return function(ctx)
         return math.abs(d.X)<2.4 and math.abs(d.Z)<2.4 and math.abs(d.Y)<3.3
     end
     local function flat(v) return V(v.X,0,v.Z) end
+
+    -- Diamond Guardians are server hitboxes without HumanoidRootPart. They come from the boss list.
+    local function guardOf(root)
+        local bosses=ctx.runtime.bosses
+        local boss=bosses and root.Parent and bosses.models[root.Parent]
+        return boss and boss.kind=="DiamondGuardian" and boss or nil
+    end
+    f.Guard=guardOf
+    -- Root of a living target, player or guardian.
+    function f.Living(player)
+        local bosses=ctx.runtime.bosses
+        if not (bosses and bosses.proxies[player]) then return (bridge:Alive(player)) end
+        local model=player.Character
+        local hum=model and model:FindFirstChildOfClass("Humanoid")
+        if model and model.Parent and (ctx.host.factories.HealthDisplay.Read(model,hum))>0 then return player:Root() end
+    end
 
     -- Movement ---------------------------------------------------------------------------------------------------
     local function between(track,from,to)
@@ -12285,6 +12310,11 @@ return function(ctx)
     end
     function f:Motion(root,track,now)
         local m={turnRate=0,climb=0,accel=V(0,0,0)}
+        -- A guardian walks slowly and straight, the server moves its hitbox in steps ten times a second.
+        if guardOf(root) then
+            m.run=flat(between(track,now-.35,now) or V(0,0,0));m.steady=true
+            return m
+        end
         local speed=between(track,now-.07,now)
         if not speed then
             local v=root.AssemblyLinearVelocity
@@ -12404,7 +12434,7 @@ return function(ctx)
         local meta=type(all)=="table" and all.turretBullet or {}
         return tonumber(meta.launchVelocity) or 320,tonumber(meta.gravitationalAcceleration) or 10,tonumber(meta.lifetimeSec) or 1.5
     end
-    function f:Refresh(now)
+    function f:Refresh(now,guards)
         self.nextPick=now+.1
         local ignore={}
         for _,obj in ipairs(cs:GetTagged("Turret")) do table.insert(ignore,obj) end
@@ -12418,6 +12448,13 @@ return function(ctx)
             local root,hum=bridge:Alive(player)
             if root and player~=ctx.player and player:GetAttribute("Spectator")~=true and bridge:Enemy(player) then
                 if ctx.host.factories.HealthDisplay.Read(character,hum)>0 then table.insert(enemies,{player=player,root=root}) end
+            end
+        end
+        for _,boss in ipairs(ctx.runtime.bosses and ctx.runtime.bosses.list or {}) do
+            if boss.kind=="DiamondGuardian" then
+                table.insert(ignore,boss.Character)
+                local root=guards and f.Living(boss)
+                if root then table.insert(enemies,{player=boss,root=root,guard=true}) end
             end
         end
         self.params.FilterDescendantsInstances=ignore
@@ -12460,7 +12497,7 @@ return function(ctx)
         local v,g,life=numbers()
         if (root.Position-origin).Magnitude>self.settings.vulcanRange then return end
         local motion=self:Motion(root,self:Sample(root,now),now)
-        motion.air=math.abs(motion.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params)
+        motion.air=not motion.steady and (math.abs(motion.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params))
         local fallback,base,arrive
         for _,height in ipairs(heights) do
             local t=(root.Position-origin).Magnitude/v
@@ -12543,7 +12580,7 @@ return function(ctx)
         end
         local lock=self.lock
         if not lock then return end
-        if bridge:Alive(lock.player)~=lock.root then self.lock=nil;return end
+        if f.Living(lock.player)~=lock.root then self.lock=nil;return end
         lock.time+=lock.held and dt or -2*dt
         if lock.time<=0 and not lock.held then self.lock=nil
         elseif lock.time>=self.settings.vulcanLock or quick and lock.held and lock.root~=self.left then
@@ -12576,10 +12613,17 @@ return function(ctx)
         for _,enemy in ipairs(self.enemies) do
             enemy.away=(enemy.root.Position-origin).Magnitude*(enemy.root==current and .8 or 1)
         end
-        table.sort(self.enemies,function(a,b) return a.away<b.away end)
-        for i=1,math.min(#self.enemies,6) do
-            local enemy=self.enemies[i]
-            local shot=self:Shot(origin,enemy.root,now)
+        -- A guardian is worth a turn only while no player can be hit.
+        table.sort(self.enemies,function(a,b)
+            if a.guard~=b.guard then return b.guard==true end
+            return a.away<b.away
+        end)
+        local tries=0
+        for _,enemy in ipairs(self.enemies) do
+            local near=(enemy.root.Position-origin).Magnitude<=self.settings.vulcanRange
+            if near then tries+=1 end
+            if tries>8 then return end
+            local shot=near and self:Shot(origin,enemy.root,now)
             if shot and shot.open then
                 if enemy.root~=current and not (grace and self.shot and not self.shot.open) then
                     self.shot=nil;self.target={root=enemy.root,player=enemy.player,seen=now}
@@ -12593,6 +12637,10 @@ return function(ctx)
         if self.turret then ctx.host:Set(self,"vulcanMode",self.settings.vulcanMode%3+1) end
     end
     function f:Changed(key)
+        if key=="vulcanGuards" and self.scope and not self.settings.vulcanGuards then
+            self.nextPick=0;self.lock=nil
+            if self.target and guardOf(self.target.root) then self:Release() end
+        end
         if key~="vulcanMode" or not self.scope then return end
         self.lock=nil
         if self.settings.vulcanMode==OFF then self:Release()
@@ -12699,7 +12747,7 @@ return function(ctx)
     function f:Release() self.target=nil;self.shot=nil end
     function f:Attack(turret,control,origin,look,now,dt,steering)
         local target=self.target
-        if bridge:Alive(target.player)~=target.root then return self:Release() end
+        if f.Living(target.player)~=target.root then return self:Release() end
         local shot=self:Shot(origin,target.root,now)
         self.shot=shot
         if shot then target.seen=now;target.carried=nil;if shot.open then target.openAt=now end end
@@ -12743,7 +12791,7 @@ return function(ctx)
         local steering=self:Steered(control,now,dt)
         if steering and self.quickUntil and now<self.quickUntil then self.quickUntil=now+1 end
         local picking=now>=self.nextPick
-        if picking then self:Refresh(now);self.around=self.enemies end
+        if picking then self:Refresh(now,self.settings.vulcanGuards);self.around=self.enemies end
         for _,enemy in ipairs(self.around) do self:Sample(enemy.root,now) end
         if self:Spot(origin,now,self.settings.vulcanMilo) then self:Release() end
         local mode=self.settings.vulcanMode
@@ -12796,7 +12844,7 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="raven",title="Raven Helper",interval=0}
     f.clock=os.clock
-    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
+    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenGuards","Target Diamond Guardians"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
     local speed=55 -- FlightSpeed of the game's RavenController.
     local touch=1.5 -- Studs between the raven and the body when it explodes.
     local pass=4 -- The same for a raven that is already flying past.
@@ -12856,7 +12904,7 @@ return function(ctx)
             lock={root=enemy.root,player=enemy.player,time=0};self.lock=lock
         end
         if not lock then return end
-        if bridge:Alive(lock.player)~=lock.root then self.lock=nil;return end
+        if motion().Living(lock.player)~=lock.root then self.lock=nil;return end
         lock.time+=enemy and dt or -2*dt
         if lock.time<=0 then self.lock=nil
         elseif lock.time>=self.settings.ravenLock then
@@ -12882,6 +12930,8 @@ return function(ctx)
                     -- Health decides, distance only between equals.
                     value=health+shield-(enemy.root==current and 3 or 0)+value*.001
                 end
+                -- A guardian only when no player is in range.
+                if enemy.guard then value+=1e6 end
                 if not rank or value<rank then best,rank=enemy,value end
             end
         end
@@ -12892,6 +12942,10 @@ return function(ctx)
         if self.live and self.bar and self.bar.frame.Visible then ctx.host:Set(self,"ravenMode",self.settings.ravenMode%4+1) end
     end
     function f:Changed(key)
+        if key=="ravenGuards" and self.scope and not self.settings.ravenGuards then
+            self.nextPick=0;self.lock=nil
+            if self.target and motion().Guard(self.target.root) then self:Take(nil) end
+        end
         if key~="ravenMode" or not self.scope then return end
         self.lock=nil;self.nextPick=0;self.chosen=nil
         if self.settings.ravenMode==MANUAL then self:Take(nil) end
@@ -12953,7 +13007,7 @@ return function(ctx)
         local pos=model.PrimaryPart.Position
         local m=motion()
         local move=m.Motion(self,root,m.Sample(self,root,now),now)
-        move.air=math.abs(move.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params)
+        move.air=not move.steady and (math.abs(move.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params))
         -- What is on the screen is old already: the server has the target further on when the explosion arrives.
         local ok,ping=pcall(function() return ctx.player:GetNetworkPing() end)
         local late=math.clamp(ok and tonumber(ping) or 0,0,.3)+.05
@@ -12963,7 +13017,8 @@ return function(ctx)
         if way.Magnitude>.05 then self.course=self:Around(pos,point,now) end
         -- Distance to the body, not to its middle.
         local off=pos-m.Predict(self,root,move,late)
-        local gap=V(outside(off.X,1),outside(off.Y,2.8),outside(off.Z,1)).Magnitude
+        local half=m.Guard(root) and root.Size*.5 or V(1,2.8,1)
+        local gap=V(outside(off.X,half.X),outside(off.Y,half.Y),outside(off.Z,half.Z)).Magnitude
         local passing=self.lastGap and gap>self.lastGap+.05 and gap<=pass
         self.lastGap=gap
         if self.settings.ravenDetonate and (gap<=touch or passing) and now>=(self.nextBlast or 0)
@@ -13081,8 +13136,8 @@ return function(ctx)
             return
         end
         local picking=now>=self.nextPick
-        if picking then motion().Refresh(self,now);self.around=self.enemies end -- Fills enemies and params, sets nextPick.
-        if self.target and bridge:Alive(self.target.player)~=self.target.root then self:Take(nil) end
+        if picking then motion().Refresh(self,now,self.settings.ravenGuards);self.around=self.enemies end -- Fills enemies and params, sets nextPick.
+        if self.target and motion().Living(self.target.player)~=self.target.root then self:Take(nil) end
         local mode=self.settings.ravenMode
         local model=flying and self:Model()
         local camera=ctx.camera()
@@ -16009,6 +16064,13 @@ local function updateScanner(skipSearch)
             -- The Titan and Diamond Guardians get the card without the crosshair frame.
             local boss=runtime.bosses and runtime.bosses.models[currentTarget.Parent]
             if boss and (boss.kind=="DiamondGuardian" or boss.kind=="GolemBoss") then destroyLockVisuals() else createScanner(currentTarget) end
+        end
+        -- A guardian gets the crosshair only while the raven is locked on it.
+        local guard=currentTarget and runtime.bosses and runtime.bosses.models[currentTarget.Parent]
+        if guard and guard.kind=="DiamondGuardian" then
+            local locked=currentTarget==runtime.scannerRaven
+            if locked and not scannerGui then createScanner(currentTarget)
+            elseif not locked and scannerGui then destroyLockVisuals() end
         end
         if not bestTarget and currentTarget and (not runtime.scannerLastSeen or os.clock()-runtime.scannerLastSeen>=15) then
             runtime.scannerLastSeen=nil;runtime.scannerShield=nil
