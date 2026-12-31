@@ -547,6 +547,7 @@ return {
     vulcan={type="boolean",default=false},
     vulcanFire={type="boolean",default=true},
     vulcanEdge={type="boolean",default=true},
+    vulcanMilo={type="boolean",default=true},
     vulcanClean={type="boolean",default=false},
     vulcanMode={type="number",min=1,max=3,step=1,default=1,names={"Lock-on","Nearest","Off"}},
     vulcanBind={type="keybind",default="Unknown"},
@@ -12196,7 +12197,7 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="vulcan",title="Vulcan Helper",interval=0}
     f.clock,f.gameTime=os.clock,time
-    f.options={{"vulcan","Enabled"},{"vulcanMode","Mode"},{"vulcanBind","Switch mode key"},{"vulcanFire","Auto fire"},{"vulcanEdge","Shoot past cover"},{"vulcanClean","Clean screen"},{"vulcanLock","Lock time (s)"},{"vulcanCone","Lock angle (deg)"},{"vulcanTurn","Turn speed (deg/s)"},{"vulcanRange","Range (studs)"}}
+    f.options={{"vulcan","Enabled"},{"vulcanMode","Mode"},{"vulcanBind","Switch mode key"},{"vulcanFire","Auto fire"},{"vulcanEdge","Shoot past cover"},{"vulcanMilo","Ignore Milo in a still block"},{"vulcanClean","Clean screen"},{"vulcanLock","Lock time (s)"},{"vulcanCone","Lock angle (deg)"},{"vulcanTurn","Turn speed (deg/s)"},{"vulcanRange","Range (studs)"}}
     local LOCK,NEAREST,OFF=1,2,3
     local pitchLimit=.8 -- The game clamps the turret to this angle.
     local walkLimit=26
@@ -12421,6 +12422,36 @@ return function(ctx)
         self.params.FilterDescendantsInstances=ignore
         self.enemies=enemies
         for root in pairs(self.tracks) do if not root.Parent then self.tracks[root]=nil end end
+    end
+    -- Milo disguised as a block looks like any other block. He is a target only while the block moves in plain sight of
+    -- the turret, and for a moment after that.
+    function f:Noticed(enemy,origin,now)
+        local root=enemy.root
+        local block=world:FindFirstChild("DisguisedPlayerBlock_"..tostring(enemy.player.UserId))
+        if not block then self.blocks[root]=nil;return true end
+        local pos=root.Position
+        local seen=self.blocks[root]
+        if not seen then seen={rest=pos,till=0};self.blocks[root]=seen end
+        local speed=between(self.tracks[root],now-.2,now)
+        if not speed or speed.Magnitude<3 then
+            if now>=seen.till then seen.rest=pos end
+        -- Settling into the grid moves the block too, by less than one block.
+        elseif (pos-seen.rest).Magnitude>2.5 then
+            local hit=world:Raycast(origin,pos-origin,self.params)
+            if not hit or hit.Instance and hit.Instance:IsDescendantOf(block) then seen.till=now+.4 end
+        end
+        return now<seen.till
+    end
+    function f:Spot(origin,now)
+        self.enemies=self.around
+        if not self.settings.vulcanMilo then return end
+        local visible,hidden={},{}
+        for _,enemy in ipairs(self.around) do
+            if self:Noticed(enemy,origin,now) then table.insert(visible,enemy) else hidden[enemy.root]=true end
+        end
+        self.enemies=visible
+        if self.lock and hidden[self.lock.root] then self.lock=nil end
+        if self.target and hidden[self.target.root] then self:Release() end
     end
     -- Direction for the bullet, or nil when the target is out of reach. open tells whether nothing stands in the way.
     function f:Shot(origin,root,now)
@@ -12710,8 +12741,9 @@ return function(ctx)
         local steering=self:Steered(control,now,dt)
         if steering and self.quickUntil and now<self.quickUntil then self.quickUntil=now+1 end
         local picking=now>=self.nextPick
-        if picking then self:Refresh(now) end
-        for _,enemy in ipairs(self.enemies) do self:Sample(enemy.root,now) end
+        if picking then self:Refresh(now);self.around=self.enemies end
+        for _,enemy in ipairs(self.around) do self:Sample(enemy.root,now) end
+        self:Spot(origin,now)
         local mode=self.settings.vulcanMode
         if mode==NEAREST and picking then self:Closest(origin,now) end
         if self.target then self:Attack(turret,control,origin,look,now,dt,steering) end
@@ -12735,7 +12767,8 @@ return function(ctx)
     function f:Start()
         if self.scope then return end
         self.scope=ctx.host:Scope();self.live=false
-        self.params=aim:Params();self.enemies={};self.nextPick=0
+        self.params=aim:Params();self.enemies={};self.around={};self.nextPick=0
+        self.blocks=setmetatable({},{__mode="k"})
         self.tracks=setmetatable({},{__mode="k"})
         self.unwatch=ctx.kits:OnChanged(self,function() self:Sync() end)
     end
@@ -12745,7 +12778,7 @@ return function(ctx)
         aim:Subscribe("vulcan",nil)
         self:Idle();self.live=false
         self.scope:Close();self.scope=nil;self.bar=nil
-        self.tracks=nil;self.enemies=nil;self.params=nil
+        self.tracks=nil;self.enemies=nil;self.around=nil;self.blocks=nil;self.params=nil
     end
     f.Dispose=f.Stop
     return f
