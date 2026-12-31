@@ -13632,6 +13632,8 @@ return function(ctx)
     local common={InventoryApp=true,ChestApp=true,BedwarsItemShopApp=true,TeamUpgradeApp=true,EnchantTable=true,CreativeInventory=true,
         FlamethrowerApp=true,FrostyHammerApp=true,ContractSelect=true,CardSelection=true,CardUpgrades=true,KitShopApp=true,
         TrainingRoomKitSelectionApp=true,TrainingRoomCommandsListApp=true}
+    -- HudFrame shows FPS and ping and stays over every window. The compact HP switches its own screen and asks Covers.
+    local kept={HudFrame=true,CrosshairHP_Label=true}
     ctx.bridge.wantMenus=true
 
     function menus:Open()
@@ -13761,8 +13763,7 @@ return function(ctx)
             table.insert(entries,{key="MatchEventsHUD",frame=workspaceUI.custom and workspaceUI.custom.stack})
         end
         for _,entry in ipairs(entries) do
-            -- The compact HP switches its own screen and asks Covers.
-            if entry.frame and entry.key~="CrosshairHP_Label" and not self.held[entry.frame] then hide(entry.frame,entry.key) end
+            if entry.frame and not kept[entry.key] and not self.held[entry.frame] then hide(entry.frame,entry.key) end
         end
     end
     function menus:Tick(dt)
