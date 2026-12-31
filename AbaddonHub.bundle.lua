@@ -570,6 +570,8 @@ return {
     kitTimerOther={type="boolean",default=true},
     barbarian={type="boolean",default=false},
     barbarianHits={type="boolean",default=true},
+    zola={type="boolean",default=false},
+    zolaBind={type="keybind",default="Unknown"},
     raven={type="boolean",default=false},
     ravenDetonate={type="boolean",default=true},
     ravenAvoid={type="boolean",default=true},
@@ -1763,7 +1765,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -1775,6 +1777,7 @@ return function(ctx, factories)
         if key==host.features.VulcanHelper.settings.vulcanBind then host.features.VulcanHelper:NextMode() end
         if key==host.features.RavenHelper.settings.ravenTeamBind then host.features.RavenHelper:NextTeam() end
         if key==host.features.RavenHelper.settings.ravenBind then host.features.RavenHelper:NextMode() end
+        if key==host.features.ZolaHelper.settings.zolaBind then host.features.ZolaHelper:Press() end
         if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
@@ -2037,6 +2040,11 @@ return function(ctx: any)
                     node=node and node:FindFirstChild(name)
                 end
                 if node and node:IsA("ModuleScript") then candidates.AppController={node} end
+            end
+            if self.wantAbilities then
+                local core=ctx.ReplicatedStorage
+                for _,name in ipairs({"rbxts_include","node_modules","@flamework","core","out"}) do core=core and core:FindFirstChild(name) end
+                if core and core:IsA("ModuleScript") then candidates.Flamework={core} end
             end
             if self.wantBlocks then
                 local engine=ctx.ReplicatedStorage
@@ -13367,6 +13375,223 @@ return function(ctx)
         self:Idle();self.live=false
         self.scope:Close();self.scope=nil;self.bar=nil;self.side=nil;self.sides=nil;self.sideOut=nil
         self.tracks=nil;self.enemies=nil;self.around=nil;self.blocks=nil;self.params=nil
+    end
+    f.Dispose=f.Stop
+    return f
+end
+    end)()
+    factories.ZolaHelper = (function()
+-- A red copy of Zola's Soul Link button with its own key: links every enemy in range one after another.
+-- Each link goes through the game's own ability, so its cooldown, animation, sound, beams and highlight stay native.
+-- The game links SoulBrokerController.target and picks it again ten times a second; the target is held for one link only.
+return function(ctx)
+    local bridge,cs,world=ctx.bridge,ctx.CollectionService,ctx.workspace
+    local V=Vector3.new
+    local ABILITY="soul_link"
+    local RANGE=50 -- The game's TARGETTING_RANGE. The server refuses targets a little farther away.
+    local MAX=8 -- MAX_SOUL_LINKS of the game.
+    local PATIENCE=2 -- Seconds to wait for the server's answer, two round trips.
+    local red,dark=Color3.fromRGB(255,64,78),Color3.fromRGB(69,26,28)
+    local f={category="Autokit",enabledKey="zola",title="Zola Helper",interval=.05}
+    f.clock=os.clock
+    f.options={{"zola","Enabled"},{"zolaBind","Link all enemies key"}}
+
+    -- Game -------------------------------------------------------------------------------------------------------
+    local function broker()
+        local controller=bridge:Controller("SoulBrokerController")
+        return type(controller)=="table" and type(controller.soulLinkMaids)=="table" and controller or nil
+    end
+    local function abilities()
+        local controller=bridge:Field("AbilityController")
+        if not controller then
+            local flamework=bridge:Field("Flamework")
+            if type(flamework)~="table" or type(flamework.resolveDependency)~="function" then return end
+            local ok,value=pcall(flamework.resolveDependency,"@easy-games/game-core:client/controllers/ability/ability-controller@AbilityController")
+            if not ok or type(value)~="table" then return end
+            controller=value;bridge.modules.AbilityController=value
+        end
+        return type(controller.useAbility)=="function" and type(controller.cooldownController)=="table" and controller or nil
+    end
+    local function native()
+        local node=ctx.player:FindFirstChild("PlayerGui")
+        for _,name in ipairs({"ActionBarScreenGui","ActionBar","AbilityButtons",ABILITY}) do node=node and node:FindFirstChild(name) end
+        return node
+    end
+    local function foot(model,root)
+        local hum=model:FindFirstChildOfClass("Humanoid")
+        return root.Position-V(0,(hum and hum.HipHeight or 0)+root.Size.Y/2,0)
+    end
+    -- The same four rays as in the game: one free ray is enough.
+    function f:Open(model,root,own)
+        local a,b=foot(ctx.player.Character,own),foot(model,root)
+        for _,from in ipairs({b+V(0,5,0),b}) do
+            for _,to in ipairs({a+V(0,5,0),a+V(0,2.5,0)}) do
+                if not world:Raycast(from,to-from,self.params) then return true end
+            end
+        end
+        return false
+    end
+    -- Enemies that can be linked now, the closest first, and the number of enemies linked already.
+    function f:Find()
+        local links=broker()
+        local own=bridge:Alive(ctx.player)
+        local list,linked={},0
+        if not links or not own then return list,linked end
+        local ignore=cs:GetTagged("entity")
+        ignore=table.clone(ignore)
+        for _,o in ipairs(cs:GetTagged("DontBlockAbilityRaycast")) do table.insert(ignore,o) end
+        table.insert(ignore,ctx.player.Character)
+        self.params.FilterDescendantsInstances=ignore
+        for _,player in ipairs(ctx.dummies:Roster()) do
+            local model=player.Character
+            local root=model and player~=ctx.player and player:GetAttribute("Spectator")~=true and bridge:Enemy(player) and bridge:Alive(player)
+            if root then
+                if links.soulLinkMaids[model] then linked+=1
+                else
+                    local away=(root.Position-own.Position).Magnitude
+                    local hidden=typeof(player)=="Instance" and cs:HasTag(player,"PlayerHidden")
+                    if away<=RANGE and not hidden and self:Open(model,root,own) then table.insert(list,{model=model,away=away}) end
+                end
+            end
+        end
+        table.sort(list,function(x,y) return x.away<y.away end)
+        return list,linked
+    end
+
+    -- Links ------------------------------------------------------------------------------------------------------
+    function f:Hold(links,model)
+        self:Let()
+        local own=rawget(links,"setTarget")
+        self.held={links=links,own=own}
+        links.target=model
+        links.setTarget=function(object) object.target=model end
+    end
+    function f:Let()
+        local held=self.held
+        if not held then return end
+        self.held=nil
+        held.links.setTarget=held.own
+    end
+    function f:Finish() self:Let();self.run=nil end
+    -- Called by the key and by a click on the button.
+    function f:Press()
+        if not self.live or self.run or not self.button then return end
+        self.run={tried={},since=f.clock()}
+        self:Step(f.clock())
+        self:Draw()
+    end
+    function f:Step(now)
+        local run=self.run
+        local links,ability=broker(),abilities()
+        if not links or not ability or not bridge:Alive(ctx.player) then return self:Finish() end
+        if run.model then
+            if not links.soulLinkMaids[run.model] and now-run.sentAt<PATIENCE and run.model.Parent then return end
+            -- Linked, refused by the server or gone.
+            run.tried[run.model]=true;run.model=nil;run.since=now;self:Let()
+        end
+        local cooldown=ability.cooldownController
+        if cooldown:isOnCooldown(ABILITY) then
+            -- Another cooldown than the ability's own second.
+            if now-run.since>3 then self:Finish() end
+            return
+        end
+        local list,linked=self:Find()
+        local model
+        for _,target in ipairs(list) do if not run.tried[target.model] then model=target.model;break end end
+        if not model or linked>=MAX then return self:Finish() end
+        self:Hold(links,model)
+        local ok=pcall(ability.useAbility,ability,ABILITY)
+        -- The cooldown starts only when the game accepted the ability: silence and other blocks end the row.
+        if not ok or not cooldown:isOnCooldown(ABILITY) then return self:Finish() end
+        run.model=model;run.sentAt=now
+    end
+
+    -- Button -----------------------------------------------------------------------------------------------------
+    local function round(o) Instance.new("UICorner",o).CornerRadius=UDim.new(1,0) end
+    local function badge(host,button,name,anchor,position,color)
+        local frame=Instance.new("Frame",button)
+        frame.Name=name;frame.BorderSizePixel=0;frame.BackgroundColor3=color;frame.ZIndex=10
+        frame.AnchorPoint=anchor;frame.Position=position;frame.Size=UDim2.new(.37,0,.37,0);round(frame)
+        local label=host:Text(frame,"Label","",UDim2.new(.78,0,.78,0),UDim2.new(.5,0,.5,0),12)
+        label.AnchorPoint=Vector2.new(.5,.5);label.TextScaled=true;label.ZIndex=11
+        return frame,label
+    end
+    function f:Build(beside)
+        local button=Instance.new("ImageButton",beside.Parent)
+        button.Name="AbaddonSoulLinkAll";button.Image="";button.AutoButtonColor=true;button.BorderSizePixel=0
+        button.BackgroundColor3=dark;button.BackgroundTransparency=.3
+        button.Size=beside.Size;button.LayoutOrder=(beside.LayoutOrder or 0)+1;round(button)
+        Instance.new("UIAspectRatioConstraint",button).AspectRatio=1
+        -- The game has the chain only as a teal picture, which cannot be tinted red. Two rings draw the same sign.
+        local rings={}
+        for i,at in ipairs({.4,.6}) do
+            local ring=Instance.new("Frame",button)
+            ring.Name="Ring"..i;ring.BackgroundTransparency=1;ring.AnchorPoint=Vector2.new(.5,.5);ring.ZIndex=4
+            ring.Position=UDim2.new(at,0,1-at,0);ring.Size=UDim2.new(.34,0,.19,0);ring.Rotation=-45;round(ring)
+            local stroke=Instance.new("UIStroke",ring);stroke.Color=red;stroke.Thickness=3
+            rings[i]=stroke
+        end
+        local host=ctx.host
+        local key,keyText=badge(host,button,"Hotkey",Vector2.new(.1,.9),UDim2.new(0,0,1,0),Color3.fromRGB(36,36,36))
+        local count,countText=badge(host,button,"Count",Vector2.new(.9,.1),UDim2.new(1,0,0,0),Color3.fromRGB(190,36,48))
+        button.MouseButton1Click:Connect(function() self:Press() end)
+        self.button={frame=button,beside=beside,rings=rings,key=key,keyText=keyText,count=count,countText=countText}
+    end
+    function f:Remove()
+        if self.button then self.button.frame:Destroy();self.button=nil end
+    end
+    function f:Draw()
+        local beside=native()
+        if self.button and (not beside or self.button.frame.Parent~=beside.Parent) then self:Remove() end
+        if not beside then return end
+        if not self.button then self:Build(beside) end
+        local b,now=self.button,f.clock()
+        if not self.nextScan or now>=self.nextScan then
+            self.nextScan=now+.2
+            local list,linked=self:Find()
+            self.ready=math.min(#list,MAX-linked)
+        end
+        local ready=self.ready
+        local size=b.frame.AbsoluteSize
+        local thickness=math.max(2,(size and size.X or 55)*.06)
+        local faded=self.run and .15+.35*math.abs(math.sin(now*6)) or ready==0 and .55 or 0
+        for _,stroke in ipairs(b.rings) do stroke.Thickness=thickness;stroke.Transparency=faded end
+        b.frame.BackgroundTransparency=self.run and .1 or .3
+        local key=self.settings.zolaBind
+        b.key.Visible=key~="Unknown";b.keyText.Text=key
+        b.count.Visible=ready>0;b.countText.Text=tostring(ready)
+    end
+
+    -- Lifecycle --------------------------------------------------------------------------------------------------
+    function f:Update()
+        if not self.live then return end
+        if not broker() or not abilities() then
+            bridge:Discover()
+            return
+        end
+        if self.run then self:Step(f.clock()) end
+        self:Draw()
+    end
+    function f:Changed(key) if key=="zolaBind" and self.live and self.button then self:Draw() end end
+    function f:Sync()
+        if not self.scope then return end
+        local live=ctx.kits.ownKits.soul_broker==true
+        if live==self.live then return end
+        self.live=live
+        if live then bridge.wantTools=true;bridge.wantAbilities=true;bridge.nextDiscovery=0
+        else self:Finish();self:Remove() end
+    end
+    function f:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.live=false
+        self.params=ctx.aim:Params();self.ready=0;self.nextScan=nil
+        self.unwatch=ctx.kits:OnChanged(self,function() self:Sync() end)
+    end
+    function f:Stop()
+        if not self.scope then return end
+        self.unwatch();self.unwatch=nil
+        self:Finish();self:Remove();self.live=false
+        self.scope:Close();self.scope=nil;self.params=nil
     end
     f.Dispose=f.Stop
     return f
