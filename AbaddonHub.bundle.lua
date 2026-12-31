@@ -560,6 +560,7 @@ return {
     ravenAvoid={type="boolean",default=true},
     ravenMode={type="number",min=1,max=4,step=1,default=1,names={"Lock-on","Nearest","Low HP","Manual"}},
     ravenRange={type="number",min=50,max=1000,step=10,default=300},
+    ravenMilo={type="boolean",default=true},
     ravenClean={type="boolean",default=true},
     ravenBind={type="keybind",default="Unknown"},
     ravenLock={type="number",min=.2,max=3,step=.1,default=1},
@@ -12424,7 +12425,7 @@ return function(ctx)
         for root in pairs(self.tracks) do if not root.Parent then self.tracks[root]=nil end end
     end
     -- Milo disguised as a block looks like any other block. He is a target only while the block moves in plain sight of
-    -- the turret, and for a moment after that.
+    -- the turret or the raven, and for a moment after that.
     function f:Noticed(enemy,origin,now)
         local root=enemy.root
         local block=world:FindFirstChild("DisguisedPlayerBlock_"..tostring(enemy.player.UserId))
@@ -12442,16 +12443,17 @@ return function(ctx)
         end
         return now<seen.till
     end
-    function f:Spot(origin,now)
+    -- Keeps the noticed ones in enemies. RavenHelper calls this with its own state.
+    function f:Spot(origin,now,on)
         self.enemies=self.around
-        if not self.settings.vulcanMilo then return end
+        if not on then return end
         local visible,hidden={},{}
         for _,enemy in ipairs(self.around) do
-            if self:Noticed(enemy,origin,now) then table.insert(visible,enemy) else hidden[enemy.root]=true end
+            if f.Noticed(self,enemy,origin,now) then table.insert(visible,enemy) else hidden[enemy.root]=true end
         end
         self.enemies=visible
         if self.lock and hidden[self.lock.root] then self.lock=nil end
-        if self.target and hidden[self.target.root] then self:Release() end
+        return self.target~=nil and hidden[self.target.root]==true
     end
     -- Direction for the bullet, or nil when the target is out of reach. open tells whether nothing stands in the way.
     function f:Shot(origin,root,now)
@@ -12743,7 +12745,7 @@ return function(ctx)
         local picking=now>=self.nextPick
         if picking then self:Refresh(now);self.around=self.enemies end
         for _,enemy in ipairs(self.around) do self:Sample(enemy.root,now) end
-        self:Spot(origin,now)
+        if self:Spot(origin,now,self.settings.vulcanMilo) then self:Release() end
         local mode=self.settings.vulcanMode
         if mode==NEAREST and picking then self:Closest(origin,now) end
         if self.target then self:Attack(turret,control,origin,look,now,dt,steering) end
@@ -12794,7 +12796,7 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="raven",title="Raven Helper",interval=0}
     f.clock=os.clock
-    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
+    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
     local speed=55 -- FlightSpeed of the game's RavenController.
     local touch=1.5 -- Studs between the raven and the body when it explodes.
     local pass=4 -- The same for a raven that is already flying past.
@@ -13079,26 +13081,28 @@ return function(ctx)
             return
         end
         local picking=now>=self.nextPick
-        if picking then motion().Refresh(self,now) end -- Fills enemies and params, sets nextPick.
+        if picking then motion().Refresh(self,now);self.around=self.enemies end -- Fills enemies and params, sets nextPick.
         if self.target and bridge:Alive(self.target.player)~=self.target.root then self:Take(nil) end
         local mode=self.settings.ravenMode
         local model=flying and self:Model()
-        if picking and mode~=LOCK and mode~=MANUAL and not (self.chosen and self.target) then
-            local camera=ctx.camera()
-            local origin=model and model.PrimaryPart.Position or localRoot() or camera and camera.CFrame.Position
-            if origin then self:Choose(origin) end
+        local camera=ctx.camera()
+        local origin=model and model.PrimaryPart.Position or localRoot() or camera and camera.CFrame.Position
+        if origin then
+            for _,enemy in ipairs(self.around) do motion().Sample(self,enemy.root,now) end
+            if motion().Spot(self,origin,now,self.settings.ravenMilo) then self:Take(nil) end
+        end
+        if origin and picking and mode~=LOCK and mode~=MANUAL and not (self.chosen and self.target) then
+            self:Choose(origin)
             -- A raven in the air stays with its target.
             self.chosen=flying and self.target~=nil or nil
         end
         local target=self.target
-        if target then motion().Sample(self,target.root,now) end
         if flying then
             self.lock=nil
             if self.settings.ravenClean then self:Clean() else self:Restore(true) end
             -- The marker appears when the take-off animation is over.
             if target and model and model:FindFirstChild("Flying") then self:Fly(model,now) else self.course=nil end
         elseif mode==LOCK then
-            local camera=ctx.camera()
             if camera then self:Capture(camera.CFrame.Position,camera.CFrame.LookVector,dt) end
         end
         self:Draw(flying)
@@ -13113,7 +13117,8 @@ return function(ctx)
     function f:Start()
         if self.scope then return end
         self.scope=ctx.host:Scope();self.live=false
-        self.params=aim:Params();self.enemies={};self.nextPick=0
+        self.params=aim:Params();self.enemies={};self.around={};self.nextPick=0
+        self.blocks=setmetatable({},{__mode="k"})
         self.tracks=setmetatable({},{__mode="k"})
         self.scope:Connect(ctx.RunService.RenderStepped,function(dt) self:View(dt) end)
         self.scope:Connect(ctx.RunService.Stepped,function() self:Push() end)
@@ -13124,7 +13129,7 @@ return function(ctx)
         self.unwatch();self.unwatch=nil
         self:Idle();self.live=false
         self.scope:Close();self.scope=nil;self.bar=nil
-        self.tracks=nil;self.enemies=nil;self.params=nil
+        self.tracks=nil;self.enemies=nil;self.around=nil;self.blocks=nil;self.params=nil
     end
     f.Dispose=f.Stop
     return f
