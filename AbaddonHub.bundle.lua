@@ -573,13 +573,14 @@ return {
     raven={type="boolean",default=false},
     ravenDetonate={type="boolean",default=true},
     ravenAvoid={type="boolean",default=true},
-    ravenMode={type="number",min=1,max=4,step=1,default=1,names={"Lock-on","Nearest","Low HP","Manual"}},
+    ravenMode={type="number",min=1,max=5,step=1,default=1,names={"Lock-on","Nearest","Low HP","Manual","Team"}},
     ravenRange={type="number",min=50,max=1000,step=10,default=300},
     ravenMilo={type="boolean",default=true},
     ravenGuards={type="boolean",default=true},
     ravenTitan={type="boolean",default=true},
     ravenClean={type="boolean",default=true},
     ravenBind={type="keybind",default="Unknown"},
+    ravenTeamBind={type="keybind",default="Unknown"},
     ravenLock={type="number",min=.2,max=3,step=.1,default=1},
     ravenCone={type="number",min=3,max=30,step=1,default=8},
     umaEnabled={type="boolean",default=false},
@@ -1772,6 +1773,7 @@ return function(ctx, factories)
         end
         if key==host.features.VulcanHelper.settings.vulcanTeamBind then host.features.VulcanHelper:NextTeam() end
         if key==host.features.VulcanHelper.settings.vulcanBind then host.features.VulcanHelper:NextMode() end
+        if key==host.features.RavenHelper.settings.ravenTeamBind then host.features.RavenHelper:NextTeam() end
         if key==host.features.RavenHelper.settings.ravenBind then host.features.RavenHelper:NextMode() end
         if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
     end
@@ -12713,6 +12715,7 @@ return function(ctx)
         local name=team and team.Name or bridge:Team(player)
         if name~="Spectators" then return name end
     end
+    -- RavenHelper calls Sides, Wanted, CycleTeam and TeamList with its own state.
     -- Enemy teams of the match in the game's own order. A team stays listed while its players respawn.
     function f:Sides()
         local found,list={},{}
@@ -12740,16 +12743,26 @@ return function(ctx)
         self.sideOut=self.side~=nil and found[self.side]==nil
     end
     function f:Wanted(enemy) return not enemy.boss and sideOf(enemy.player)==self.side end
-    -- Called by the team key. Works only in the turret view with the team card chosen.
-    function f:NextTeam()
-        if not self.turret or self.settings.vulcanMode~=TEAM then return end
-        self:Sides()
+    -- Chooses the next team; true when it is another one.
+    function f:CycleTeam()
+        f.Sides(self)
         if #self.sides==0 then return end
         local index=0
         for i,side in ipairs(self.sides) do if side.key==self.side then index=i end end
         local old=self.side
         self.side=self.sides[index%#self.sides+1].key;self.sideOut=false
-        if self.side~=old then self:Release();self.nextPick=0 end
+        self.nextPick=0
+        return self.side~=old
+    end
+    -- The side list for LockCards, the line under the card title and whether there is nobody to attack.
+    function f:TeamList(key)
+        if not self.sides then f.Sides(self) end
+        local list={title=key~="Unknown" and "Teams  ["..key.."]" or "Teams: set a key",items=self.sides,selected=self.side}
+        return list,self.sideOut and self.side.." is out" or self.side or "No enemy teams",self.sideOut or not self.side
+    end
+    -- Called by the team key. Works only in the turret view with the team card chosen.
+    function f:NextTeam()
+        if self.turret and self.settings.vulcanMode==TEAM and self:CycleTeam() then self:Release() end
     end
     -- Nearest and team modes: the closest enemy with a line of fire. The current one is kept unless another is clearly closer.
     function f:Closest(origin,now)
@@ -12813,16 +12826,11 @@ return function(ctx)
         local shown=lock or target
         local held=target and not lock and self.shot and self.shot.open
         local off=settings.vulcanMode==OFF
-        local list
-        if settings.vulcanMode==TEAM then
-            if not self.sides then self:Sides() end
-            teamHints[TEAM]=self.sideOut and self.side.." is out" or self.side or "No enemy teams"
-            list={title=settings.vulcanTeamBind~="Unknown" and "Teams  ["..settings.vulcanTeamBind.."]" or "Teams: set a key",
-                items=self.sides,selected=self.side}
-        end
+        local list,nobody
+        if settings.vulcanMode==TEAM then list,teamHints[TEAM],nobody=self:TeamList(settings.vulcanTeamBind) end
         ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.vulcanMode.names,hints=list and teamHints or hints,mode=settings.vulcanMode,list=list,
             key=settings.vulcanBind,player=shown and shown.player,bright=(lock or held or off) and true or false,
-            state=off and "OFF" or list and not target and (self.sideOut or not self.side) and "NO TEAM" or lock and string.format("%.1f s",math.max(0,need-lock.time))
+            state=off and "OFF" or nobody and not target and "NO TEAM" or lock and string.format("%.1f s",math.max(0,need-lock.time))
                 or held and "LOCKED" or target and self.shot and self.shot.thin and "WALL" or target and "HIDDEN" or "READY",
             fill=not off and (lock and math.clamp(lock.time/need,0,1) or target and 1 or 0) or nil})
     end
@@ -12995,7 +13003,7 @@ end
     end)()
     factories.RavenHelper = (function()
 -- Lock-on for the raven. With the raven in hand, holding the view near an enemy fills a bar at any distance; a full bar
--- locks the target. A key switches between the lock, the nearest enemy, the weakest one and manual control. After the launch the raven flies to the target with lead and explodes next to it.
+-- locks the target. A key switches between the lock, the nearest enemy, the weakest one, manual control and one team; a second key picks the team. After the launch the raven flies to the target with lead and explodes next to it.
 -- The game steers the raven by the camera and turns it with a delay. The camera follows the course here, and the exact
 -- velocity is written after the game's own step, at the game's own speed. No mouse event is sent.
 return function(ctx)
@@ -13003,13 +13011,14 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="raven",title="Raven Helper",interval=0}
     f.clock=os.clock
-    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenGuards","Target Diamond Guardians"},{"ravenTitan","Target Titan"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
+    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenTeamBind","Switch team key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenGuards","Target Diamond Guardians"},{"ravenTitan","Target Titan"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
     local speed=55 -- FlightSpeed of the game's RavenController.
     local touch=1.5 -- Studs between the raven and the body when it explodes.
     local pass=4 -- The same for a raven that is already flying past.
     local farthest=1 -- Seconds of lead at most: a longer guess is worse than none.
-    local LOCK,LOWHP,MANUAL=1,3,4
-    local hints={"Aim at a player","Closest enemy","Weakest enemy in range","Manual control"}
+    local LOCK,LOWHP,MANUAL,TEAM=1,3,4,5
+    local hints={"Aim at a player","Closest enemy","Weakest enemy in range","Manual control","Closest of one team"}
+    local teamHints=table.clone(hints)
     -- The movement prediction is the one of the turret. It keeps all its state in the module it is called with.
     local function motion() return ctx.host.features.VulcanHelper end
     local function lighting() return game:GetService("Lighting") end
@@ -13075,13 +13084,16 @@ return function(ctx)
         self.target=enemy and {root=enemy.root,player=enemy.player} or nil
         self.course=nil;self.route=nil;self.search=nil;self.lastGap=nil
     end
-    -- Nearest and Low HP choose by themselves among the enemies in range.
+    -- Nearest and Low HP choose by themselves among the enemies in range, Team among one team at any distance.
     function f:Choose(origin)
         local current=self.target and self.target.root
+        local team=self.settings.ravenMode==TEAM
         local best,rank
         for _,enemy in ipairs(self.enemies) do
             local away=(enemy.root.Position-origin).Magnitude
-            if away<=self.settings.ravenRange then
+            local fits
+            if team then fits=motion().Wanted(self,enemy) else fits=away<=self.settings.ravenRange end
+            if fits then
                 -- The current target is kept unless another one is clearly better.
                 local value=away*(enemy.root==current and .8 or 1)
                 if self.settings.ravenMode==LOWHP then
@@ -13098,7 +13110,13 @@ return function(ctx)
     end
     -- Called by the mode key, with the raven in hand or in flight.
     function f:NextMode()
-        if self.live and self.bar and self.bar.frame.Visible then ctx.host:Set(self,"ravenMode",self.settings.ravenMode%4+1) end
+        if self.live and self.bar and self.bar.frame.Visible then ctx.host:Set(self,"ravenMode",self.settings.ravenMode%5+1) end
+    end
+    -- Called by the team key while the team card is chosen. In flight the raven turns to the new team.
+    function f:NextTeam()
+        if self.live and self.settings.ravenMode==TEAM and self.bar and self.bar.frame.Visible and motion().CycleTeam(self) then
+            self.chosen=nil;self:Take(nil)
+        end
     end
     function f:Changed(key)
         if self.scope and motion().Dropped(self.settings,key,self.lock) then self.lock=nil end
@@ -13258,14 +13276,16 @@ return function(ctx)
 
     -- Card -------------------------------------------------------------------------------------------------------
     function f:Draw(flying)
-        if not self.bar then self.bar=ctx.lockCards:Build(self.scope,"Abaddon_RavenLock",4) end
+        if not self.bar then self.bar=ctx.lockCards:Build(self.scope,"Abaddon_RavenLock",5) end
         local settings,lock,target=self.settings,self.lock,self.target
         local shown=lock or target
         local manual=settings.ravenMode==MANUAL
-        ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.ravenMode.names,hints=hints,mode=settings.ravenMode,
+        local list,nobody
+        if settings.ravenMode==TEAM then list,teamHints[TEAM],nobody=motion().TeamList(self,settings.ravenTeamBind) end
+        ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.ravenMode.names,hints=list and teamHints or hints,list=list,mode=settings.ravenMode,
             key=settings.ravenBind,player=shown and shown.player,bright=shown~=nil or manual,
             state=lock and string.format("%.1f s",math.max(0,settings.ravenLock-lock.time))
-                or target and (flying and "FLYING" or "LOCKED") or (manual or flying) and "MANUAL" or "READY",
+                or target and (flying and "FLYING" or "LOCKED") or nobody and "NO TEAM" or (manual or flying) and "MANUAL" or "READY",
             fill=not manual and (lock and math.clamp(lock.time/settings.ravenLock,0,1) or target and 1 or 0) or nil})
     end
 
@@ -13304,6 +13324,10 @@ return function(ctx)
             for _,enemy in ipairs(self.around) do motion().Sample(self,enemy.root,now) end
             if motion().Spot(self,origin,now,self.settings.ravenMilo) then self:Take(nil) end
         end
+        if mode==TEAM and picking then
+            motion().Sides(self)
+            if self.target and (self.sideOut or not motion().Wanted(self,self.target)) then self:Take(nil);self.chosen=nil end
+        end
         if origin and picking and mode~=LOCK and mode~=MANUAL and not (self.chosen and self.target) then
             self:Choose(origin)
             -- A raven in the air stays with its target.
@@ -13341,7 +13365,7 @@ return function(ctx)
         if not self.scope then return end
         self.unwatch();self.unwatch=nil
         self:Idle();self.live=false
-        self.scope:Close();self.scope=nil;self.bar=nil
+        self.scope:Close();self.scope=nil;self.bar=nil;self.side=nil;self.sides=nil;self.sideOut=nil
         self.tracks=nil;self.enemies=nil;self.around=nil;self.blocks=nil;self.params=nil
     end
     f.Dispose=f.Stop
