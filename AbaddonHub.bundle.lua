@@ -117,7 +117,7 @@ return function(runtime, tweens)
     end
     function skin:Typography(o,role,padding)
         local strong=role=="title" or role=="brand" or role=="header"
-        o.Font=role=="number" and Enum.Font.Code or strong and Enum.Font.GothamBold or Enum.Font.GothamMedium
+        o.Font=Enum.Font.GothamBold
         if role=="title" then o.TextSize=27
         elseif role=="brand" then o.TextSize=22
         elseif role=="header" then o.TextSize=13;o.TextXAlignment=Enum.TextXAlignment.Left
@@ -356,7 +356,7 @@ return function(runtime, tweens)
         local function part(name,align)
             local label=passive(Instance.new("TextLabel"))
             label.Name=name;label.BackgroundTransparency=1;label.Size=rect(1,0,1,0);label.TextXAlignment=align
-            label.Font=Enum.Font.GothamMedium;label.TextSize=12;label.TextColor3=ink;label.ZIndex=source.ZIndex or 1
+            label.Font=Enum.Font.GothamBold;label.TextSize=12;label.TextColor3=ink;label.ZIndex=source.ZIndex or 1
             label.Parent=source
             return label
         end
@@ -428,7 +428,7 @@ return function(runtime, tweens)
             local inset=parent and parent:GetAttribute("GlassOptions") and 0 or 8
             local on=b:GetAttribute("Checked")==true
             local caption,indicator=record.caption,record.stroke.Parent
-            caption.Font=Enum.Font.GothamMedium
+            caption.Font=Enum.Font.GothamBold
             if record.kind=="check" then
                 -- The same switch as in the card header, one size smaller.
                 indicator.Visible=false
@@ -455,7 +455,7 @@ return function(runtime, tweens)
         elseif record.kind=="arrow" or record.kind=="key" then
             if not b:GetAttribute("GlassRole") then
                 self:Button(b,"button")
-                b.Font=record.kind=="key" and Enum.Font.GothamBold or Enum.Font.Gotham
+                b.Font=Enum.Font.GothamBold
             end
             b.BackgroundColor3=white;b.BackgroundTransparency=record.open and .80 or .92
         elseif record.kind=="header" and b:GetAttribute("GlassSwitch") then
@@ -1504,7 +1504,7 @@ return function(ctx, factories)
                 title.TextXAlignment=Enum.TextXAlignment.Left
                 local box=Instance.new("TextBox",row);box.Name=key;box.ClearTextOnFocus=false
                 box.Size=UDim2.new(1,0,0,28);box.Position=UDim2.new(0,0,0,19);box.BorderSizePixel=0
-                box.Font=Enum.Font.Gotham;box.TextSize=12;box.PlaceholderText=option[3] or "iron, wool ..."
+                box.Font=Enum.Font.GothamBold;box.TextSize=12;box.PlaceholderText=option[3] or "iron, wool ..."
                 Instance.new("UICorner",box).CornerRadius=UDim.new(0,7)
                 local function refresh()
                     if ctx.UIS.GetFocusedTextBox==nil or ctx.UIS:GetFocusedTextBox()~=box then box.Text=feature.settings[key] end
@@ -1518,7 +1518,7 @@ return function(ctx, factories)
                 end)
             elseif rule.type=="boolean" then
                 local button=Instance.new("TextButton",row);button.Size=UDim2.new(1,0,1,0)
-                button.Font=Enum.Font.Gotham;button.TextSize=12;button.AutoButtonColor=false;button.BorderSizePixel=0
+                button.Font=Enum.Font.GothamBold;button.TextSize=12;button.AutoButtonColor=false;button.BorderSizePixel=0
                 Instance.new("UICorner",button).CornerRadius=UDim.new(0,12)
                 local function refresh()
                     local on=feature.settings[key]
@@ -1611,11 +1611,11 @@ return function(ctx, factories)
         section.Size=UDim2.new(1,0,0,32);section.BackgroundTransparency=1;section.ClipsDescendants=true
         local button=existing and existing.button or (name=="TargetScanner" and ctx.runtime.targetScannerButton) or Instance.new("TextButton",section)
         button.Parent=section;button.Size=UDim2.new(1,#options>0 and -36 or 0,0,32);button.Position=UDim2.new(0,0,0,0)
-        button.Font=Enum.Font.Gotham;button.TextSize=14;button.Text=feature.title or (name=="TargetScanner" and "Target Scanner" or name);button.AutoButtonColor=false;button.BorderSizePixel=0
+        button.Font=Enum.Font.GothamBold;button.TextSize=14;button.Text=feature.title or (name=="TargetScanner" and "Target Scanner" or name);button.AutoButtonColor=false;button.BorderSizePixel=0
         if not button:FindFirstChildOfClass("UICorner") then Instance.new("UICorner",button).CornerRadius=UDim.new(0,12) end
         if #options>0 then
             local expand=Instance.new("TextButton",section);expand.Size=UDim2.new(0,32,0,32);expand.Position=UDim2.new(1,-32,0,0)
-            expand.Font=Enum.Font.Gotham;expand.TextSize=14;self.controls:Disclosure(expand,false);expand.BackgroundColor3=Color3.fromRGB(35,35,35)
+            expand.Font=Enum.Font.GothamBold;expand.TextSize=14;self.controls:Disclosure(expand,false);expand.BackgroundColor3=Color3.fromRGB(35,35,35)
             expand.TextColor3=Color3.new(1,1,1);expand.BackgroundTransparency=0.6;expand.AutoButtonColor=false
             Instance.new("UICorner",expand).CornerRadius=UDim.new(0,12)
             local drop=Instance.new("Frame",section);drop.Position=UDim2.new(0,0,0,36);drop.BackgroundTransparency=1
@@ -1751,6 +1751,7 @@ return function(ctx, factories)
         meta=function() return "deploy_chicken",50 end})
     ctx.pumpkins=factories.PumpkinThrow(ctx)
     ctx.lockCards=factories.LockCards(ctx)
+    ctx.gameMenus=factories.GameMenus(ctx)
     ctx.airPath=factories.AirPath(ctx)
     if ctx.runtime.espGui then
         ctx.overlay=factories.SharedESP(ctx,ctx.runtime.espGui);ctx.runtime.overlay=ctx.overlay
@@ -1795,6 +1796,7 @@ return function(ctx, factories)
     end
     local nextController=0
     ctx.runtime:Connect(ctx.RunService.Heartbeat,function(dt)
+        ctx.gameMenus:Tick(dt)
         if os.clock()>=nextController then
             nextController=os.clock()+0.25
             if next(ctx.aim.providers) then
@@ -2025,6 +2027,13 @@ return function(ctx: any)
                     if key=="SyncEvents" then syncNode=node end
                 end
             end
+            if self.wantMenus then
+                local node=ctx.ReplicatedStorage
+                for _,name in ipairs({"rbxts_include","node_modules","@easy-games","game-core","out","client","controllers","app-controller"}) do
+                    node=node and node:FindFirstChild(name)
+                end
+                if node and node:IsA("ModuleScript") then candidates.AppController={node} end
+            end
             if self.wantBlocks then
                 local engine=ctx.ReplicatedStorage
                 for _,name in ipairs({"rbxts_include","node_modules","@easy-games","block-engine","out"}) do engine=engine and engine:FindFirstChild(name) end
@@ -2113,16 +2122,18 @@ return function(ctx: any)
     end
     -- Exact ids only: popups such as TierUpgradeNotificationPopup are listed here during fights too.
     local shopApps={BedwarsItemShopApp=true,TeamUpgradeApp=true}
-    function bridge:ShopOpen()
+    function bridge:OpenApps()
         local store=self:Field("Store")
-        if type(store)~="table" or type(store.getState)~="function" then return false end
+        if type(store)~="table" or type(store.getState)~="function" then return {} end
         local ok,state=pcall(store.getState,store)
         local info=ok and type(state)=="table" and state.AppInfo
         local apps=type(info)=="table" and info.openApps
-        if type(apps)~="table" then return false end
-        for _,id in pairs(apps) do
-            if shopApps[id] then return true end
-        end
+        local result={}
+        for _,id in pairs(type(apps)=="table" and apps or {}) do table.insert(result,id) end
+        return result
+    end
+    function bridge:ShopOpen()
+        for _,id in ipairs(self:OpenApps()) do if shopApps[id] then return true end end
         return false
     end
     function bridge:MatchState()
@@ -8261,6 +8272,7 @@ return function(ctx)
         self.custom.editing=true
         self.custom:Tick()
         ctx.runtime.widgetEditing=true
+        if ctx.gameMenus then ctx.gameMenus:Release() end
         self.editorRoot.Visible=true
         self.stats:SyncSpectateControls()
         if ctx.beginWidgets then ctx.beginWidgets() end
@@ -8566,7 +8578,7 @@ return function(ctx)
             if button:GetAttribute("GlassSwitch") then
                 button.Font=Enum.Font.GothamBold;button.TextSize=13
             else
-                button.Font=Enum.Font.Gotham;button.TextSize=button:GetAttribute("ControlTextSize") or 14
+                button.Font=Enum.Font.GothamBold;button.TextSize=button:GetAttribute("ControlTextSize") or 14
             end
             button.BorderSizePixel=0;button.AutoButtonColor=false
             local corner=button:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",button)
@@ -8575,7 +8587,7 @@ return function(ctx)
             record.painting=false
             return
         end
-        button.Font=record.kind=="key" and Enum.Font.GothamBold or Enum.Font.Gotham
+        button.Font=Enum.Font.GothamBold
         button.TextSize=12;button.AutoButtonColor=false;button.BorderSizePixel=0
         if not ctx.runtime.skin then button.BackgroundColor3=neutral;button.BackgroundTransparency=0.6 end
         local corner=button:FindFirstChildOfClass("UICorner") or Instance.new("UICorner",button)
@@ -8597,7 +8609,7 @@ return function(ctx)
             if button.Size.Y.Scale==0 then button.Size=UDim2.new(button.Size.X.Scale,button.Size.X.Offset,0,button:GetAttribute("ControlRowHeight") or 28) end
             local on=record.read()==true
             button:SetAttribute("Checked",on)
-            record.caption.Font=Enum.Font.Gotham;record.caption.TextSize=button:GetAttribute("ControlTextSize") or 12;record.caption.TextColor3=color
+            record.caption.Font=Enum.Font.GothamBold;record.caption.TextSize=button:GetAttribute("ControlTextSize") or 12;record.caption.TextColor3=color
             record.stroke.Color=on and style.accent or color;record.stroke.Transparency=on and 0 or 0.5
             for _,mark in ipairs(record.marks) do mark.Visible=on;mark.BackgroundColor3=style.accent end
         end
@@ -8656,7 +8668,7 @@ return function(ctx)
         local row=Instance.new("Frame",parent);row.Size=UDim2.new(1,0,0,32);row.BackgroundTransparency=1
         local label=Instance.new("TextLabel",row);label.Name="KeybindLabel";label.Text=title
         label.Size=UDim2.new(0.52,0,1,0);label.BackgroundTransparency=1
-        label.TextXAlignment=Enum.TextXAlignment.Left;label.Font=Enum.Font.Gotham;label.TextSize=12
+        label.TextXAlignment=Enum.TextXAlignment.Left;label.Font=Enum.Font.GothamBold;label.TextSize=12
         local button=Instance.new("TextButton",row)
         self:Keybind(button,read,write)
         return row,button
@@ -9329,7 +9341,7 @@ return function(ctx)
     end
     function library:Button(parent,text,callback)
         local button=Instance.new("TextButton",parent);button.Text=text;button.Size=UDim2.new(1,0,0,32)
-        button.Font=Enum.Font.Gotham;button.TextSize=16;button.BorderSizePixel=0;button.AutoButtonColor=false
+        button.Font=Enum.Font.GothamBold;button.TextSize=16;button.BorderSizePixel=0;button.AutoButtonColor=false
         button:SetAttribute("ControlTextSize",16)
         Instance.new("UICorner",button).CornerRadius=UDim.new(0,12)
         self.scope:Connect(button.MouseButton1Click,callback)
@@ -9349,7 +9361,7 @@ return function(ctx)
         end
         local form=self.scope:Own(Instance.new("Frame",source));form.Name="ThemeForm";form.Size=UDim2.new(1,0,0,132);form.LayoutOrder=-1;form.BackgroundTransparency=1
         local name=Instance.new("TextBox",form);name.Name="ThemeName";name.Size=UDim2.new(1,0,0,32);name.Text=""
-        name.PlaceholderText="Theme name...";name.ClearTextOnFocus=false;name.Font=Enum.Font.Gotham;name.TextSize=16;name.BorderSizePixel=0
+        name.PlaceholderText="Theme name...";name.ClearTextOnFocus=false;name.Font=Enum.Font.GothamBold;name.TextSize=16;name.BorderSizePixel=0
         Instance.new("UICorner",name).CornerRadius=UDim.new(0,12);self.nameBox=name
         self.saveButton=self:Button(form,"Save new theme",function() self:Save(false) end);self.saveButton.Position=UDim2.new(0,0,0,38)
         self.updateButton=self:Button(form,"Update selected",function() self:Save(true) end);self.updateButton.Size=UDim2.new(0.6,-3,0,32);self.updateButton.Position=UDim2.new(0,0,0,76)
@@ -9601,7 +9613,7 @@ return function(ctx)
         self.input=Instance.new("TextBox",self.window.sidebar)
         self.input.Text="";self.input.PlaceholderText="Username or User ID";self.input.ClearTextOnFocus=false
         self.input.Size=UDim2.new(1,0,0,40);self.input.LayoutOrder=1
-        self.input.Font=Enum.Font.Gotham;self.input.TextSize=16;self.input.BorderSizePixel=0;round(self.input,12)
+        self.input.Font=Enum.Font.GothamBold;self.input.TextSize=16;self.input.BorderSizePixel=0;round(self.input,12)
         self.add=self:Button(self.window.sidebar,"Add friend",UDim2.new(1,0,0,40),UDim2.new());self.add.LayoutOrder=2
         self.status=host:Text(self.window.sidebar,"Status","",UDim2.new(1,0,0,68),nil,14)
         self.status.TextWrapped=true;self.status.LayoutOrder=3
@@ -10123,13 +10135,13 @@ return function(runtime,parent,tweens,names)
         end
     end
     label(panel,"A B A D D O N",UDim2.new(1,0,0.22,0),UDim2.new(0,0,0.38,0),Enum.Font.GothamBlack,54,paper).TextScaled=true
-    label(panel,"B E D W A R S   /   2 . 3",UDim2.new(1,0,0,18),UDim2.new(0,0,0.6,4),Enum.Font.Code,13,quiet)
+    label(panel,"B E D W A R S   /   2 . 3",UDim2.new(1,0,0,18),UDim2.new(0,0,0.6,4),Enum.Font.GothamBold,13,quiet)
 
     local bar=block(panel,"AssetsProgress",UDim2.new(0.7,0,0,3),UDim2.new(0.15,0,0.77,0),Color3.fromRGB(41,43,47))
     local fill=block(bar,"Verified",UDim2.new(0,0,1,0),UDim2.new(),mint)
-    local status=label(panel,"Checking local assets",UDim2.new(0.7,0,0,20),UDim2.new(0.15,0,0.77,10),Enum.Font.Code,13,quiet)
+    local status=label(panel,"Checking local assets",UDim2.new(0.7,0,0,20),UDim2.new(0.15,0,0.77,10),Enum.Font.GothamBold,13,quiet)
     status.TextXAlignment=Enum.TextXAlignment.Left
-    local count=label(panel,string.format("00 / %02d",#names),UDim2.new(0.7,0,0,20),UDim2.new(0.15,0,0.77,10),Enum.Font.Code,13,paper)
+    local count=label(panel,string.format("00 / %02d",#names),UDim2.new(0.7,0,0,20),UDim2.new(0.15,0,0.77,10),Enum.Font.GothamBold,13,paper)
     count.TextXAlignment=Enum.TextXAlignment.Right
     local images={}
     for index,name in ipairs(names) do
@@ -10152,7 +10164,7 @@ return function(runtime,parent,tweens,names)
     function intro:Fail(reason)
         status.Text="Asset load failed"
         status.TextColor3=Color3.fromRGB(255,153,138)
-        local detail=label(panel,reason,UDim2.new(0.7,0,0,42),UDim2.new(0.15,0,0.89,0),Enum.Font.Gotham,12,paper)
+        local detail=label(panel,reason,UDim2.new(0.7,0,0,42),UDim2.new(0.15,0,0.89,0),Enum.Font.GothamBold,12,paper)
         detail.TextWrapped=true
         for _,image in pairs(images) do image.Parent.Visible=false end
     end
@@ -10207,7 +10219,7 @@ return function(ctx)
     local function input(name,placeholder,size,position)
         local box=Instance.new("TextBox",inputs)
         box.Name=name;box.Size=size;box.Position=position;box.PlaceholderText=placeholder
-        box.Text="";box.ClearTextOnFocus=false;box.TextSize=12;box.Font=Enum.Font.Gotham
+        box.Text="";box.ClearTextOnFocus=false;box.TextSize=12;box.Font=Enum.Font.GothamBold
         box.TextColor3=Color3.new(1,1,1);box.BackgroundColor3=Color3.fromRGB(40,40,40)
         box.BackgroundTransparency=0.6;box.BorderSizePixel=0
         Instance.new("UICorner",box).CornerRadius=UDim.new(0,10)
@@ -13504,6 +13516,7 @@ return function(ctx)
     -- In the game's row until the user moves the widget, then where the user put it.
     local function place(view,width)
         local frame=view.frame
+        if ctx.gameMenus and ctx.gameMenus:Holds(frame) then return end
         local editing=ctx.runtime.widgetEditing==true
         local row=list()
         local saved=ctx.widgetPosition and ctx.widgetPosition(frame.Name)
@@ -13595,6 +13608,159 @@ return function(ctx)
         self:Render()
     end
     return helper
+end
+    end)()
+    factories.GameMenus = (function()
+-- Hides the hub widgets a game window covers: inventory, chest, shops, kit windows, the Roblox menu.
+-- The game registers its windows in AppController: each open app has an id, a layer and a ScreenGui of that id.
+return function(ctx)
+    local menus={held={},areas={}}
+    -- Windows the game opens outside its MAIN and OVERLAY layers.
+    local windows={SnakeShrine=true,SocialApp=true,TournamentApp=true,GiftHistoryApp=true,AchievementsApp=true,PreMatchVotingApp=true}
+    -- Used until AppController is found.
+    local common={InventoryApp=true,ChestApp=true,BedwarsItemShopApp=true,TeamUpgradeApp=true,EnchantTable=true,CreativeInventory=true,
+        FlamethrowerApp=true,FrostyHammerApp=true,ContractSelect=true,CardSelection=true,CardUpgrades=true,KitShopApp=true,
+        TrainingRoomKitSelectionApp=true,TrainingRoomCommandsListApp=true}
+    ctx.bridge.wantMenus=true
+
+    function menus:Open()
+        local ids={}
+        local controller=ctx.bridge:Field("AppController")
+        local apps=type(controller)=="table" and controller.appMap
+        if type(apps)=="table" then
+            for id,app in pairs(apps) do
+                local layer=type(app)=="table" and app.layer
+                if layer=="MAIN" or layer=="OVERLAY" or windows[id] then table.insert(ids,id) end
+            end
+            return ids
+        end
+        ctx.bridge:Discover()
+        for _,id in ipairs(ctx.bridge:OpenApps()) do if common[id] or windows[id] then table.insert(ids,id) end end
+        return ids
+    end
+    local function rectangle(object)
+        local at,size=object.AbsolutePosition,object.AbsoluteSize
+        if not at or not size then return end
+        return {x=at.X,y=at.Y,w=size.X,h=size.Y}
+    end
+    -- Areas the windows really paint. true: a shade over the whole screen, or a window without a known gui.
+    local function painted(ids)
+        local camera=ctx.camera()
+        local view=camera and camera.ViewportSize
+        local root=ctx.player:FindFirstChild("PlayerGui")
+        local areas,budget={},600
+        local function walk(node)
+            for _,o in ipairs(node:GetChildren()) do
+                budget-=1
+                if budget<0 then return true end
+                if not o:IsA("GuiObject") then
+                    if walk(o) then return true end
+                elseif o.Visible then
+                    local class=o.ClassName
+                    local button=class=="ImageButton" or class=="TextButton"
+                    local r=rectangle(o)
+                    -- The shade fades in, so its size counts before its colour does.
+                    if r and button and view and r.w>=view.X*.9 and r.h>=view.Y*.8 then return true end
+                    local solid=(o.BackgroundTransparency or 0)<.95
+                        or (class=="ImageLabel" or class=="ImageButton") and (o.Image or "")~="" and (o.ImageTransparency or 0)<.95
+                        or (class=="TextLabel" or class=="TextButton") and (o.Text or "")~=""
+                    if solid then if r then table.insert(areas,r) end
+                    elseif walk(o) then return true end
+                end
+            end
+        end
+        for _,id in ipairs(ids) do
+            local gui=root and root:FindFirstChild(id)
+            if not gui or walk(gui) then return true end
+        end
+        return areas
+    end
+    local function covered(areas,r)
+        if areas==true then return true end
+        if not r then return false end
+        for _,a in ipairs(areas) do
+            if r.x<a.x+a.w and r.x+r.w>a.x and r.y<a.y+a.h and r.y+r.h>a.y then return true end
+        end
+        return false
+    end
+
+    -- A covered widget waits in an invisible frame of its own screen: its owner keeps updating it and its Visible is not touched.
+    local function shelf(screen)
+        local frame=screen:FindFirstChild("MenuShelf")
+        if frame then return frame end
+        frame=Instance.new("Frame",screen)
+        frame.Name="MenuShelf";frame.BackgroundTransparency=1;frame.BorderSizePixel=0
+        frame.Size=UDim2.new(1,0,1,0);frame.Visible=false
+        return frame
+    end
+    local function restore(frame)
+        local record=menus.held[frame];menus.held[frame]=nil
+        if record.screen then
+            if record.screen.Parent then record.screen.Enabled=true end
+        elseif frame.Parent and frame.Parent==record.shelf and record.home.Parent then frame.Parent=record.home end
+    end
+    function menus:Holds(frame) return self.held[frame]~=nil end
+    function menus:Release()
+        self.areas={};self.key=nil
+        for frame in pairs(self.held) do restore(frame) end
+    end
+    function menus:Covers(object)
+        if self.areas~=true and #self.areas==0 then return false end
+        return covered(self.areas,rectangle(object))
+    end
+    local function hide(frame,key)
+        local home=frame.Parent
+        if not home or not home:IsA("ScreenGui") then return end
+        local record={home=home,area=rectangle(frame)}
+        if not covered(menus.areas,record.area) then return end
+        if key=="AlertFrame" then
+            -- Its owner looks the card up right under the screen.
+            record.screen=home;home.Enabled=false
+        else
+            record.shelf=shelf(home);frame.Parent=record.shelf
+        end
+        menus.held[frame]=record
+    end
+    local function robloxMenu()
+        local ok,open=pcall(function() return game:GetService("GuiService").MenuIsOpen end)
+        return ok and open==true
+    end
+    function menus:Update()
+        if ctx.runtime.widgetEditing then self:Release();return end
+        local roblox=robloxMenu()
+        local ids=roblox and {} or self:Open()
+        if not roblox and #ids==0 then
+            if self.key then self:Release() end
+            return
+        end
+        table.sort(ids)
+        local key=roblox and "roblox" or table.concat(ids,",")
+        local now=os.clock()
+        if key~=self.key or now>=(self.nextScan or 0) then
+            self.key=key;self.nextScan=now+.4
+            self.areas=roblox or painted(ids)
+        end
+        for frame,record in pairs(self.held) do
+            if not frame.Parent or not covered(self.areas,record.area) then restore(frame) end
+        end
+        local entries=ctx.widgets and ctx.widgets() or {}
+        local workspaceUI=ctx.runtime.workspaceUI
+        if workspaceUI then
+            table.insert(entries,{key="SpectateHUD",frame=workspaceUI.stats and workspaceUI.stats.spectateHUD})
+            table.insert(entries,{key="MatchEventsHUD",frame=workspaceUI.custom and workspaceUI.custom.stack})
+        end
+        for _,entry in ipairs(entries) do
+            -- The compact HP switches its own screen and asks Covers.
+            if entry.frame and entry.key~="CrosshairHP_Label" and not self.held[entry.frame] then hide(entry.frame,entry.key) end
+        end
+    end
+    function menus:Tick(dt)
+        self.elapsed=(self.elapsed or 0)+dt
+        if self.elapsed<.1 then return end
+        self.elapsed=0
+        self:Update()
+    end
+    return menus
 end
     end)()
     factories.UmaCorrector = (function()
@@ -14025,7 +14191,7 @@ local runtime = (function()
         local screen=self:Own(Instance.new("ScreenGui",parent))
         screen.Name="Abaddon_Performance";screen.ResetOnSpawn=false;screen.DisplayOrder=999998
         local text=Instance.new("TextLabel",screen)
-        text.Name="Timings";text.Font=Enum.Font.Code;text.TextSize=13
+        text.Name="Timings";text.Font=Enum.Font.GothamBold;text.TextSize=13
         text.BackgroundColor3=Color3.fromRGB(14,18,27);text.BackgroundTransparency=0.12
         text.TextColor3=Color3.fromRGB(220,245,243);text.TextXAlignment=Enum.TextXAlignment.Left
         text.Position=UDim2.new(0,10,0,10);text.Size=UDim2.new();text.AutomaticSize=Enum.AutomaticSize.XY
@@ -14844,7 +15010,7 @@ local function showNotification(title,lines,icon,duration,liveImage)
             label:SetAttribute("ExplicitTextColor",true)
             label.TextColor3=line.teamColor
         end
-        label.Text=tostring(value);label.Font=bold and Enum.Font.GothamBold or Enum.Font.Gotham
+        label.Text=tostring(value);label.Font=Enum.Font.GothamBold
         label.TextSize=bold and 22 or 20;label.TextXAlignment=Enum.TextXAlignment.Left
         label.TextYAlignment=Enum.TextYAlignment.Top
         label.TextWrapped=true;label.TextTruncate=Enum.TextTruncate.None;label.BackgroundTransparency=1
@@ -15809,7 +15975,8 @@ local function createCrosshairHpGui()
     runtime.updateCrosshairHP=function()
         if not sg.Parent then return end
         local host=runtime.featureHost
-        local shopping=not runtime.widgetEditing and host and host.ctx.bridge:ShopOpen()
+        local menus=host and host.ctx.gameMenus
+        local shopping=not runtime.widgetEditing and host and (host.ctx.bridge:ShopOpen() or menus and menus:Covers(label))
         local hidden=shopping or not runtime.widgetEditing and runtime.inTurret and runtime.inTurret()
         sg.Enabled=not hidden and (isCrosshairHpEnabled or runtime.widgetEditing==true)
         if not sg.Enabled then return end
@@ -16558,7 +16725,7 @@ local function createAutokitWindow()
         local c = Instance.new("Frame", s); c.Name="AutokitFisherContainer"; c.Size=UDim2.new(1,0,0,32); c.BackgroundTransparency=1; c.ClipsDescendants=true
         local top = Instance.new("Frame", c); top.Size=UDim2.new(1,0,0,32); top.BackgroundTransparency=1
         
-        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,0,1,0); main.Text="Autokit Fisher"; main.Font=Enum.Font.Gotham; main.TextSize=14; main.AutoButtonColor=false
+        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,0,1,0); main.Text="Autokit Fisher"; main.Font=Enum.Font.GothamBold; main.TextSize=14; main.AutoButtonColor=false
         main.BackgroundTransparency = 0.6
         Instance.new("UICorner",main).CornerRadius=UDim.new(0,12)
         
@@ -16590,7 +16757,7 @@ local function createAutokitWindow()
     local vdC = Instance.new("Frame", vdSec); vdC.Size=UDim2.new(1,0,0,32); vdC.BackgroundTransparency=1
     local vdBtn = Instance.new("TextButton", vdC)
     vdBtn.Size = UDim2.new(1,-36,1,0)
-    vdBtn.Font = Enum.Font.Gotham; vdBtn.TextSize=14
+    vdBtn.Font = Enum.Font.GothamBold; vdBtn.TextSize=14
     vdBtn.AutoButtonColor=false; vdBtn.BorderSizePixel=0
     Instance.new("UICorner",vdBtn).CornerRadius=UDim.new(0,12)
     activeButtonStates[vdBtn] = isVoidDropEnabled
@@ -16677,7 +16844,7 @@ local function createAutokitWindow()
         function(v) voidDropDelay=v end)
     local owl = Instance.new("TextButton",vdDrop);owl.Name="OwlCheck";owl.Text="Owl check"
     owl.Size=UDim2.new(1,0,0,28);owl.BackgroundTransparency=0.6;owl.BorderSizePixel=0
-    owl.Font=Enum.Font.Gotham;owl.TextSize=12;owl.AutoButtonColor=false
+    owl.Font=Enum.Font.GothamBold;owl.TextSize=12;owl.AutoButtonColor=false
     runtime.controls:Choice(owl,"check",function() return voidDropOwlCheck end)
     buttonSyncFns.voidDropOwlCheck=function(value) voidDropOwlCheck=value;runtime.controls:Refresh() end
     runtime:Connect(owl.MouseButton1Click,function()
@@ -16737,7 +16904,7 @@ local function createMainHud()
     hwidLabel.Position = UDim2.new(0, 10, 0.54, 0)
     hwidLabel.BackgroundTransparency = 1
     hwidLabel.TextColor3 = Color3.fromRGB(160, 170, 180)
-    hwidLabel.Font = Enum.Font.Gotham
+    hwidLabel.Font = Enum.Font.GothamBold
     hwidLabel.TextSize = 11
     hwidLabel.TextXAlignment = Enum.TextXAlignment.Left
     hwidLabel.Text = "HWID: " .. mainHudHWID
@@ -17306,7 +17473,7 @@ local function createVisualWindow()
     Instance.new("UIListLayout",s).SortOrder=Enum.SortOrder.LayoutOrder; s.UIListLayout.Padding=UDim.new(0,8)
 
     local function createToggle(text, callback, default, featureKey)
-        local b = Instance.new("TextButton", s); b.Size=UDim2.new(1,0,0,32); b.Text=text; b.Font=Enum.Font.Gotham; b.TextSize=14; b.AutoButtonColor=false
+        local b = Instance.new("TextButton", s); b.Size=UDim2.new(1,0,0,32); b.Text=text; b.Font=Enum.Font.GothamBold; b.TextSize=14; b.AutoButtonColor=false
         b.BackgroundTransparency = 0.6
         Instance.new("UICorner",b).CornerRadius=UDim.new(0,12) 
         local on = default or false
@@ -17350,7 +17517,7 @@ local function createVisualWindow()
 
         local main = Instance.new("TextButton", top)
         main.Size = UDim2.new(1,-36,1,0); main.Text = "Abaddon HUD"
-        main.Font = Enum.Font.Gotham; main.TextSize = 14; main.AutoButtonColor = false
+        main.Font = Enum.Font.GothamBold; main.TextSize = 14; main.AutoButtonColor = false
         main.BackgroundTransparency = 0.6; main.BackgroundColor3 = Color3.fromRGB(40,40,40); main.TextColor3 = Color3.new(1,1,1)
         Instance.new("UICorner",main).CornerRadius = UDim.new(0,12)
         activeButtonStates[main] = false
@@ -17380,7 +17547,7 @@ local function createVisualWindow()
         local function subToggle(text, onFn, offFn)
             local b = Instance.new("TextButton", drop)
             b.LayoutOrder = nlo(); b.Size = UDim2.new(1,0,0,ROW); b.Text = text
-            b.Font = Enum.Font.Gotham; b.TextSize = 12; b.AutoButtonColor = false
+            b.Font = Enum.Font.GothamBold; b.TextSize = 12; b.AutoButtonColor = false
             b.BackgroundTransparency = 0.6; b.BackgroundColor3 = Color3.fromRGB(35,35,35); b.TextColor3 = Color3.new(1,1,1)
             Instance.new("UICorner",b).CornerRadius = UDim.new(0,16)
             subOn[text] = false; subOnFns[text] = onFn; subOffFns[text] = offFn or onFn
@@ -17431,7 +17598,7 @@ local function createVisualWindow()
         local c = Instance.new("Frame", s); c.Name="PlayerEspContainer"; c.Size=UDim2.new(1,0,0,32); c.BackgroundTransparency=1; c.ClipsDescendants=true
         local top = Instance.new("Frame", c); top.Size=UDim2.new(1,0,0,32); top.BackgroundTransparency=1
         
-        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,-36,1,0); main.Text="ESP"; main.Font=Enum.Font.Gotham; main.TextSize=14; main.AutoButtonColor=false
+        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,-36,1,0); main.Text="ESP"; main.Font=Enum.Font.GothamBold; main.TextSize=14; main.AutoButtonColor=false
         main.BackgroundTransparency = 0.6
         Instance.new("UICorner",main).CornerRadius=UDim.new(0,12)
         
@@ -17462,7 +17629,7 @@ local function createVisualWindow()
         local _modeBtnIdx = 0
         local function modeBtn(name, modeKey)
             _modeBtnIdx = _modeBtnIdx + 1
-            local b = Instance.new("TextButton", drop); b.LayoutOrder = _modeBtnIdx; b.Size=UDim2.new(1,0,0,30); b.Text=name; b.Font=Enum.Font.Gotham; b.TextSize=12; Instance.new("UICorner",b).CornerRadius=UDim.new(0,16)
+            local b = Instance.new("TextButton", drop); b.LayoutOrder = _modeBtnIdx; b.Size=UDim2.new(1,0,0,30); b.Text=name; b.Font=Enum.Font.GothamBold; b.TextSize=12; Instance.new("UICorner",b).CornerRadius=UDim.new(0,16)
             b.BackgroundTransparency = 0.6
 
             runtime.controls:Choice(b,"radio",function() return currentEspMode==modeKey end)
@@ -17501,7 +17668,7 @@ local function createVisualWindow()
         local hpBtn = Instance.new("TextButton", drop)
         hpBtn.LayoutOrder = 10
         hpBtn.Size = UDim2.new(1, 0, 0, 28)
-        hpBtn.Font = Enum.Font.Gotham; hpBtn.TextSize = 13
+        hpBtn.Font = Enum.Font.GothamBold; hpBtn.TextSize = 13
         hpBtn.AutoButtonColor = false; hpBtn.BorderSizePixel = 0
         Instance.new("UICorner", hpBtn).CornerRadius = UDim.new(0, 16)
         hpBtn.Text = "HP Bar"
@@ -17531,7 +17698,7 @@ local function createVisualWindow()
         kbLabel.BackgroundTransparency = 1
         kbLabel.Text = "Keybind"
         kbLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
-        kbLabel.Font = Enum.Font.Gotham
+        kbLabel.Font = Enum.Font.GothamBold
         kbLabel.TextSize = 12
         kbLabel.TextXAlignment = Enum.TextXAlignment.Left
         local kbBtn = Instance.new("TextButton", kbFrame)
@@ -17568,7 +17735,7 @@ local function createVisualWindow()
     local function createMiloEspSection()
         local b = Instance.new("TextButton", s)
         b.Size = UDim2.new(1, 0, 0, 32)
-        b.Font = Enum.Font.Gotham; b.TextSize = 14
+        b.Font = Enum.Font.GothamBold; b.TextSize = 14
         b.AutoButtonColor = false; b.BorderSizePixel = 0
         b.Text = "Milo ESP"
         Instance.new("UICorner", b).CornerRadius = UDim.new(0, 12)
@@ -17599,7 +17766,7 @@ local function createVisualWindow()
         local c = Instance.new("Frame", s); c.Name="BedAlarmContainer"; c.Size=UDim2.new(1,0,0,32); c.BackgroundTransparency=1; c.ClipsDescendants=true
         local top = Instance.new("Frame", c); top.Size=UDim2.new(1,0,0,32); top.BackgroundTransparency=1
         
-        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,-36,1,0); main.Text="Alerts / Pearl Tracker"; main.Font=Enum.Font.Gotham; main.TextSize=14; main.AutoButtonColor=false
+        local main = Instance.new("TextButton", top); main.Size=UDim2.new(1,-36,1,0); main.Text="Alerts / Pearl Tracker"; main.Font=Enum.Font.GothamBold; main.TextSize=14; main.AutoButtonColor=false
         main.BackgroundTransparency = 0.6
         Instance.new("UICorner",main).CornerRadius=UDim.new(0,12)
         
@@ -17683,7 +17850,7 @@ local function createVisualWindow()
         volume.row.Position=UDim2.new(0,0,0,35)
         sliderSyncFns["bedAlarmVolume"]=function(v) volume:Sync(v) end
 
-        local setPosBtn = Instance.new("TextButton", drop); setPosBtn.Size=UDim2.new(1,0,0,30); setPosBtn.Position=UDim2.new(0,0,0,75); setPosBtn.BackgroundColor3=Color3.fromRGB(30,30,30); setPosBtn.Text="Set Pos Here"; setPosBtn.TextColor3=Color3.new(1,1,1); setPosBtn.Font=Enum.Font.Gotham; setPosBtn.TextSize=14; Instance.new("UICorner",setPosBtn).CornerRadius=UDim.new(0,16)
+        local setPosBtn = Instance.new("TextButton", drop); setPosBtn.Size=UDim2.new(1,0,0,30); setPosBtn.Position=UDim2.new(0,0,0,75); setPosBtn.BackgroundColor3=Color3.fromRGB(30,30,30); setPosBtn.Text="Set Pos Here"; setPosBtn.TextColor3=Color3.new(1,1,1); setPosBtn.Font=Enum.Font.GothamBold; setPosBtn.TextSize=14; Instance.new("UICorner",setPosBtn).CornerRadius=UDim.new(0,16)
         setPosBtn.BackgroundTransparency = 0.6
         runtime:Connect(setPosBtn.MouseButton1Click, function()
              if player.Character and player.Character:FindFirstChild("HumanoidRootPart") then
@@ -17713,7 +17880,7 @@ local function createVisualWindow()
 
         local c=Instance.new("Frame",sec); c.Size=UDim2.new(1,0,0,32); c.BackgroundTransparency=1
         local mainBtn=Instance.new("TextButton",c)
-        mainBtn.Size=UDim2.new(1,-36,1,0); mainBtn.Font=Enum.Font.Gotham; mainBtn.TextSize=14
+        mainBtn.Size=UDim2.new(1,-36,1,0); mainBtn.Font=Enum.Font.GothamBold; mainBtn.TextSize=14
         mainBtn.AutoButtonColor=false; mainBtn.BorderSizePixel=0
         Instance.new("UICorner",mainBtn).CornerRadius=UDim.new(0,12)
         activeButtonStates[mainBtn]=isHitChamsEnabled
@@ -17746,7 +17913,7 @@ local function createVisualWindow()
         -- Same place and shape as the switches of the other options.
         local previewBoxLabel=Instance.new("TextLabel",previewFr)
         previewBoxLabel.Size=UDim2.new(1,-50,1,0);previewBoxLabel.BackgroundTransparency=1;previewBoxLabel.Text="Color"
-        previewBoxLabel.TextXAlignment=Enum.TextXAlignment.Left;previewBoxLabel.Font=Enum.Font.GothamMedium;previewBoxLabel.TextSize=12
+        previewBoxLabel.TextXAlignment=Enum.TextXAlignment.Left;previewBoxLabel.Font=Enum.Font.GothamBold;previewBoxLabel.TextSize=12
         previewBox.AnchorPoint=Vector2.new(1,0.5)
         previewBox.Position=UDim2.new(1,0,0.5,0)
         previewBox.Size=UDim2.new(0,36,0,16)
@@ -17838,7 +18005,7 @@ local function createVisualWindow()
     local function createHitSoundSection()
         local hsContainer = Instance.new("Frame", s); hsContainer.Name="HitSoundContainer"; hsContainer.Size=UDim2.new(1,0,0,32); hsContainer.BackgroundTransparency=1; hsContainer.ClipsDescendants=true
         local top = Instance.new("Frame", hsContainer); top.Size=UDim2.new(1,0,0,32); top.BackgroundTransparency=1
-        local toggleBtn = Instance.new("TextButton", top); toggleBtn.Size=UDim2.new(1,-36,1,0); toggleBtn.Text="Toggle Hit Sound"; toggleBtn.Font=Enum.Font.Gotham; toggleBtn.TextSize=14; toggleBtn.AutoButtonColor=false
+        local toggleBtn = Instance.new("TextButton", top); toggleBtn.Size=UDim2.new(1,-36,1,0); toggleBtn.Text="Toggle Hit Sound"; toggleBtn.Font=Enum.Font.GothamBold; toggleBtn.TextSize=14; toggleBtn.AutoButtonColor=false
         toggleBtn.BackgroundTransparency = 0.6
         Instance.new("UICorner",toggleBtn).CornerRadius=UDim.new(0,12)
         activeButtonStates[toggleBtn] = false
@@ -17897,7 +18064,7 @@ local function createVisualWindow()
         mainBtn.BackgroundTransparency = 0.6
         mainBtn.Text = "Prime Mode"
         mainBtn.TextColor3 = Color3.new(1, 1, 1)
-        mainBtn.Font = Enum.Font.Gotham
+        mainBtn.Font = Enum.Font.GothamBold
         mainBtn.TextSize = 14
         mainBtn.AutoButtonColor = false
         mainBtn.BorderSizePixel = 0
@@ -17949,7 +18116,7 @@ local function createVisualWindow()
         -- Echo (AmbientReverb) toggle
         local echoBtn = Instance.new("TextButton", drop)
         echoBtn.Size = UDim2.new(1, 0, 0, 30)
-        echoBtn.Font = Enum.Font.Gotham
+        echoBtn.Font = Enum.Font.GothamBold
         echoBtn.TextSize = 13
         echoBtn.AutoButtonColor = false
         echoBtn.BorderSizePixel = 0
@@ -17976,7 +18143,7 @@ local function createVisualWindow()
         -- FOV change toggle
         local fovToggleBtn = Instance.new("TextButton", drop)
         fovToggleBtn.Size = UDim2.new(1, 0, 0, 30)
-        fovToggleBtn.Font = Enum.Font.Gotham
+        fovToggleBtn.Font = Enum.Font.GothamBold
         fovToggleBtn.TextSize = 13
         fovToggleBtn.AutoButtonColor = false
         fovToggleBtn.BorderSizePixel = 0
@@ -18059,7 +18226,7 @@ local function createVisualWindow()
         pmKbLabel.BackgroundTransparency = 1
         pmKbLabel.Text = "Keybind"
         pmKbLabel.TextColor3 = Color3.fromRGB(200, 200, 200)
-        pmKbLabel.Font = Enum.Font.Gotham
+        pmKbLabel.Font = Enum.Font.GothamBold
         pmKbLabel.TextSize = 12
         pmKbLabel.TextXAlignment = Enum.TextXAlignment.Left
         local pmKbBtn = Instance.new("TextButton", pmKbFrame)
@@ -18104,7 +18271,7 @@ local function createVisualWindow()
         mainBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 40)
         mainBtn.BackgroundTransparency = 0.6
         mainBtn.Text = "World Color"
-        mainBtn.Font = Enum.Font.Gotham
+        mainBtn.Font = Enum.Font.GothamBold
         mainBtn.TextSize = 14
         mainBtn.TextColor3 = Color3.new(1, 1, 1)
         mainBtn.AutoButtonColor = false
@@ -18148,7 +18315,7 @@ local function createVisualWindow()
         -- Same place and shape as the switches of the other options.
         local wcPreviewBoxLabel=Instance.new("TextLabel",wcPreviewFr)
         wcPreviewBoxLabel.Size=UDim2.new(1,-50,1,0);wcPreviewBoxLabel.BackgroundTransparency=1;wcPreviewBoxLabel.Text="Color"
-        wcPreviewBoxLabel.TextXAlignment=Enum.TextXAlignment.Left;wcPreviewBoxLabel.Font=Enum.Font.GothamMedium;wcPreviewBoxLabel.TextSize=12
+        wcPreviewBoxLabel.TextXAlignment=Enum.TextXAlignment.Left;wcPreviewBoxLabel.Font=Enum.Font.GothamBold;wcPreviewBoxLabel.TextSize=12
         wcPreviewBox.AnchorPoint=Vector2.new(1,0.5)
         wcPreviewBox.Position=UDim2.new(1,0,0.5,0)
         wcPreviewBox.Size=UDim2.new(0,36,0,16)
@@ -18279,7 +18446,7 @@ local function createVisualWindow()
 
         local _top = Instance.new("Frame", _sec); _top.Size = UDim2.new(1,0,0,32); _top.BackgroundTransparency = 1
         local _main = Instance.new("TextButton", _top)
-        _main.Size = UDim2.new(1,-36,1,0); _main.Font = Enum.Font.Gotham; _main.TextSize = 14
+        _main.Size = UDim2.new(1,-36,1,0); _main.Font = Enum.Font.GothamBold; _main.TextSize = 14
         _main.AutoButtonColor = false; _main.BorderSizePixel = 0; _main.Text = "Strategic Block ESP"
         Instance.new("UICorner",_main).CornerRadius = UDim.new(0,12)
         activeButtonStates[_main] = isStrategicEspEnabled
@@ -18324,7 +18491,7 @@ local function createVisualWindow()
         -- Уніфікована функція створення підфункції-кнопки
         local function makeStrategicSubBtn(label, key)
             local _b = Instance.new("TextButton", drop)
-            _b.Size = UDim2.new(1,0,0,28); _b.Font = Enum.Font.Gotham; _b.TextSize = 12
+            _b.Size = UDim2.new(1,0,0,28); _b.Font = Enum.Font.GothamBold; _b.TextSize = 12
             _b.AutoButtonColor = false; _b.BorderSizePixel = 0
             _b.Text = label
             Instance.new("UICorner",_b).CornerRadius = UDim.new(0,14)
@@ -18616,7 +18783,7 @@ local function createConfigWindow()
     label.TextXAlignment=Enum.TextXAlignment.Left;label.TextColor3=Color3.new(1,1,1)
     local name=Instance.new("TextBox",source);name.Name="CfgNameBox";name.Size=UDim2.new(1,0,0,44);name.Position=UDim2.new(0,0,0,28)
     name.Text="";name.PlaceholderText="Enter a profile name";name.ClearTextOnFocus=false
-    name.Font=Enum.Font.Gotham;name.TextSize=16;name.BorderSizePixel=0;name.BackgroundColor3=Color3.fromRGB(40,40,40)
+    name.Font=Enum.Font.GothamBold;name.TextSize=16;name.BorderSizePixel=0;name.BackgroundColor3=Color3.fromRGB(40,40,40)
     name.TextXAlignment=Enum.TextXAlignment.Left
     local padding=Instance.new("UIPadding",name);padding.PaddingLeft=UDim.new(0,8);padding.PaddingRight=UDim.new(0,8)
     name.BackgroundTransparency=0.6;name.TextColor3=Color3.new(1,1,1)
@@ -18649,7 +18816,7 @@ local function createConfigWindow()
     target.TextXAlignment=Enum.TextXAlignment.Left;target.TextTruncate=Enum.TextTruncate.AtEnd
     target.Text="Load or save a config first"
     local refresh=Instance.new("TextButton",source);refresh.Name="CfgRefreshBtn";refresh.Text="Refresh list";refresh.Size=UDim2.new(1,0,0,36)
-    refresh.Font=Enum.Font.Gotham;refresh.TextSize=16;refresh.BorderSizePixel=0;refresh.AutoButtonColor=false
+    refresh.Font=Enum.Font.GothamBold;refresh.TextSize=16;refresh.BorderSizePixel=0;refresh.AutoButtonColor=false
     refresh.BackgroundColor3=currentThemeColor;refresh.BackgroundTransparency=0.3;refresh.TextColor3=Color3.new(1,1,1)
     Instance.new("UICorner",refresh).CornerRadius=UDim.new(0,8)
     local list=Instance.new("ScrollingFrame",source);list.Name="CfgListContainer";list.Size=UDim2.new(1,0,1,0)
@@ -19924,7 +20091,7 @@ local function showConfirm(title, msg, onYes)
     Instance.new("UICorner",mark).CornerRadius=UDim.new(1,0)
     local function label(name,text,x,y,height,size,bold)
         local l=Instance.new("TextLabel",dlg);l.Name=name;l.Text=text;l.TextSize=size
-        l.Font=bold and Enum.Font.GothamBold or Enum.Font.Gotham
+        l.Font=bold and Enum.Font.GothamBold or Enum.Font.GothamBold
         l.TextColor3=ink;l.TextTransparency=bold and 0 or 0.12;l.BackgroundTransparency=1
         l.TextXAlignment=Enum.TextXAlignment.Left;l.TextYAlignment=Enum.TextYAlignment.Top;l.TextWrapped=true
         l.Position=UDim2.new(0,x,0,y);l.Size=UDim2.new(1,-x-22,0,height)
@@ -20204,7 +20371,7 @@ local function buildList()
     if not selectedExists then selectedConfig=nil end
     if not names or #names==0 then
         local label=Instance.new("TextLabel",list);label.Name="EmptyConfigs";label.Size=UDim2.new(1,0,0,44);label.BackgroundTransparency=1
-        label.Font=Enum.Font.Gotham;label.TextSize=16;label.TextWrapped=true;label.TextColor3=foreground(uiStyle().background)
+        label.Font=Enum.Font.GothamBold;label.TextSize=16;label.TextWrapped=true;label.TextColor3=foreground(uiStyle().background)
         label.Text=listError and "Could not read configs" or "No saved configs"
         if listError then warn("[AbaddonConfig] "..listError) end
     else
@@ -20219,7 +20386,7 @@ local function buildList()
             local marker=Instance.new("Frame",row);marker.Name="Selected";marker.BorderSizePixel=0
             marker.Size=UDim2.new(0,3,0,22);marker.Position=UDim2.new(0,4,0,10);marker.ZIndex=2
             Instance.new("UICorner",marker).CornerRadius=UDim.new(1,0)
-            button.Font=Enum.Font.Gotham;button.TextSize=16
+            button.Font=Enum.Font.GothamBold;button.TextSize=16
             button.BorderSizePixel=0;button.AutoButtonColor=false;button.TextTruncate=Enum.TextTruncate.AtEnd
             Instance.new("UICorner",button).CornerRadius=UDim.new(0,12)
             local autoload=Instance.new("TextButton",row)
