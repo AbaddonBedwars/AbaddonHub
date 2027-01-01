@@ -488,7 +488,7 @@ return function(runtime, tweens)
         end
     end
     local panels={HudFrame=true,StaffStats_Main=true,TaliyahPredictor_Main=true,TargetInfoFrame=true,
-        TeamHp_HUD=true,FarmerCrops_HUD=true,BarbarianRage_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
+        TeamHp_HUD=true,FarmerCrops_HUD=true,TerraBlocks_HUD=true,BarbarianRage_HUD=true,AlertFrame=true,CrosshairHP_Label=true,
         Notification=true,NotificationBadge=true,Confirmation=true,SpectateHUD=true,Timings=true}
     local counts={FpsVal=true,PingVal=true,HWID=true,Count=true,Time=true}
     function skin:Observe(o)
@@ -566,6 +566,12 @@ return {
     barbarianHits={type="boolean",default=true},
     zola={type="boolean",default=false},
     zolaBind={type="keybind",default="Unknown"},
+    terra={type="boolean",default=false},
+    terraWidget={type="boolean",default=true},
+    terraAim={type="boolean",default=false},
+    terraBind={type="keybind",default="Unknown"},
+    terraAngle={type="number",min=10,max=360,step=10,default=120},
+    terraRange={type="number",min=20,max=1000,step=10,default=100},
     raven={type="boolean",default=false},
     ravenDetonate={type="boolean",default=true},
     ravenAvoid={type="boolean",default=true},
@@ -1776,7 +1782,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels","Animations","ClearWeather","Decorations","RecallTimer","FastTab"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","TerraHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels","Animations","ClearWeather","Decorations","RecallTimer","FastTab"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -1789,6 +1795,7 @@ return function(ctx, factories)
         if key==host.features.RavenHelper.settings.ravenTeamBind then host.features.RavenHelper:NextTeam() end
         if key==host.features.RavenHelper.settings.ravenBind then host.features.RavenHelper:NextMode() end
         if key==host.features.ZolaHelper.settings.zolaBind then host.features.ZolaHelper:Press() end
+        if key==host.features.TerraHelper.settings.terraBind then host.features.TerraHelper:Toggle() end
         if key==host.features.CropESP.settings.cropBombBind then ctx.pumpkins:Press() end
     end
     -- Distribute periodic visual work instead of refreshing every widget on the same frame.
@@ -12413,6 +12420,14 @@ return function(ctx)
         return boss and kinds[boss.kind] and boss or nil
     end
     f.Boss=bossOf
+    -- Training dummies near the player are moved by this very client: the server sees them behind the picture, not ahead.
+    function f.Owned(root,player)
+        if type(isnetworkowner)=="function" then
+            local ok,own=pcall(isnetworkowner,root)
+            if ok then return own==true end
+        end
+        return ctx.dummies:Is(player)
+    end
     -- Whether the option key was just switched off for the kind of this target.
     function f.Dropped(settings,key,target)
         local boss=target and settings[key]==false and bossOf(target.root)
@@ -12447,7 +12462,7 @@ return function(ctx)
         local pos=root.Position
         -- A teleport or a respawn is not a speed.
         if last and (pos-last.p).Magnitude>math.max(12,(now-last.t)*150) then
-            table.clear(track);track.turns={};track.hopAt=nil;track.falling=nil
+            table.clear(track);track.turns={};track.hopAt=nil;track.falling=nil;track.pace=nil
         end
         table.insert(track,{t=now,p=pos})
         while track[1] and now-track[1].t>memory do table.remove(track,1) end
@@ -12469,6 +12484,9 @@ return function(ctx)
                 if #track.turns>6 then table.remove(track.turns,1) end
             end
             track.heading=heading
+            -- The pace outside the turns. Right after a turn the speed itself is still too low to tell it.
+            local share=last and 1-math.exp(-(now-last.t)/.15) or 1
+            track.pace=track.pace and track.pace+(speed.Magnitude-track.pace)*share or speed.Magnitude
         end
         return track
     end
@@ -12514,6 +12532,12 @@ return function(ctx)
             end
         end
         m.gap,m.since,m.even=rhythm(track.turns,now)
+        -- A straight and even walk: a longer look shakes less, and every error grows with the distance.
+        if m.accel.Magnitude<30 and math.abs(m.turnRate)<.6 and m.run.Magnitude>6 then
+            local long=between(track,now-.2,now)
+            long=long and flat(long)
+            if long and (long-m.run).Magnitude<2.5 then m.run=long;m.accel=V(0,0,0);m.turnRate=0 end
+        end
         return m
     end
     local turnPower=200 -- How fast a walking character reverses, studs/s^2.
@@ -12537,8 +12561,8 @@ return function(ctx)
         if before and start then return flat(before-start) end
     end
     -- Follows a dodging target through its next turn.
-    local function dodge(m,heading,t)
-        local pace=math.clamp(m.run.Magnitude,16,walkLimit)
+    local function dodge(m,heading,t,usual)
+        local pace=math.clamp(math.max(m.run.Magnitude,usual or 16),0,walkLimit)
         local along=m.run:Dot(heading)
         -- In the middle of a turn the acceleration already shows the new side.
         local push=m.accel:Dot(heading)
@@ -12560,7 +12584,7 @@ return function(ctx)
         local track=self.tracks[root]
         if m.gap and track and track.heading then
             local now=track[#track].t
-            step=m.even and repeated(track,m,now,t) or dodge(m,track.heading,t)
+            step=m.even and repeated(track,m,now,t) or dodge(m,track.heading,t,track.pace)
         elseif m.turnRate~=0 then step=curve(m.run,m.turnRate,t)
         else
             -- Speeding up or stopping: carried on briefly, never past a normal pace and never backwards.
@@ -13265,7 +13289,8 @@ return function(ctx)
         move.air=not move.steady and (math.abs(move.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params))
         -- What is on the screen is old already: the server has the target further on when the explosion arrives.
         local ok,ping=pcall(function() return ctx.player:GetNetworkPing() end)
-        local late=math.clamp(ok and tonumber(ping) or 0,0,.3)+.05
+        -- The raven and a training dummy are both moved by this client, the server sees them equally late.
+        local late=m.Owned(root,self.target.player) and 0 or math.clamp(ok and tonumber(ping) or 0,0,.3)+.05
         local point=root.Position
         for _=1,3 do point=m.Predict(self,root,move,math.min((point-pos).Magnitude/speed+late,farthest)) end
         local way=point-pos
@@ -13663,6 +13688,266 @@ return function(ctx)
         self.unwatch();self.unwatch=nil
         self:Finish();self:Remove();self.live=false
         self.scope:Close();self.scope=nil;self.params=nil
+    end
+    f.Dispose=f.Stop
+    return f
+end
+    end)()
+    factories.TerraHelper = (function()
+-- Blocks of the local Terra: a widget with their number and an aim for the kick, switched by a key.
+-- The player kicks. The game sends the block where the camera looks, so the camera is turned for that one call and
+-- put back before the frame is drawn: animation, sound, cooldown and the request to the server stay native.
+return function(ctx)
+    local bridge,aim,world=ctx.bridge,ctx.aim,ctx.workspace
+    local V=Vector3.new
+    local KICK="BLOCK_KICK"
+    local COUNT="BlockKickerKit_BlockCount"
+    local MAX=5
+    -- Measured in the training room: the block keeps this speed and falls slowly for up to eight seconds.
+    local SPEED,GRAVITY=100,20
+    local LIFE=8
+    local RADIUS=.5
+    local RAISE=.35 -- In third person the game lifts the direction by this much.
+    local AHEAD=2 -- The block starts this far in front of the player.
+    local heights={V(0,0,0),V(0,1.4,0)}
+    local WIDTH,HEIGHT,PIP=214,38,13
+    local f={category="Autokit",enabledKey="terra",title="Terra Helper",interval=0}
+    f.clock=os.clock
+    f.options={{"terra","Enabled"},{"terraWidget","Block counter"},{"terraAim","Aim kicked blocks"},{"terraBind","Switch aim key"},
+        {"terraAngle","Aim angle (degrees)"},{"terraRange","Range (studs)"}}
+    -- The movement prediction is the one of the turret. It keeps all its state in the module it is called with.
+    local function motion() return ctx.host.features.VulcanHelper end
+
+    local function blocks()
+        local character=ctx.player.Character
+        local value=character and tonumber(character:GetAttribute(COUNT))
+        return value and value==value and math.max(math.floor(value),0) or 0
+    end
+    local function kicker()
+        local controller=bridge:Controller("BlockKickerKitController")
+        return type(controller)=="table" and type(controller.onAbilityUsed)=="function" and controller or nil
+    end
+    local function raised()
+        local controller=bridge:Controller("CameraPerspectiveController")
+        if type(controller)~="table" or type(controller.getCameraPerspective)~="function" then return false end
+        local ok,value=pcall(controller.getCameraPerspective,controller)
+        return ok and value==1
+    end
+    -- The view that gives this direction after the game lifted it.
+    function f.View(unit,lifted)
+        if not lifted then return unit end
+        local y=RAISE*unit.Y
+        return (unit*(y+math.sqrt(y*y+1-RAISE*RAISE))-V(0,RAISE,0)).Unit
+    end
+
+    -- Aim --------------------------------------------------------------------------------------------------------
+    -- The server launches the block WINDUP after it took the kick. Players are seen a little late, hence SEEN.
+    local WINDUP,SEEN=.2,.05
+    -- Training dummies near the player are moved by this very client: the server sees them behind the picture, which
+    -- eats the whole delay. Measured on a dummy walking across: -.1 to 0 hit every time, .1 and more never.
+    local OWNED=-.05
+    -- How far ahead of the picture the target is when the block starts.
+    function f:Late(root,player)
+        if motion().Owned(root,player) then return OWNED end
+        local answer=self.late
+        if not answer then
+            local ok,ping=pcall(function() return ctx.player:GetNetworkPing() end)
+            answer=math.clamp((ok and tonumber(ping) or 0)+.02,.02,.5)
+        end
+        return answer+WINDUP+SEEN
+    end
+    -- The number of blocks falls when the server took the kick: that is the real way there and back.
+    function f:Learn(count,now)
+        local sent=self.sentAt
+        if not sent then return end
+        local took=now-sent
+        if took>1 then self.sentAt=nil
+        elseif count<self.sentCount then
+            self.sentAt=nil
+            if took>.02 then self.late=self.late and self.late+(took-self.late)*.5 or took end
+        end
+    end
+    function f:Shot(from,root,now,player)
+        local m=motion()
+        local move=m.Motion(self,root,m.Sample(self,root,now),now)
+        move.air=math.abs(move.climb)>4 or not world:Raycast(root.Position,V(0,-4.5,0),self.params)
+        local late=self:Late(root,player)
+        for _,height in ipairs(heights) do
+            local t=(root.Position-from).Magnitude/SPEED
+            local unit,start=nil,from
+            for _=1,4 do
+                unit,t=aim:Solve(start,m.Predict(self,root,move,math.max(t+late,0))+height,SPEED,GRAVITY,false)
+                if not unit then break end
+                start=from+unit*AHEAD
+            end
+            -- Across the map the path is checked in longer steps: one kick must not cost a frame.
+            if unit and t<LIFE and not aim:Trace(start,unit*SPEED,GRAVITY,t,self.params,RADIUS,math.max(.05,t/60)) then return unit end
+        end
+    end
+    -- Direction to the enemy closest to the middle of the screen that the block can reach.
+    function f:Direct(now)
+        local own,camera=bridge:Alive(ctx.player),ctx.camera()
+        if not own or not camera then return end
+        motion().Refresh(self,now,"terra")
+        local eye,look=camera.CFrame.Position,camera.CFrame.LookVector
+        local limit=math.cos(math.rad(self.settings.terraAngle/2))
+        local near={}
+        for _,enemy in ipairs(self.enemies) do
+            local pos=enemy.root.Position
+            local away=pos-eye
+            enemy.dot=away.Magnitude>.1 and look:Dot(away.Unit) or 1
+            if enemy.dot>=limit-1e-6 and (pos-own.Position).Magnitude<=self.settings.terraRange then table.insert(near,enemy) end
+        end
+        table.sort(near,function(a,b) return a.dot>b.dot end)
+        for i=1,math.min(#near,6) do
+            local unit=self:Shot(own.Position,near[i].root,now,near[i].player)
+            if unit then return unit,near[i].player end
+        end
+    end
+    function f:Kicked(original,controller,character,info,...)
+        local now=self.clock()
+        local count=blocks()
+        if count>0 then self.sentAt=now;self.sentCount=count end
+        local ok,unit=pcall(self.Direct,self,now)
+        if not ok then
+            if not self.warned then self.warned=true;warn("[AbaddonHub TerraHelper] "..tostring(unit)) end
+            unit=nil
+        end
+        local camera=unit and ctx.camera()
+        if not camera then return original(controller,character,info,...) end
+        local old=camera.CFrame
+        camera.CFrame=CFrame.lookAt(old.Position,old.Position+f.View(unit,raised()))
+        -- The direction is read at once. Should the game wait inside, the camera must not wait with it.
+        task.spawn(original,controller,character,info,...)
+        camera.CFrame=old
+    end
+    function f:Hook()
+        local controller=kicker()
+        local held=self.held
+        if held and held.controller==controller then return end
+        self:Unhook()
+        if not controller or table.isfrozen(controller) then return end
+        local original=controller.onAbilityUsed
+        held={controller=controller,own=rawget(controller,"onAbilityUsed")}
+        held.wrapper=function(object,character,info,...)
+            if self.held==held and type(info)=="table" and info.ability==KICK and character==ctx.player.Character then
+                return self:Kicked(original,object,character,info,...)
+            end
+            return original(object,character,info,...)
+        end
+        self.held=held
+        controller.onAbilityUsed=held.wrapper
+    end
+    function f:Unhook()
+        local held=self.held
+        if not held then return end
+        self.held=nil;self.sentAt=nil
+        if rawget(held.controller,"onAbilityUsed")==held.wrapper then held.controller.onAbilityUsed=held.own end
+    end
+    -- Called by the key.
+    function f:Toggle()
+        if self.live then ctx.host:Set(self,"terraAim",not self.settings.terraAim) end
+    end
+
+    -- Widget -----------------------------------------------------------------------------------------------------
+    local function round(o,radius) Instance.new("UICorner",o).CornerRadius=radius end
+    local function close()
+        if f.view then f.view.scope:Close();f.view=nil;f.window=nil end
+    end
+    local function build()
+        local host=ctx.host
+        local scope=host:Scope()
+        local frame=scope:Own(Instance.new("Frame"))
+        frame.Name="TerraBlocks_HUD";frame.BorderSizePixel=0;frame.Size=UDim2.new(0,WIDTH,0,HEIGHT)
+        frame.Position=ctx.widgetPosition and ctx.widgetPosition(frame.Name) or UDim2.new(.5,-WIDTH/2,.7,0)
+        round(frame,UDim.new(0,10))
+        local view={frame=frame,scope=scope,pips={}}
+        view.count=host:Text(frame,"Blocks","",UDim2.new(0,30,1,0),UDim2.new(0,10,0,0),20);view.count.ZIndex=4
+        for i=1,MAX do
+            local pip=Instance.new("Frame",frame)
+            pip.Name="Block"..i;pip.BorderSizePixel=0;pip.ZIndex=3
+            pip.Size=UDim2.new(0,PIP,0,PIP);pip.Position=UDim2.new(0,48+(i-1)*(PIP+4),.5,-PIP/2)
+            round(pip,UDim.new(0,3));view.pips[i]=pip
+        end
+        local state=host:Text(frame,"Aim","",UDim2.new(0,68,0,24),UDim2.new(1,-76,.5,-12),12)
+        state.BackgroundTransparency=0;state.BorderSizePixel=0;state.ZIndex=4
+        round(state,UDim.new(0,7));view.state=state
+        f.view=view;f.window=frame
+        frame.Parent=ctx.gui
+    end
+    function f:Render(theme)
+        local editing=ctx.runtime.widgetEditing==true
+        if not editing and not (self.live and self.settings.terraWidget) then close();return end
+        if self.view and not self.view.frame.Parent and not (ctx.gameMenus and ctx.gameMenus:Holds(self.view.frame)) then close() end
+        if not self.view then build();theme=true end
+        local view=self.view
+        local count=editing and 3 or blocks()
+        local on=editing or self.settings.terraAim==true
+        if not theme and view.shown==count and view.on==on then return end
+        view.shown=count;view.on=on
+        local style=ctx.style()
+        local rail=ctx.host.factories.HealthDisplay.Rail(style.accent)
+        view.frame.BackgroundColor3=style.background;view.frame.BackgroundTransparency=style.transparency
+        view.count.TextColor3=ctx.host:Contrast(style.background);view.count.Text=tostring(count)
+        for i,pip in ipairs(view.pips) do
+            pip.BackgroundColor3=i<=count and style.accent or rail
+            pip.BackgroundTransparency=i<=count and 0 or .45
+        end
+        view.state.Text=on and "AIM ON" or "AIM OFF"
+        view.state.BackgroundColor3=on and style.accent or rail
+        view.state.TextColor3=ctx.host:Contrast(view.state.BackgroundColor3)
+    end
+    function f:Theme() if self.view then self:Render(true) end end
+
+    -- Lifecycle --------------------------------------------------------------------------------------------------
+    function f:Update()
+        if not self.live then return end
+        local now=self.clock()
+        local count=blocks()
+        self:Learn(count,now)
+        if now>=self.nextDraw then
+            self.nextDraw=now+.1
+            if not ctx.runtime.widgetEditing then self:Render() end
+            if self.settings.terraAim then
+                if not kicker() then bridge:Discover() else self:Hook() end
+            end
+        end
+        if not self.settings.terraAim or count==0 then return end
+        -- The prediction needs the way of every enemy before the kick.
+        if now>=self.nextPick then motion().Refresh(self,now,"terra") end
+        for _,enemy in ipairs(self.enemies) do motion().Sample(self,enemy.root,now) end
+    end
+    function f:Changed(key)
+        if key=="terraAim" and self.live then
+            if self.settings.terraAim then self:Hook() else self:Unhook() end
+        end
+        self:Render()
+    end
+    function f:Sync()
+        if not self.scope then return end
+        local live=ctx.kits.ownKits.block_kicker==true
+        if live==self.live then return end
+        self.live=live
+        if live then
+            bridge.wantTools=true;bridge.nextDiscovery=0
+            if self.settings.terraAim then self:Hook() end
+        else self:Unhook() end
+        self:Render()
+    end
+    function f:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.live=false
+        self.params=aim:Params();self.enemies={};self.nextPick=0;self.nextDraw=0
+        self.tracks=setmetatable({},{__mode="k"})
+        self.unwatch=ctx.kits:OnChanged(self,function() self:Sync() end)
+    end
+    function f:Stop()
+        if not self.scope then return end
+        self.unwatch();self.unwatch=nil
+        self:Unhook();self.live=false
+        self.scope:Close();self.scope=nil
+        self.params=nil;self.enemies=nil;self.tracks=nil;self.late=nil
+        self:Render()
     end
     f.Dispose=f.Stop
     return f
@@ -19868,7 +20153,7 @@ local function validateState(input)
             local positions = {}
             local supported={StaffStats_Main=true,TargetInfoFrame_Center=true,TargetInfoFrame=true,
                 TaliyahPredictor_Main=true,HudFrame=true,RadarBg=true,CrosshairHP_Label=true,AlertFrame=true,
-                TeamHp_HUD=true,FarmerCrops_HUD=true,BarbarianRage_HUD=true,KitTimers_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
+                TeamHp_HUD=true,FarmerCrops_HUD=true,TerraBlocks_HUD=true,BarbarianRage_HUD=true,KitTimers_HUD=true,FriendHp_HUD=true,SpectateHUD=true,MatchEventsHUD=true,
                 Visuals_Main=true,Autokit_Main=true}
             local count = 0
             for name, position in pairs(value) do
@@ -20647,6 +20932,7 @@ do
             runtime.widgetSession={}
             runtime.featureHost.features.CropESP:RenderCounter()
             runtime.featureHost.features.KitTimers:Render()
+            runtime.featureHost.features.TerraHelper:Render()
             local function missing(frame) return not frame or not frame.Parent end
             local session=runtime.widgetSession
             if missing(staffStatsGui) then createStaffStatsWindow();session.staff=true end
@@ -20705,6 +20991,7 @@ do
             if host then
                 host.features.CropESP:RenderCounter(true)
                 host.features.KitTimers:Render()
+                host.features.TerraHelper:Render(true)
                 host.features.TeamHP:Update()
             end
             runtime.updateTargetHUD()
@@ -20725,6 +21012,7 @@ do
             local host=runtime.featureHost
             add("TeamHp_HUD","Team HP",host and host.features.TeamHP.window)
             add("FarmerCrops_HUD","Farmer Crops",host and host.features.CropESP.window)
+            add("TerraBlocks_HUD","Terra Blocks",host and host.features.TerraHelper.window)
             add("KitTimers_HUD","Kit Timers",host and host.features.KitTimers.window)
             return result
         end,
