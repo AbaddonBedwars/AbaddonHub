@@ -19470,7 +19470,8 @@ pcall(function()
             -- Window positions
             if type(d.winPos) == "table" then
                 for name, p in pairs(d.winPos) do
-                    if type(p) == "table" and #p == 4 then
+                    -- The Barbarian bar keeps the game's place; older profiles may still hold one for it.
+                    if type(p) == "table" and #p == 4 and name~="BarbarianRage_HUD" then
                         if name=="TargetInfoFrame" then
                             if d.winPos.TargetInfoFrame_Center then p=d.winPos.TargetInfoFrame_Center
                             else p={p[1],p[2]+100,p[3],p[4]} end
