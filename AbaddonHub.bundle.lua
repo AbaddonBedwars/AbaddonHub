@@ -579,7 +579,6 @@ return {
     ravenRange={type="number",min=50,max=1000,step=10,default=300},
     ravenLife={type="number",min=3,max=30,step=.5,default=10},
     ravenMilo={type="boolean",default=true},
-    ravenGuards={type="boolean",default=true},
     ravenTitan={type="boolean",default=true},
     ravenClean={type="boolean",default=true},
     ravenBind={type="keybind",default="Unknown"},
@@ -13116,7 +13115,7 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="raven",title="Raven Helper",interval=0}
     f.clock=os.clock
-    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenTeamBind","Switch team key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenGuards","Target Diamond Guardians"},{"ravenTitan","Target Titan"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"},{"ravenLife","Flight time (s)"}}
+    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenTeamBind","Switch team key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenTitan","Target Titan"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"},{"ravenLife","Flight time (s)"}}
     local speed=55 -- FlightSpeed of the game's RavenController.
     local touch=1.5 -- Studs between the raven and the body when it explodes.
     local pass=4 -- The same for a raven that is already flying past.
@@ -13266,7 +13265,7 @@ return function(ctx)
     function f:Changed(key)
         if self.scope and motion().Dropped(self.settings,key,self.lock) then self.lock=nil end
         if self.scope and motion().Dropped(self.settings,key,self.target) then self:Take(nil) end
-        if key=="ravenGuards" or key=="ravenTitan" then self.nextPick=0 end
+        if key=="ravenTitan" then self.nextPick=0 end
         if key~="ravenMode" or not self.scope then return end
         self.lock=nil;self.nextPick=0;self.chosen=nil
         if self.settings.ravenMode==MANUAL then self:Take(nil) end
