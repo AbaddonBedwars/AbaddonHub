@@ -190,6 +190,8 @@ return function(runtime, tweens)
         if content then
             local sheet=passive(Instance.new("ImageLabel"))
             sheet.Name="Silver";sheet.BackgroundTransparency=1;sheet.Size=rect(1,0,1,0)
+            -- Faint enough for switches and text that lie on it.
+            sheet.ImageTransparency=.68
             applied=pcall(function() sheet.ImageContent=content end)
             if applied then corner(sheet,r);sheet.Parent=light else sheet:Destroy() end
         end
@@ -200,7 +202,7 @@ return function(runtime, tweens)
                 local wash=pane(light,"Silver",white,0)
                 corner(wash,r)
                 local d=spec[2]
-                ramp(wash,"Falloff",spec[1],ice,steel,{{0,spec[3]},{d*.35,.71},{d*.7,.94},{d,1},{1,1}})
+                ramp(wash,"Falloff",spec[1],ice,steel,{{0,.68+spec[3]*.32},{d*.35,.91},{d*.7,.98},{d,1},{1,1}})
             end
         end
         local function line(x,y,w,rotation,strength)
