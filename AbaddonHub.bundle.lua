@@ -638,6 +638,7 @@ return {
     itemMaxDistance={type="number",min=32,max=1500,step=1,default=600},
     itemDistanceUpdated={type="boolean",default=false},
     farLabels={type="boolean",default=true},
+    recallTimer={type="boolean",default=true}, recallSelf={type="boolean",default=true}, recallOthers={type="boolean",default=true},
     clearWeather={type="boolean",default=false},
     itemTesla={type="boolean",default=true},itemYourTraps={type="boolean",default=true},
     espPointTransparency={type="number",min=0,max=.95,step=.05,default=.15},
@@ -1774,7 +1775,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels","Animations","ClearWeather","Decorations"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels","Animations","ClearWeather","Decorations","RecallTimer"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -14116,6 +14117,8 @@ return function(ctx)
         -- Not in the editor's list: it always stands where the game's own bar was.
         local barbarian=ctx.host.features.BarbarianHelper
         if barbarian and barbarian.window then table.insert(entries,{key="BarbarianRage_HUD",frame=barbarian.window}) end
+        local recall=ctx.host.features.RecallTimer
+        if recall and recall.window then table.insert(entries,{key="RecallTimer_HUD",frame=recall.window}) end
         local workspaceUI=ctx.runtime.workspaceUI
         if workspaceUI then
             table.insert(entries,{key="SpectateHUD",frame=workspaceUI.stats and workspaceUI.stats.spectateHUD})
@@ -14533,6 +14536,175 @@ return function(ctx)
     end
     f.Dispose=f.Stop
     return f
+end
+    end)()
+    factories.RecallTimer = (function()
+-- Teleport to base: the hub's bar with the seconds left in place of the game's one, and the same timer over other players.
+-- The server tells every client who started a teleport and the server time it ends (WormholeChannel), so nothing is guessed.
+return function(ctx)
+    local helper={category="Game",title="Teleport Timer",enabledKey="recallTimer",interval=1,
+        options={{"recallTimer","Enabled"},{"recallSelf","My teleport bar"},{"recallOthers","Timer over other players"}}}
+    local WIDTH,HEIGHT=400,46
+    -- Room under the card for the ESP name and gear.
+    local CARD,TALL,LIFT=104,34,44
+    -- The colours of the game's bar.
+    local yellow=ColorSequence.new(Color3.fromRGB(255,184,28),Color3.fromRGB(255,209,112))
+    local entries={}
+    local original
+
+    local function rail(parent,size,position)
+        local track=Instance.new("Frame",parent)
+        track.Name="Track";track.BorderSizePixel=0;track.ZIndex=3;track.Size=size;track.Position=position
+        Instance.new("UICorner",track).CornerRadius=UDim.new(1,0)
+        local fill=Instance.new("Frame",track)
+        fill.Name="Fill";fill.BorderSizePixel=0;fill.ZIndex=4;fill.BackgroundColor3=Color3.new(1,1,1);fill.Size=UDim2.new(1,0,1,0)
+        Instance.new("UICorner",fill).CornerRadius=UDim.new(1,0)
+        Instance.new("UIGradient",fill).Color=yellow
+        return track,fill
+    end
+    local function panel(parent,size)
+        local frame=Instance.new("Frame",parent)
+        frame.Name="Card";frame.BorderSizePixel=0;frame.Size=size
+        Instance.new("UICorner",frame).CornerRadius=UDim.new(0,17)
+        return frame
+    end
+    local function paint(view)
+        local style=ctx.style()
+        local ink=ctx.host:Contrast(style.background)
+        view.card.BackgroundColor3=style.background;view.card.BackgroundTransparency=style.transparency
+        view.left.TextColor3=ink
+        if view.title then view.title.TextColor3=ink end
+        view.track.BackgroundColor3=Color3.fromRGB(70,56,24);view.track.BackgroundTransparency=.25
+    end
+    local function finish(view)
+        local skin=ctx.runtime.skin
+        if skin then skin:Card(view.card,"surface");skin:Typography(view.left,"number") end
+        paint(view)
+        return view
+    end
+    local function bar(scope)
+        local card=panel(nil,UDim2.new(0,WIDTH,0,HEIGHT))
+        scope:Own(card);card.Name="RecallTimer_HUD"
+        card.AnchorPoint=Vector2.new(.5,.5);card.Position=UDim2.new(.5,0,.8,0)
+        local view={card=card}
+        view.title=ctx.host:Text(card,"Title","Teleporting to base",UDim2.new(1,-100,0,20),UDim2.new(0,16,0,7),14)
+        view.title.TextXAlignment=Enum.TextXAlignment.Left;view.title.ZIndex=4
+        view.left=ctx.host:Text(card,"Left","",UDim2.new(0,70,0,20),UDim2.new(1,-86,0,7),16)
+        view.left.TextXAlignment=Enum.TextXAlignment.Right;view.left.ZIndex=4
+        view.track,view.fill=rail(card,UDim2.new(1,-32,0,8),UDim2.new(0,16,0,30))
+        finish(view);card.Parent=ctx.gui
+        helper.window=card
+        return view
+    end
+    local function badge(scope)
+        local gui=scope:Own(Instance.new("BillboardGui"))
+        gui.Name="RecallTimer";gui.AlwaysOnTop=true;gui.ResetOnSpawn=false
+        gui.Size=UDim2.new(0,CARD,0,TALL+LIFT)
+        gui.StudsOffsetWorldSpace=Vector3.new(0,4,0);gui.SizeOffset=Vector2.new(0,.5)
+        local view={gui=gui,card=panel(gui,UDim2.new(1,0,0,TALL))}
+        view.left=ctx.host:Text(view.card,"Left","",UDim2.new(1,0,0,18),UDim2.new(0,0,0,4),15);view.left.ZIndex=4
+        view.track,view.fill=rail(view.card,UDim2.new(1,-24,0,5),UDim2.new(0,12,0,24))
+        finish(view);gui.Parent=ctx.gui.Parent
+        return view
+    end
+
+    -- The game's bar keeps its place in the row, only its parts are hidden.
+    local function gameBar()
+        if original and original.Parent then return original end
+        original=nil
+        local node=ctx.player:FindFirstChild("PlayerGui")
+        for _,name in ipairs({"ActionBarScreenGui","ActionBar"}) do node=node and node:FindFirstChild(name) end
+        for _,o in ipairs(node and node:GetChildren() or {}) do
+            local title=o:FindFirstChild("ProgressBarTitle")
+            if title and title:IsA("TextLabel") and title.Text:find("Teleporting back",1,true) then original=o;break end
+        end
+        return original
+    end
+    local function show(visible)
+        for _,part in ipairs(original and original:GetChildren() or {}) do
+            if part:IsA("GuiObject") and part.Visible~=visible then part.Visible=visible end
+        end
+    end
+    local function replace(view)
+        local o=gameBar()
+        if not o then return end
+        show(false)
+        local at,size,origin=o.AbsolutePosition,o.AbsoluteSize,ctx.gui.AbsolutePosition
+        if not at or not size or not origin or size.X<=0 then return end
+        view.card.Position=UDim2.new(0,at.X+size.X/2-origin.X,0,at.Y+size.Y/2-origin.Y)
+        view.card.Size=UDim2.new(0,math.clamp(size.X,240,WIDTH),0,HEIGHT)
+    end
+
+    local function drop(player)
+        local entry=entries[player]
+        if not entry then return end
+        entries[player]=nil;entry.scope:Close()
+        if player==ctx.player then show(true);original=nil;helper.window=nil end
+        if not next(entries) and helper.render then helper.render:Close();helper.render=nil end
+    end
+    local function dropAll() for player in pairs(table.clone(entries)) do drop(player) end end
+    function helper:Frame()
+        local now=ctx.workspace:GetServerTimeNow()
+        for player,entry in pairs(table.clone(entries)) do
+            local left=entry.ends-now
+            local root=player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+            if left<=0 or player.Character~=entry.character or not root then drop(player);continue end
+            local view=entry.view
+            local text=string.format("%.1f",left)
+            if view.left.Text~=text then view.left.Text=text end
+            view.fill.Size=UDim2.new(math.clamp(left/entry.length,0,1),0,1,0)
+            if view.gui then if view.gui.Adornee~=root then view.gui.Adornee=root end
+            else replace(view) end
+        end
+    end
+    function helper:Begin(player,ends)
+        if typeof(player)~="Instance" or not player:IsA("Player") or type(ends)~="number" then return end
+        drop(player)
+        local own=player==ctx.player
+        if not self.settings[own and "recallSelf" or "recallOthers"] then return end
+        local length=ends-ctx.workspace:GetServerTimeNow()
+        if not player.Character or not (length>0 and length<60) then return end
+        local scope=ctx.host:Scope()
+        entries[player]={scope=scope,ends=ends,length=length,character=player.Character,view=own and bar(scope) or badge(scope)}
+        if not self.render then
+            self.render=ctx.host:Scope()
+            self.render:Connect(ctx.RunService.RenderStepped,function() self:Frame() end)
+        end
+        self:Frame()
+    end
+    -- The remotes may appear after the hub starts.
+    function helper:Update()
+        if self.bound or not self.scope then return end
+        local found={}
+        for _,name in ipairs({"WormholeChannel","WormholeChannelCancel","WormholeUse"}) do
+            local remote=ctx.runtime:FindRemote(name)
+            if not remote then return end
+            found[name]=remote
+        end
+        self.bound=true
+        local scope,bridge=self.scope,ctx.bridge
+        bridge:ConnectEvent(scope,found.WormholeChannel,function(player,ends) self:Begin(player,ends) end)
+        bridge:ConnectEvent(scope,found.WormholeChannelCancel,drop)
+        bridge:ConnectEvent(scope,found.WormholeUse,drop)
+    end
+    function helper:Theme() for _,entry in pairs(entries) do paint(entry.view) end end
+    function helper:Changed()
+        for player in pairs(table.clone(entries)) do
+            if not self.settings[player==ctx.player and "recallSelf" or "recallOthers"] then drop(player) end
+        end
+    end
+    function helper:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope()
+        self.scope:Connect(ctx.Players.PlayerRemoving,drop)
+        self:Update()
+    end
+    function helper:Stop()
+        if not self.scope then return end
+        self.scope:Close();self.scope=nil;self.bound=nil
+        dropAll()
+    end
+    return helper
 end
     end)()
     factories.Presence = (function()
