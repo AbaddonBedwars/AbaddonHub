@@ -1187,7 +1187,7 @@ return function(ctx)
         if self.active==active then return end
         self.active=active
         self:Refresh()
-        if active then ctx.notify("Late game","Clutter is hidden. Choose what in Main → Settings → Late game") end
+        if active then ctx.notify("Late game","Clutter is hidden. Choose what in Main → Game → Late game") end
     end
     function late:Update()
         self:Apply(self.settings.lateGameHide==true and self:Detect())
