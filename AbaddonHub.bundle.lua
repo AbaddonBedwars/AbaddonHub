@@ -577,6 +577,7 @@ return {
     ravenAvoid={type="boolean",default=true},
     ravenMode={type="number",min=1,max=5,step=1,default=1,names={"Lock-on","Nearest","Low HP","Manual","Team"}},
     ravenRange={type="number",min=50,max=1000,step=10,default=300},
+    ravenLife={type="number",min=3,max=30,step=.5,default=10},
     ravenMilo={type="boolean",default=true},
     ravenGuards={type="boolean",default=true},
     ravenTitan={type="boolean",default=true},
@@ -12298,6 +12299,7 @@ return function(ctx)
     local radius=1.1 -- The solid part of a raven is a cube of one stud. It fits through a gap of one block.
     local most=6000 -- Cells per search. After that the nearest place found is good enough.
     local longest=1000 -- The engine refuses longer sphere casts.
+    local under=2 -- Price of a cell below both ends, per stud of depth: over an island is better than under the map.
     local steps={}
     for x=-1,1 do for y=-1,1 do for z=-1,1 do
         if x~=0 or y~=0 or z~=0 then table.insert(steps,{x,y,z,math.sqrt(x*x+y*y+z*z)*cell}) end
@@ -12336,7 +12338,7 @@ return function(ctx)
         return top
     end
     function path:Start(from,goal,params)
-        return {from=from,goal=goal,params=params,heap={{f=0,g=0,x=0,y=0,z=0}},closed={},count=0}
+        return {from=from,goal=goal,low=math.min(from.Y,goal.Y),params=params,heap={{f=0,g=0,x=0,y=0,z=0}},closed={},count=0}
     end
     local function finish(search,node,reached)
         local points={}
@@ -12365,7 +12367,7 @@ return function(ctx)
                         local x,y,z=node.x+s[1],node.y+s[2],node.z+s[3]
                         if math.abs(x)<500 and math.abs(y)<500 and math.abs(z)<500
                             and not closed[(x+512)*1048576+(y+512)*1024+z+512] then
-                            local g=node.g+s[4]
+                            local g=node.g+s[4]+math.max(0,search.low-(search.from.Y+y*cell))*under
                             -- In a hurry: a good way now is worth more than the best one later.
                             local f=g+(goal-(search.from+V(x,y,z)*cell)).Magnitude*1.6
                             push(heap,{f=f,g=g,x=x,y=y,z=z,parent=node})
@@ -13105,7 +13107,7 @@ return function(ctx)
 end
     end)()
     factories.RavenHelper = (function()
--- Lock-on for the raven. With the raven in hand, holding the view near an enemy fills a bar at any distance; a full bar
+-- Lock-on for the raven. With the raven in hand, holding the view near an enemy within reach fills a bar; a full bar
 -- locks the target. A key switches between the lock, the nearest enemy, the weakest one, manual control and one team; a second key picks the team. After the launch the raven flies to the target with lead and explodes next to it.
 -- The game steers the raven by the camera and turns it with a delay. The camera follows the course here, and the exact
 -- velocity is written after the game's own step, at the game's own speed. No mouse event is sent.
@@ -13114,10 +13116,14 @@ return function(ctx)
     local V=Vector3.new
     local f={category="Autokit",enabledKey="raven",title="Raven Helper",interval=0}
     f.clock=os.clock
-    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenTeamBind","Switch team key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenGuards","Target Diamond Guardians"},{"ravenTitan","Target Titan"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"}}
+    f.options={{"raven","Enabled"},{"ravenMode","Mode"},{"ravenBind","Switch mode key"},{"ravenTeamBind","Switch team key"},{"ravenDetonate","Explode at target"},{"ravenAvoid","Fly around walls"},{"ravenMilo","Ignore Milo in a still block"},{"ravenGuards","Target Diamond Guardians"},{"ravenTitan","Target Titan"},{"ravenClean","No visual effects in flight"},{"ravenLock","Lock time (s)"},{"ravenCone","Lock angle (deg)"},{"ravenRange","Range (studs): Nearest, Low HP"},{"ravenLife","Flight time (s)"}}
     local speed=55 -- FlightSpeed of the game's RavenController.
     local touch=1.5 -- Studs between the raven and the body when it explodes.
     local pass=4 -- The same for a raven that is already flying past.
+    local takeoff=1.5 -- Seconds from the launch to the first controlled move.
+    local calm=2.6 -- Radians per second of an ordinary turn.
+    local urgent=6 -- The same with a wall right ahead.
+    local sharpest=10
     local farthest=1 -- Seconds of lead at most: a longer guess is worse than none.
     local LOCK,LOWHP,MANUAL,TEAM=1,3,4,5
     local hints={"Aim at a player","Closest enemy","Weakest enemy in range","Manual control","Closest of one team"}
@@ -13152,8 +13158,41 @@ return function(ctx)
         end
     end
 
+    -- Flight time. The server explodes the raven by itself after a while and does not tell the client when. --------
+    function f:Left(now)
+        local age=self.born and now-self.born or 0
+        if age>self.settings.ravenLife then return 2 end -- Still in the air: the setting is too low, see Learn.
+        return self.settings.ravenLife-math.max(age,takeoff)
+    end
+    -- Whether the raven gets to the enemy in time. Some of the way is kept for turns and walls, less for the current target.
+    function f:Reaches(enemy,origin,now)
+        local delta=enemy.root.Position-origin
+        local away=delta.Magnitude
+        if away<1 then return true end
+        local speedOf=enemy.root.AssemblyLinearVelocity
+        local flee=speedOf and math.clamp(V(speedOf.X,0,speedOf.Z):Dot(delta.Unit),0,25) or 0
+        local current=self.target and self.target.root==enemy.root
+        return away<=(speed-flee)*self:Left(now)*(current and .95 or .85)
+    end
+    -- Called at the end of a flight. Two flights that nobody ended here and that lasted equally long show the limit.
+    function f:Learn(now)
+        local born=self.born
+        self.born=nil
+        if not born then return end
+        local age,life=now-born,nil
+        if age>self.settings.ravenLife then life=age
+        elseif not self.blasted and age>=4 and localRoot() then
+            if self.lastAge and math.abs(self.lastAge-age)<.3 then life=math.min(self.lastAge,age) end
+            self.lastAge=age
+        end
+        life=life and math.clamp(math.floor(life*2+.1)/2,3,30)
+        if life and life~=self.settings.ravenLife then ctx.host:Set(self,"ravenLife",life) end
+    end
+
     -- Lock -------------------------------------------------------------------------------------------------------
-    function f:Nearest(origin,look)
+    function f:Nearest(origin,look,now)
+        self.far=nil
+        local from=localRoot() or origin
         local limit=math.rad(self.settings.ravenCone)
         local best,angle
         for _,enemy in ipairs(self.enemies) do
@@ -13162,13 +13201,15 @@ return function(ctx)
                 local a=math.acos(math.clamp(look:Dot(away.Unit),-1,1))
                 -- Two enemies side by side must not keep resetting the bar.
                 local rank=a-(self.lock and self.lock.root==enemy.root and math.rad(1.5) or 0)
-                if a<=limit and (not angle or rank<angle) then best,angle=enemy,rank end
+                if a<=limit and (not angle or rank<angle) then
+                    if self:Reaches(enemy,from,now) then best,angle=enemy,rank else self.far=true end
+                end
             end
         end
         return best
     end
-    function f:Capture(origin,look,dt)
-        local enemy=self:Nearest(origin,look)
+    function f:Capture(origin,look,dt,now)
+        local enemy=self:Nearest(origin,look,now)
         if enemy and self.target and enemy.root==self.target.root then self.lock=nil;return end
         local lock=self.lock
         if enemy and (not lock or lock.root~=enemy.root) then
@@ -13185,10 +13226,11 @@ return function(ctx)
     function f:Take(enemy)
         if self.target and enemy and self.target.root==enemy.root then return end
         self.target=enemy and {root=enemy.root,player=enemy.player} or nil
-        self.course=nil;self.route=nil;self.search=nil;self.lastGap=nil
+        self.course=nil;self.route=nil;self.search=nil;self.lastGap=nil;self.ground=nil
     end
-    -- Nearest and Low HP choose by themselves among the enemies in range, Team among one team at any distance.
-    function f:Choose(origin)
+    -- Nearest and Low HP choose by themselves among the enemies in range, Team among one team.
+    -- Enemies the raven cannot reach in time are left out.
+    function f:Choose(origin,now)
         local current=self.target and self.target.root
         local team=self.settings.ravenMode==TEAM
         local best,rank
@@ -13196,7 +13238,7 @@ return function(ctx)
             local away=(enemy.root.Position-origin).Magnitude
             local fits
             if team then fits=motion().Wanted(self,enemy) else fits=away<=self.settings.ravenRange end
-            if fits then
+            if fits and self:Reaches(enemy,origin,now) then
                 -- The current target is kept unless another one is clearly better.
                 local value=away*(enemy.root==current and .8 or 1)
                 if self.settings.ravenMode==LOWHP then
@@ -13234,23 +13276,25 @@ return function(ctx)
 
     -- Flight -----------------------------------------------------------------------------------------------------
     -- Any free direction close to the wanted one, for the moment before the way is known.
-    function f:Loose(pos,want)
+    function f:Loose(pos,want,low)
         local best,rank
         for _,length in ipairs({12,4}) do
             for _,s in ipairs(ctx.airPath.steps) do
                 local way=V(s[1],s[2],s[3]).Unit
                 local value=way:Dot(want)+(self.course and way:Dot(self.course)*.5 or 0)
+                    -(way.Y<0 and pos.Y+way.Y*length<low-1 and 1 or 0)
                 if (not rank or value>rank) and ctx.airPath:Free(pos,way*length,self.params) then best,rank=way,value end
             end
             if best then return best end
         end
         return want
     end
+    -- Direction to fly and the distance to the point it leads to.
     function f:Around(pos,goal,now)
         local path=ctx.airPath
         local delta=goal-pos
         local want=delta.Unit
-        if not self.settings.ravenAvoid then return want end
+        if not self.settings.ravenAvoid then return want,delta.Magnitude end
         -- Pressed against something the casts do not see: back off and look for the way again.
         if self.backUntil then
             if now<self.backUntil then return self.back end
@@ -13267,7 +13311,7 @@ return function(ctx)
         end
         -- The floor under the target must not count as a wall.
         local short=delta.Magnitude>2 and want*(delta.Magnitude-1.5) or delta
-        if path:Free(pos,short,self.params) then self.route=nil;self.search=nil;return want end
+        if path:Free(pos,short,self.params) then self.route=nil;self.search=nil;return want,delta.Magnitude end
         if not self.search and (not self.route or now>=self.route.again) then self.search=path:Start(pos,pos+short,self.params) end
         if self.search then
             local route=path:Step(self.search,120,.002)
@@ -13276,12 +13320,43 @@ return function(ctx)
         local points=self.route and self.route.points or {}
         for index=#points,1,-1 do
             local way=points[index]-pos
-            if way.Magnitude>1.5 and path:Free(pos,way,self.params) then return way.Unit end
+            if way.Magnitude>1.5 and path:Free(pos,way,self.params) then return way.Unit,way.Magnitude end
         end
-        return self:Loose(pos,want)
+        return self:Loose(pos,want,math.min(pos.Y,goal.Y))
+    end
+    local function turned(from,to,step)
+        local cos=math.clamp(from:Dot(to),-1,1)
+        local side=to-from*cos
+        -- Turning back goes sideways, not through a loop over or under the course.
+        if cos<-.2 then
+            local flat=V(-from.Z,0,from.X)
+            if flat.Magnitude>.1 then side=flat*(flat:Dot(to)<0 and -1 or 1) end
+        end
+        if side.Magnitude<.001 then
+            if cos>0 then return to end
+            side=V(1,0,0)
+        end
+        return (from*math.cos(step)+side.Unit*math.sin(step)).Unit
+    end
+    -- Turns the course like a bird: in an arc that eases out. Sharper only to avoid a wall or to not circle around the point.
+    function f:Bend(pos,want,reach,low,dt)
+        local course=self.course
+        if not course then
+            local camera=ctx.camera()
+            course=camera and camera.CFrame.LookVector or want
+        end
+        if self.backUntil then self.course=want;return end
+        local angle=math.acos(math.clamp(course:Dot(want),-1,1))
+        local rate=math.min(angle*5,calm)
+        if reach then rate=math.max(rate,2.6*speed*(angle<math.pi/2 and math.sin(angle) or 1)/math.max(reach,1)) end
+        if angle>.05 and self.settings.ravenAvoid and not ctx.airPath:Free(pos,course*14,self.params) then rate=math.max(rate,urgent) end
+        -- A wide arc out of a dive must not end under the map.
+        if course.Y<0 and want.Y>course.Y and pos.Y-speed/calm*(1-math.sqrt(math.max(0,1-course.Y^2)))<low-2 then rate=math.max(rate,urgent) end
+        local step=math.min(rate,sharpest)*dt
+        self.course=step>=angle and want or turned(course,want,step)
     end
     local function outside(value,half) return math.max(math.abs(value)-half,0) end
-    function f:Fly(model,now)
+    function f:Fly(model,now,dt)
         local root=self.target.root
         local pos=model.PrimaryPart.Position
         local m=motion()
@@ -13293,8 +13368,14 @@ return function(ctx)
         local late=m.Owned(root,self.target.player) and 0 or math.clamp(ok and tonumber(ping) or 0,0,.3)+.05
         local point=root.Position
         for _=1,3 do point=m.Predict(self,root,move,math.min((point-pos).Magnitude/speed+late,farthest)) end
+        -- A target falling into the void is not followed under the map: the raven stays at the height it fell from.
+        if not self.ground or world:Raycast(root.Position,V(0,-4.5,0),self.params) then self.ground=root.Position.Y end
+        if point.Y<self.ground-3 then point=V(point.X,self.ground-3,point.Z) end
         local way=point-pos
-        if way.Magnitude>.05 then self.course=self:Around(pos,point,now) end
+        if way.Magnitude>.05 then
+            local want,reach=self:Around(pos,point,now)
+            self:Bend(pos,want,reach,math.min(pos.Y,point.Y),dt or 1/60)
+        end
         -- Distance to the body, not to its middle.
         local off=pos-m.Predict(self,root,move,late)
         local half=m.Boss(root) and root.Size*.5 or V(1,2.8,1)
@@ -13305,7 +13386,7 @@ return function(ctx)
             and not world:Raycast(pos,root.Position-pos,self.params) then
             local raven=controller()
             if raven and type(raven.detonateRaven)=="function" then
-                self.nextBlast=now+.5
+                self.nextBlast=now+.5;self.blasted=true
                 raven:detonateRaven()
             end
         end
@@ -13389,7 +13470,7 @@ return function(ctx)
         ctx.lockCards:Draw(self.bar,{names=ctx.host.factories.Schema.ravenMode.names,hints=list and teamHints or hints,list=list,mode=settings.ravenMode,
             key=settings.ravenBind,player=shown and shown.player,bright=shown~=nil or manual,
             state=lock and string.format("%.1f s",math.max(0,settings.ravenLock-lock.time))
-                or target and (flying and "FLYING" or "LOCKED") or nobody and "NO TEAM" or (manual or flying) and "MANUAL" or "READY",
+                or target and (flying and "FLYING" or "LOCKED") or nobody and "NO TEAM" or not flying and self.far and settings.ravenMode==LOCK and "TOO FAR" or (manual or flying) and "MANUAL" or "READY",
             fill=not manual and (lock and math.clamp(lock.time/settings.ravenLock,0,1) or target and 1 or 0) or nil})
     end
 
@@ -13399,10 +13480,11 @@ return function(ctx)
         if self.seen and self.seen.air then self.seen.air:Destroy() end
         self.seen=nil;self.model=nil;self.course=nil;self.route=nil;self.search=nil;self.nextBlast=nil
         self.lastGap=nil;self.mark=nil;self.backUntil=nil;self.chosen=nil
+        self.born=nil;self.blasted=nil;self.ground=nil
     end
     function f:Idle()
         self:Land(launched())
-        self.target=nil;self.lock=nil
+        self.target=nil;self.lock=nil;self.far=nil
         if self.bar then self.bar.frame.Visible=false end
     end
     function f:Update(dt)
@@ -13412,7 +13494,7 @@ return function(ctx)
         local flying=launched()
         local held=aim:Hand()=="raven"
         if flying and not self.seen then self:Remember()
-        elseif not flying and self.seen then self:Land(false) end
+        elseif not flying and self.seen then self:Learn(now);self:Land(false) end
         if not flying and not held then
             if self.target or self.lock or self.bar and self.bar.frame.Visible then self:Idle() end
             return
@@ -13422,18 +13504,21 @@ return function(ctx)
         if self.target and motion().Living(self.target.player)~=self.target.root then self:Take(nil) end
         local mode=self.settings.ravenMode
         local model=flying and self:Model()
+        if model and not self.born then self.born=now end
         local camera=ctx.camera()
         local origin=model and model.PrimaryPart.Position or localRoot() or camera and camera.CFrame.Position
         if origin then
             for _,enemy in ipairs(self.around) do motion().Sample(self,enemy.root,now) end
             if motion().Spot(self,origin,now,self.settings.ravenMilo) then self:Take(nil) end
+            -- Before the launch a target that got too far is let go. In the air the raven stays with it.
+            if not flying and self.target and not self:Reaches(self.target,origin,now) then self:Take(nil) end
         end
         if mode==TEAM and picking then
             motion().Sides(self)
             if self.target and (self.sideOut or not motion().Wanted(self,self.target)) then self:Take(nil);self.chosen=nil end
         end
         if origin and picking and mode~=LOCK and mode~=MANUAL and not (self.chosen and self.target) then
-            self:Choose(origin)
+            self:Choose(origin,now)
             -- A raven in the air stays with its target.
             self.chosen=flying and self.target~=nil or nil
         end
@@ -13442,9 +13527,9 @@ return function(ctx)
             self.lock=nil
             if self.settings.ravenClean then self:Clean() else self:Restore(true) end
             -- The marker appears when the take-off animation is over.
-            if target and model and model:FindFirstChild("Flying") then self:Fly(model,now) else self.course=nil end
+            if target and model and model:FindFirstChild("Flying") then self:Fly(model,now,dt) else self.course=nil end
         elseif mode==LOCK then
-            if camera then self:Capture(camera.CFrame.Position,camera.CFrame.LookVector,dt) end
+            if camera then self:Capture(camera.CFrame.Position,camera.CFrame.LookVector,dt,now) end
         end
         self:Draw(flying)
     end
