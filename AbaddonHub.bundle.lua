@@ -14482,6 +14482,14 @@ return function(ctx)
     function state:Refresh()
         for node,row in pairs(self.rows) do self:Paint(node,row) end
     end
+    -- An HTTP request can hold the whole game for two or three seconds in some executors. After the first two requests
+    -- the service is asked only outside a running match or while the player is out of the fight.
+    function state:Quiet()
+        if ctx.bridge:MatchState()~=1 then return true end
+        local character=ctx.player.Character
+        local humanoid=character and character:FindFirstChildOfClass("Humanoid")
+        return not humanoid or humanoid.Health<=0
+    end
     function state:Poll(generation)
         local job=ctx.presenceJob or game.JobId
         if type(job)~="string" or #job~=36 then return end
@@ -14498,15 +14506,18 @@ return function(ctx)
             if tag and #tag==32 and tonumber(ttl)<=90 then matches[tag]=started+tonumber(ttl) end
         end
         if not matches[token] then return end
+        -- Requests are rare during a match, so a player once found keeps the badge until leaving the server.
         local seen={}
         for i,p in ipairs(ctx.Players:GetPlayers()) do
             local id=p.UserId
+            if self.expires[id] then continue end
             local key=digest(job..":"..tostring(id)):sub(1,32)
-            if matches[key] and p.Parent then seen[id]=matches[key] end
+            if matches[key] and matches[key]>now() and p.Parent then seen[id]=math.huge end
             if i%12==0 then task.wait() end
         end
         if self.generation~=generation or not runtime.active then return end
-        self.expires=seen;self:Refresh()
+        for id,value in pairs(seen) do self.expires[id]=value end
+        self:Refresh()
         return true
     end
     function state:Start()
@@ -14514,16 +14525,17 @@ return function(ctx)
         local job=ctx.presenceJob or (game and game.JobId)
         if type(job)~="string" or #job~=36 then return end
         self.enabled=true
+        ctx.bridge.wantMatchState=true
         local generation=self.generation
         self.scope=ctx.host:Scope()
         self.scope:Connect(ctx.Players.PlayerRemoving,function(p) self.expires[p.UserId]=nil;self:Refresh() end)
-        local elapsed,nextPoll,busy,first=0,0,false,true
+        local elapsed,nextPoll,busy,first,polls=0,0,false,true,0
         local function step(dt)
             elapsed+=dt
             if elapsed<1 then return end
             elapsed=0;self:Refresh()
-            if busy or now()<nextPoll then return end
-            busy=true
+            if busy or now()<nextPoll or polls>=2 and not self:Quiet() then return end
+            busy=true;polls+=1
             runtime:Defer(function()
                 if generation~=self.generation then return end
                 local ok,success=pcall(self.Poll,self,generation)
