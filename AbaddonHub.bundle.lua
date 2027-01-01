@@ -14546,8 +14546,7 @@ return function(ctx)
     local helper={category="Game",title="Teleport Timer",enabledKey="recallTimer",interval=1,
         options={{"recallTimer","Enabled"},{"recallSelf","My teleport bar"},{"recallOthers","Timer over other players"}}}
     local WIDTH,HEIGHT=400,46
-    -- Room under the card for the ESP name and gear.
-    local CARD,TALL,LIFT=104,34,44
+    local CARD,TALL=104,34
     -- The colours of the game's bar.
     local yellow=ColorSequence.new(Color3.fromRGB(255,184,28),Color3.fromRGB(255,209,112))
     local entries={}
@@ -14586,6 +14585,8 @@ return function(ctx)
     local function bar(scope)
         local card=panel(nil,UDim2.new(0,WIDTH,0,HEIGHT))
         scope:Own(card);card.Name="RecallTimer_HUD"
+        -- Under the hub menu.
+        card.ZIndex=0
         card.AnchorPoint=Vector2.new(.5,.5);card.Position=UDim2.new(.5,0,.8,0)
         local view={card=card}
         view.title=ctx.host:Text(card,"Title","Teleporting to base",UDim2.new(1,-100,0,20),UDim2.new(0,16,0,7),14)
@@ -14600,7 +14601,7 @@ return function(ctx)
     local function badge(scope)
         local gui=scope:Own(Instance.new("BillboardGui"))
         gui.Name="RecallTimer";gui.AlwaysOnTop=true;gui.ResetOnSpawn=false
-        gui.Size=UDim2.new(0,CARD,0,TALL+LIFT)
+        gui.Size=UDim2.new(0,CARD,0,TALL+4)
         gui.StudsOffsetWorldSpace=Vector3.new(0,4,0);gui.SizeOffset=Vector2.new(0,.5)
         local view={gui=gui,card=panel(gui,UDim2.new(1,0,0,TALL))}
         view.left=ctx.host:Text(view.card,"Left","",UDim2.new(1,0,0,18),UDim2.new(0,0,0,4),15);view.left.ZIndex=4
@@ -14636,6 +14637,15 @@ return function(ctx)
         view.card.Size=UDim2.new(0,math.clamp(size.X,240,WIDTH),0,HEIGHT)
     end
 
+    -- Stands on top of the ESP name and gear of the same player; both boards hang on one point.
+    local function lift(gui,root)
+        local height=0
+        for board in pairs(ctx.host.info and ctx.host.info.records or {}) do
+            if board:IsA("BillboardGui") and board.Parent and board.Adornee==root then height=board.Size.Y.Offset;break end
+        end
+        height+=TALL+4
+        if gui.Size.Y.Offset~=height then gui.Size=UDim2.new(0,CARD,0,height) end
+    end
     local function drop(player)
         local entry=entries[player]
         if not entry then return end
@@ -14654,7 +14664,9 @@ return function(ctx)
             local text=string.format("%.1f",left)
             if view.left.Text~=text then view.left.Text=text end
             view.fill.Size=UDim2.new(math.clamp(left/entry.length,0,1),0,1,0)
-            if view.gui then if view.gui.Adornee~=root then view.gui.Adornee=root end
+            if view.gui then
+                if view.gui.Adornee~=root then view.gui.Adornee=root end
+                lift(view.gui,root)
             else replace(view) end
         end
     end
