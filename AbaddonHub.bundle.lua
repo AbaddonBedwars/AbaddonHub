@@ -1903,6 +1903,7 @@ return function(ctx, factories)
     end
     -- On by default, so it runs without waiting for a config.
     host.features.FarLabels:Start()
+    host.features.RecallTimer:Start()
     host:RefreshTheme()
     host.presence:Start()
     return host
