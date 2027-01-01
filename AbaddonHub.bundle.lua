@@ -6544,7 +6544,7 @@ end
 return function(ctx)
     local host,bridge=ctx.host,ctx.bridge
     local options={{"tabListEnabled","Enabled"},{"tabBeds","Bed defense"},{"tabChests","Team chest"},{"tabGear","Player equipment"},{"tabMaxHP","Max HP"}}
-    local tab={title="Tab List",enabledKey="tabListEnabled",options=options,settings={},rows={},hidden={},cards={},gear={},gearLabels={}}
+    local tab={title="Tab List",enabledKey="tabListEnabled",options=options,settings={},rows={},hidden={},cards={},gear={},gearLabels={},heads={}}
     local function box(parent,name)
         local f=Instance.new("Frame",parent)
         f.Name=name;f.BorderSizePixel=0
@@ -6941,24 +6941,36 @@ return function(ctx)
     end
     local prepared={}
     local columns={"sword","armor","ranged"}
+    -- The cells repeat the game's own ones: gear continues the name cell, health looks like Kills.
+    local GEAR,HEALTH=102,48
+    local function cellText(parent,name)
+        local label=Instance.new("TextLabel",parent)
+        label.Name=name;label.BorderSizePixel=0
+        label.Font=Enum.Font.Roboto;label.TextSize=16;label.TextColor3=Color3.new(1,1,1)
+        label.TextXAlignment=Enum.TextXAlignment.Center
+        return label
+    end
     local function newStrip()
         local strip=Instance.new("Frame")
         strip.Name="AbaddonPlayerEquipment"
-        strip.BorderSizePixel=0
+        strip.BorderSizePixel=0;strip.BackgroundTransparency=1
         strip.LayoutOrder=100
-        local maximum=host:Text(strip,"MaxHP","",UDim2.new(0,38,1,0),nil,13)
-        maximum.TextXAlignment=Enum.TextXAlignment.Center
-        maximum.BackgroundTransparency=0.5
-        local entry={frame=strip,maximum=maximum,slots={}}
-        return entry
+        local gear=Instance.new("Frame",strip)
+        gear.Name="Equipment";gear.BorderSizePixel=0;gear.Size=UDim2.new(0,GEAR,1,0)
+        local maximum=cellText(strip,"MaxHP")
+        maximum.Size=UDim2.new(0,HEALTH,1,0);maximum.Text=""
+        return {frame=strip,gear=gear,maximum=maximum,slots={}}
     end
     local function newSlot(entry,key)
         -- No amount, corner or extra text label for an equipment icon.
-        local frame=Instance.new("Frame",entry.frame)
+        local frame=Instance.new("Frame",entry.gear)
         frame.Name=key;frame.Size=UDim2.new(0,32,0,32)
+        for index,name in ipairs(columns) do
+            if name==key then frame.Position=UDim2.new(0,3+(index-1)*32,0.5,-16) end
+        end
         frame.BackgroundTransparency=1;frame.BorderSizePixel=0;frame.Visible=false
         local icon=host:Icon(frame,"Icon","",UDim2.new(1,-4,1,-4),UDim2.new(0,2,0,2))
-        icon.ImageTransparency=0.12;icon.ScaleType=Enum.ScaleType.Fit
+        icon.ScaleType=Enum.ScaleType.Fit
         local slot={Frame=frame,Icon=icon}
         entry.slots[key]=slot
         return slot
@@ -6985,6 +6997,51 @@ return function(ctx)
     function tab:ClearGearLabels()
         for _,entry in pairs(self.gearLabels) do removeStrip(entry) end
         table.clear(self.gearLabels)
+        self:ClearHeads()
+    end
+    -- The header gives the health column its title; the room comes from the free end of the team name.
+    local function dropHead(head)
+        head.label:Destroy()
+        for _,saved in ipairs(head.saved) do
+            if saved.object.Parent then saved.object.Size=saved.size end
+        end
+        if head.kills.Parent then head.kills.LayoutOrder=head.order end
+    end
+    function tab:ClearHeads()
+        for _,head in pairs(self.heads) do dropHead(head) end
+        table.clear(self.heads)
+    end
+    local function killsTitle(header)
+        for _,group in ipairs(header and header:GetChildren() or {}) do
+            if not group:IsA("Frame") then continue end
+            for _,kills in ipairs(group:GetChildren()) do
+                if kills:IsA("TextLabel") and (kills.Text or ""):find("Kills",1,true) then return group,kills end
+            end
+        end
+    end
+    function tab:HealthHead(name)
+        local old=self.heads[name]
+        if old and old.label.Parent and old.kills.Parent==old.label.Parent and old.label.Parent.Parent==name.Parent then return end
+        if old then dropHead(old);self.heads[name]=nil end
+        local group,kills=killsTitle(name.Parent)
+        if not group then return end
+        local label=cellText(group,"AbaddonHealthTitle")
+        label.BackgroundTransparency=1;label.RichText=true;label.Text="<b>HP</b>"
+        label.TextSize=kills.TextSize;label.Font=kills.Font
+        label.Size=UDim2.new(0,HEALTH,kills.Size.Y.Scale,kills.Size.Y.Offset)
+        local head={label=label,kills=kills,order=kills.LayoutOrder or 0,saved={}}
+        self.heads[name]=head
+        local function resize(object,add)
+            local size=object.Size
+            table.insert(head.saved,{object=object,size=size})
+            object.Size=UDim2.new(size.X.Scale,size.X.Offset+add,size.Y.Scale,size.Y.Offset)
+        end
+        -- The group grows, its scaled cells must not grow with it.
+        for _,cell in ipairs(group:GetChildren()) do
+            if cell~=label and cell:IsA("GuiObject") then resize(cell,-HEALTH*cell.Size.X.Scale) end
+        end
+        resize(group,HEALTH);resize(name,-HEALTH)
+        label.LayoutOrder=head.order;kills.LayoutOrder=head.order+1
     end
     function tab:ClearGear()
         for _,entry in ipairs(prepared) do entry.frame:Destroy() end
@@ -7058,11 +7115,11 @@ return function(ctx)
             if not container or container==frame then continue end
             local row=container.Parent
             local layout=row and row:FindFirstChildOfClass("UIListLayout")
+            if not layout then continue end
             local name=cleanName(label.Text):gsub("^%b[]%s*",""):gsub("^@","")
-            local player=users[name] or displayNames[name]
-            if not layout or not player then continue end
-            local record=self.settings.tabGear and self.gear[player]
-            if not hp and not (record and (record.armor or record.sword or record.ranged)) then continue end
+            -- A player who left keeps an empty cell, otherwise the column would break.
+            local player=users[name] or displayNames[name] or nil
+            local record=player and self.settings.tabGear and self.gear[player]
             local entry=self.gearLabels[label]
             if not entry or entry.container~=container or entry.frame.Parent~=row then
                 if entry then removeStrip(entry) end
@@ -7072,29 +7129,32 @@ return function(ctx)
                 container.ClipsDescendants=true
                 self.gearLabels[label]=entry
             end
-            -- Continue the name cell across the space reserved for equipment.
             local background=container.BackgroundColor3 or style.background
-            background=Color3.new(background.R*0.68,background.G*0.68,background.B*0.68)
-            entry.frame.BackgroundColor3=background
-            entry.frame.BackgroundTransparency=math.min(container.BackgroundTransparency or 0.4,0.16)
-            local offset=hp and 38 or 0
-            local width=offset+(self.settings.tabGear and 102 or 0)
+            local clear=container.BackgroundTransparency or 0.4
+            entry.gear.Visible=self.settings.tabGear
+            entry.gear.BackgroundColor3=background
+            entry.gear.BackgroundTransparency=clear
+            local offset=self.settings.tabGear and GEAR or 0
+            local width=offset+(hp and HEALTH or 0)
             entry.maximum.Visible=hp
             if hp then
-                entry.maximum.Text=maxText(player,now)
-                entry.maximum.TextSize=#entry.maximum.Text>4 and 10 or 13
-                entry.maximum.BackgroundColor3=background
-                entry.maximum.TextColor3=host:Contrast(background)
+                local cell=row.Parent and row.Parent:FindFirstChild("KillsStat",true)
+                local look=cell and cell.Parent
+                entry.maximum.Position=UDim2.new(0,offset,0,0)
+                entry.maximum.Text=player and maxText(player,now) or "—"
+                if cell then
+                    entry.maximum.FontFace=cell.FontFace;entry.maximum.TextSize=cell.TextSize
+                    entry.maximum.TextColor3=cell.TextColor3
+                end
+                entry.maximum.BackgroundColor3=look and look.BackgroundColor3
+                    or Color3.new(background.R*0.73,background.G*0.73,background.B*0.73)
+                entry.maximum.BackgroundTransparency=look and look.BackgroundTransparency or clear
             end
-            for index,key in ipairs(columns) do
+            for _,key in ipairs(columns) do
                 local slot=entry.slots[key]
                 local item=record and record[key] or nil
                 if not slot and not self.settings.tabGear then continue end
                 if not slot then slot=newSlot(entry,key) end
-                if slot.offset~=offset then
-                    slot.offset=offset
-                    slot.Frame.Position=UDim2.new(0,offset+3+(index-1)*32,0.5,-16)
-                end
                 if item then
                     local itemType=item.itemType:lower()
                     local image=item.image or bridge:ItemImage(itemType) or ""
@@ -7125,6 +7185,14 @@ return function(ctx)
             if entry.frame.Parent~=row then entry.frame.Parent=row end
             seen[label]=true
         end
+        if hp then
+            for _,name in ipairs(self:Nodes(frame)) do
+                if name.Name=="TeamName" and name:IsA("TextLabel") then self:HealthHead(name) end
+            end
+            for name,head in pairs(self.heads) do
+                if not name.Parent then head.label:Destroy();self.heads[name]=nil end
+            end
+        elseif next(self.heads) then self:ClearHeads() end
         for label,entry in pairs(self.gearLabels) do
             if not seen[label] then removeStrip(entry);self.gearLabels[label]=nil end
         end
