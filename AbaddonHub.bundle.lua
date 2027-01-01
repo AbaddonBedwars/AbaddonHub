@@ -638,6 +638,7 @@ return {
     itemMaxDistance={type="number",min=32,max=1500,step=1,default=600},
     itemDistanceUpdated={type="boolean",default=false},
     farLabels={type="boolean",default=true},
+    fastTab={type="boolean",default=true},
     recallTimer={type="boolean",default=true}, recallSelf={type="boolean",default=true}, recallOthers={type="boolean",default=true},
     clearWeather={type="boolean",default=false},
     itemTesla={type="boolean",default=true},itemYourTraps={type="boolean",default=true},
@@ -1775,7 +1776,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels","Animations","ClearWeather","Decorations","RecallTimer"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels","Animations","ClearWeather","Decorations","RecallTimer","FastTab"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -1904,6 +1905,7 @@ return function(ctx, factories)
     -- On by default, so it runs without waiting for a config.
     host.features.FarLabels:Start()
     host.features.RecallTimer:Start()
+    host.features.FastTab:Start()
     host:RefreshTheme()
     host.presence:Start()
     return host
@@ -6588,7 +6590,7 @@ return function(ctx)
             self:UpdateList(nil,true)
             ctx.runtime:Measure("TabMount",started)
             local frame=self.frame
-            if not frame or self.nextScan then return end
+            if not frame or self.nextScan or self.screen.Enabled==false then return end
             -- Give the native list its first frame before reading beds or chests.
             local request={}
             self.teamRequest=request
@@ -7360,6 +7362,10 @@ return function(ctx)
                     end
                     self.screenScope:Connect(screen.DescendantAdded,invalidate)
                     self.screenScope:Connect(screen.DescendantRemoving,invalidate)
+                    -- Fast Tab keeps one list and only switches its screen.
+                    self.screenScope:Connect(screen:GetPropertyChangedSignal("Enabled"),function()
+                        if screen.Enabled then self.nextScan=nil;self:QueueMount() end
+                    end)
                 end
             end
             frame=screen and screen:FindFirstChild("TabListFrame") or nil
@@ -14718,6 +14724,165 @@ return function(ctx)
         dropAll()
     end
     return helper
+end
+    end)()
+    factories.FastTab = (function()
+-- The game builds its whole player list on every Tab press and destroys it on release: 70-100 ms each time.
+-- Here the same list is built once and then only hidden. While hidden it does not listen to the store.
+return function(ctx)
+    local f={category="Performance",title="Fast Tab",enabledKey="fastTab",interval=1,options={{"fastTab","Enabled"}}}
+    local SCREEN="TabListScreenGui"
+    local native,original,tree,screen,latest,teams
+    local listeners,stale={},false
+
+    local function playerGui() return ctx.player:FindFirstChild("PlayerGui") end
+    local function child(node,...)
+        for _,name in ipairs({...}) do node=node and node:FindFirstChild(name) end
+        return node
+    end
+    -- Only after the game has bound Tab: an earlier require would run its controller out of order.
+    function f:Load()
+        local bound=game:GetService("ContextActionService"):GetBoundActionInfo("tab_list-toggle")
+        if type(bound)~="table" or not next(bound) then return end
+        local list=child(ctx.player,"PlayerScripts","TS","controllers","global","tab-list")
+        local packages=child(ctx.ReplicatedStorage,"rbxts_include","node_modules","@rbxts")
+        local controller,view=child(list,"tablist-controller"),child(list,"ui","tab-list")
+        local roact,rodux=child(packages,"roact","src"),child(packages,"roact-rodux","src")
+        if not (controller and view and roact and rodux) then return end
+        return {controller=require(controller).TablistController,view=require(view).TabList,
+            roact=require(roact),provider=require(rodux).StoreProvider}
+    end
+
+    local function element()
+        local r=native.roact
+        return r.createElement(native.provider,{store=native.proxy},{r.createElement(native.view,{AppId="TabList"})})
+    end
+    local function push()
+        local state=native.store:getState()
+        if state==latest then return end
+        local old=latest;latest=state
+        teams=type(state.Game)=="table" and state.Game.teams or nil
+        for key,callback in pairs(table.clone(listeners)) do if listeners[key] then callback(state,old) end end
+    end
+    local function discard()
+        local old=tree
+        tree,screen,stale=nil,nil,false
+        f.shown=false;f.rebuildAt=nil
+        if old then ctx.runtime:Clean(function() native.roact.unmount(old) end) end
+        table.clear(listeners)
+    end
+    local function build()
+        if tree and screen.Parent then return true end
+        discard()
+        local gui=playerGui()
+        if not gui or gui:FindFirstChild(SCREEN) then return false end
+        latest=native.store:getState()
+        teams=type(latest.Game)=="table" and latest.Game.teams or nil
+        local started=os.clock()
+        local ok,result=pcall(native.roact.mount,element(),gui,"TabList")
+        ctx.runtime:Measure("TabBuild",started)
+        screen=gui:FindFirstChild(SCREEN)
+        if ok and screen then tree=result;screen.Enabled=false;return true end
+        if ok then pcall(native.roact.unmount,result) elseif screen then screen:Destroy() end
+        screen=nil
+        warn("[AbaddonHub FastTab] "..tostring(ok and "The list has no window" or result))
+        return false
+    end
+    local function hide()
+        f.shown=false
+        if screen then screen.Enabled=false end
+    end
+    local function show()
+        local controller=native.controller
+        -- The game closes an open list on a second press; a gamepad relies on it.
+        if f.shown then hide();controller.tablistOpen=true;return end
+        local ok,ready=pcall(build)
+        if ok and ready then
+            ok=pcall(function()
+                push()
+                if stale then stale=false;tree=native.roact.update(tree,element()) or tree end
+            end)
+        end
+        if not ok or not ready then
+            f.broken=true
+            f:Release()
+            return controller.openTablist()
+        end
+        screen.Enabled=true;f.shown=true
+        controller.tablistOpen=true
+    end
+    local function close()
+        hide()
+        native.controller.tablistOpen=false
+    end
+
+    function f:Release()
+        if original then
+            local controller=native.controller
+            if controller.openTablist==show then controller.openTablist=original.open end
+            if controller.closeTablist==close then controller.closeTablist=original.close end
+            if self.shown then controller.tablistOpen=false end
+            original=nil
+        end
+        if self.link then self.link:disconnect();self.link=nil end
+        discard()
+    end
+    local function install(found)
+        local store=ctx.bridge:KitStore()
+        if not store then ctx.bridge:LoadStore();return end
+        local controller=found.controller
+        if type(controller)~="table" or type(controller.openTablist)~="function" or type(controller.closeTablist)~="function"
+            or type(store.changed)~="table" or not (found.view and found.provider and found.roact) then f.broken=true;return end
+        local gui=playerGui()
+        -- The list the player is holding open now belongs to the game.
+        if not gui or gui:FindFirstChild(SCREEN) then return end
+        native=found;native.store=store
+        native.proxy=setmetatable({changed={connect=function(_,callback)
+            local key={};listeners[key]=callback
+            return {disconnect=function() listeners[key]=nil end}
+        end},getState=function() return store:getState() end,dispatch=function(_,action) return store:dispatch(action) end},{__index=store})
+        original={open=controller.openTablist,close=controller.closeTablist}
+        controller.openTablist,controller.closeTablist=show,close
+        f.link=store.changed:connect(function() if f.shown then push() end end)
+    end
+    function f:Update()
+        if not self.scope or self.broken then return end
+        if not original then
+            if not self.found then
+                local ok,found=pcall(self.Load,self)
+                if not ok then self.broken=true;warn("[AbaddonHub FastTab] "..tostring(found));return end
+                self.found=found
+            end
+            if self.found then install(self.found) end
+            if not original then return end
+        end
+        if self.shown then return end
+        if self.rebuildAt and os.clock()>=self.rebuildAt then discard() end
+        local state=native.store:getState()
+        local now=type(state.Game)=="table" and state.Game.teams
+        if type(now)~="table" or not next(now) or not ctx.player.Character then return end
+        if not tree then
+            if not build() then
+                local gui=playerGui()
+                if gui and not gui:FindFirstChild(SCREEN) then self.broken=true;self:Release() end
+            end
+        -- A new roster is drawn ahead, not on the key press.
+        elseif now~=teams then push() end
+    end
+    function f:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.broken=false
+        -- Rows keep the Player object they were built with: a returned player needs new rows.
+        self.scope:Connect(ctx.Players.PlayerAdded,function() if tree then self.rebuildAt=os.clock()+2 end end)
+        self.scope:Connect(ctx.Players.PlayerRemoving,function() stale=tree~=nil end)
+        ctx.runtime:Defer(function() if self.scope then self:Update() end end)
+    end
+    function f:Stop()
+        if not self.scope then return end
+        self.scope:Close();self.scope=nil
+        self:Release()
+    end
+    return f
 end
     end)()
     factories.Presence = (function()
