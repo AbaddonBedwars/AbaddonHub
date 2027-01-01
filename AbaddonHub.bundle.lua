@@ -13659,16 +13659,16 @@ return function(ctx)
         self:Render()
     end
 
-    -- The widget stands in for the game's own bar: that one is switched off while the helper works and comes back after.
+    -- The bar stands in for the game's own one: that one is switched off while the helper works and comes back after.
+    -- It always keeps the game's place, so it is no entry of the Widgets editor.
     local WIDTH,HEIGHT=400,62
     local original={name="BarbarianRageBar"}
     local function place()
         local view=helper.view
         if not view then return end
-        local saved=ctx.widgetPosition and ctx.widgetPosition(view.frame.Name)
         local at=original.position or UDim2.new(.5,0,.84,0)
         -- The game's bar is anchored by the middle of its bottom edge.
-        view.frame.Position=saved or UDim2.new(at.X.Scale,at.X.Offset-WIDTH/2,at.Y.Scale,at.Y.Offset-HEIGHT)
+        view.frame.Position=UDim2.new(at.X.Scale,at.X.Offset-WIDTH/2,at.Y.Scale,at.Y.Offset-HEIGHT)
     end
     local function release()
         local gui=original.gui
@@ -13684,8 +13684,11 @@ return function(ctx)
         gui.Enabled=false
         scope:Connect(gui:GetPropertyChangedSignal("Enabled"),function() if gui.Enabled then gui.Enabled=false end end)
         local bar=gui:FindFirstChildOfClass("Frame")
-        if bar then original.position=bar.Position end
-        if not ctx.runtime.widgetEditing then place() end
+        if bar then
+            local function follow() original.position=bar.Position;place() end
+            scope:Connect(bar:GetPropertyChangedSignal("Position"),follow)
+            follow()
+        end
     end
     function helper:Build()
         local scope=ctx.host:Scope()
@@ -13717,14 +13720,10 @@ return function(ctx)
         frame.Parent=ctx.gui
     end
     function helper:Render(theme)
-        local editing=ctx.runtime.widgetEditing==true
-        if not editing and not self.watch then
+        if not self.watch then
             if self.view then self.view.scope:Close();self.view=nil;self.window=nil end
-            self.preview=nil
             return
         end
-        if editing and self.preview and not theme then return end
-        self.preview=editing
         if not self.view then self:Build();theme=true end
         local view=self.view
         if theme then
@@ -13735,13 +13734,13 @@ return function(ctx)
             view.track.BackgroundColor3=ctx.host.factories.HealthDisplay.Rail(style.accent);view.track.BackgroundTransparency=.25
             view.fill.BackgroundColor3=style.accent
         end
-        local value=editing and 140 or rage()
+        local value=rage()
         local current,following=progress(value)
         view.now.Image=image(current.item)
         view.next.Visible=following~=nil
         if following then
             local left=math.ceil(following.rage-value)
-            local count=self.settings.barbarianHits and (editing and 9 or hits(left))
+            local count=self.settings.barbarianHits and hits(left)
             view.next.Image=image(following.item)
             view.label.Text=left.." to "..title(following.item)
             view.detail.Text=math.floor(value).." / "..following.rage..(count and "  ·  ~"..count..(count==1 and " hit" or " hits") or "")
@@ -14119,6 +14118,9 @@ return function(ctx)
             if not frame.Parent or not covered(self.areas,record.area) then restore(frame) end
         end
         local entries=ctx.widgets and ctx.widgets() or {}
+        -- Not in the editor's list: it always stands where the game's own bar was.
+        local barbarian=ctx.host.features.BarbarianHelper
+        if barbarian and barbarian.window then table.insert(entries,{key="BarbarianRage_HUD",frame=barbarian.window}) end
         local workspaceUI=ctx.runtime.workspaceUI
         if workspaceUI then
             table.insert(entries,{key="SpectateHUD",frame=workspaceUI.stats and workspaceUI.stats.spectateHUD})
@@ -20050,7 +20052,6 @@ do
         beginWidgets=function()
             runtime.widgetSession={}
             runtime.featureHost.features.CropESP:RenderCounter()
-            runtime.featureHost.features.BarbarianHelper:Render()
             runtime.featureHost.features.KitTimers:Render()
             local function missing(frame) return not frame or not frame.Parent end
             local session=runtime.widgetSession
@@ -20069,7 +20070,6 @@ do
             taliyahRefreshRows({price=120,currency="iron",min=80,max=180,wave=12})
             local host=runtime.featureHost
             if not host.features.CropESP.preview then host.features.CropESP:RenderCounter() end
-            if not host.features.BarbarianHelper.preview then host.features.BarbarianHelper:Render() end
             host.info:Scanner(nil,runtime.ensureTargetInfoUI(),runtime.widgetSamples:Scanner())
             host.features.TeamHP:Update()
             local main=mainHudGui and mainHudGui:FindFirstChild("HudFrame")
@@ -20110,7 +20110,6 @@ do
             local host=runtime.featureHost
             if host then
                 host.features.CropESP:RenderCounter(true)
-                host.features.BarbarianHelper:Render(true)
                 host.features.KitTimers:Render()
                 host.features.TeamHP:Update()
             end
@@ -20132,7 +20131,6 @@ do
             local host=runtime.featureHost
             add("TeamHp_HUD","Team HP",host and host.features.TeamHP.window)
             add("FarmerCrops_HUD","Farmer Crops",host and host.features.CropESP.window)
-            add("BarbarianRage_HUD","Barbarian Rage",host and host.features.BarbarianHelper.window)
             add("KitTimers_HUD","Kit Timers",host and host.features.KitTimers.window)
             return result
         end,
