@@ -642,6 +642,7 @@ return {
     itemMaxDistance={type="number",min=32,max=1500,step=1,default=600},
     itemDistanceUpdated={type="boolean",default=false},
     farLabels={type="boolean",default=true},
+    clearWeather={type="boolean",default=false},
     itemTesla={type="boolean",default=true},itemYourTraps={type="boolean",default=true},
     espPointTransparency={type="number",min=0,max=.95,step=.05,default=.15},
     espInfoName={type="boolean",default=true}, espInfoHand={type="boolean",default=true},
@@ -1765,7 +1766,7 @@ return function(ctx, factories)
     host.presence=factories.Presence(ctx);ctx.runtime.presence=host.presence
     host.info=factories.PlayerInfo(ctx)
     host.ui=factories.UIContrast(ctx,factories.ColorContrast)
-    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels"}) do
+    for _,name in ipairs({"BedAlarm","KitResources","StorageESP","DraftKitDisplay","BeehiveESP","CropESP","TaliyahHelper","ItemESP","ProjectileTracers","AutoTool","BedPlates","TeamHP","AutoFish","VulcanHelper","RavenHelper","ZolaHelper","BarbarianHelper","KitTimers","UmaCorrector","FarLabels","ClearWeather"}) do
         host:Register(name,factories[name](ctx))
     end
     host.controls.shortcut=function(key)
@@ -14375,6 +14376,53 @@ return function(ctx)
         self.playerGui=nil
     end
     return feature
+end
+    end)()
+    factories.ClearWeather = (function()
+-- Hides the map's weather (rain, snow, sandstorm, wind) through the game's own switch back to the usual environment:
+-- it removes the particles, sky, clouds, tint, sounds and lightning of the preset together.
+return function(ctx)
+    local f={enabledKey="clearWeather",title="Hide weather",options={{"clearWeather","Enabled"}},interval=.5}
+    local ATTRIBUTE="ActiveEnvironmentPreset"
+    -- Night, Cave and the sky presets only repaint the map and stay.
+    local weather={"Rain","Winter","Desert","Forest"}
+    local function controller(name)
+        local value=ctx.bridge:Controller(name.."EnvironmentPresetController")
+        return type(value)=="table" and type(value.setActivePreset)=="function" and value or nil
+    end
+    local function switch(target,preset)
+        local ok,err=pcall(target.setActivePreset,target,preset)
+        if not ok and not f.warned then f.warned=true;warn("[AbaddonHub Hide weather] "..tostring(err)) end
+        return ok
+    end
+    -- The game turns a preset on by itself at the start or during a match, so it is looked for again.
+    function f:Update()
+        if not self.scope or self.failed then return end
+        for _,name in ipairs(weather) do
+            local preset=controller(name)
+            if preset and preset.enabled then
+                if switch(preset,"None") and not preset.enabled then self.hidden=preset
+                else self.failed=true end
+                return
+            end
+        end
+    end
+    function f:Start()
+        if self.scope then return end
+        self.scope=ctx.host:Scope();self.failed=nil;self.warned=nil
+        ctx.bridge.wantTools=true;ctx.bridge.nextDiscovery=0;ctx.bridge:Discover()
+        self:Update()
+    end
+    function f:Stop()
+        if not self.scope then return end
+        self.scope:Close();self.scope=nil
+        local hidden=self.hidden;self.hidden=nil
+        -- The attribute holds what the server wants now; it is gone when the match has no preset.
+        local wanted=hidden and ctx.workspace:GetAttribute(ATTRIBUTE)
+        if type(wanted)=="string" then switch(hidden,wanted) end
+    end
+    f.Dispose=f.Stop
+    return f
 end
     end)()
     factories.Presence = (function()
